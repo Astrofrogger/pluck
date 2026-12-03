@@ -18,6 +18,8 @@ struct OffloadFile: Codable, Hashable {
     var problem: String?
     /// Already on every drive when it started (counted in the job's `skipped`).
     var skipped: Bool?
+    /// Its xxHash64 in the MHL the source came with (a shuttle drive's): it must read the same.
+    var listed: String?
 }
 
 struct OffloadJob: Codable, Identifiable, Hashable {
@@ -71,8 +73,19 @@ struct OffloadJob: Codable, Identifiable, Hashable {
     var speeds: [String: Double]?
     /// A backup of this project (see OffloadBackup): a card folder from the main drive to backup drives.
     var backup: UUID?
+    /// The card's and the drives' volume UUIDs when it was made: another card or drive with the same name in their place
+    /// isn't taken for them (old jobs have none).
+    var sourceUUID: String?
+    var rootUUIDs: [String?]?
+    /// Files whose hash came from the MHL in the source folder (a shuttle drive's): checked against it as they're read.
+    var checkedAgainstMHL: Int?
 
     var displayName: String { title ?? name }
+    /// How many drives hold it: two folders on one drive are one copy (by volume UUID, else by name).
+    var drivesHolding: Int {
+        if let ids = rootUUIDs, ids.count == roots.count, !ids.contains(nil) { return Set(ids).count }
+        return Set(rootVolumes).count
+    }
     /// Where a file of the card is in each copy: its own path, or its new name in the same folder.
     func destination(of path: String) -> String {
         guard let name = renames?[path] else { return path }
@@ -236,8 +249,13 @@ final class OffloadRunner: @unchecked Sendable {
             guard let now = Self.device(path) else { return true }
             return devices[path].map { $0 != now } ?? false
         }
-        if fromCard, gone(job.source) { throw Halt.waiting(job.sourceVolume) }
-        for drive in drives where gone(job.roots[drive]) {
+        // (Another card or drive with the same name in its place, mounted where it was: waited for, not copied from or to.)
+        func swapped(_ path: String, _ uuid: String?) -> Bool {
+            guard let uuid, let now = OffloadCenter.volumeUUID(URL(fileURLWithPath: path)) else { return false }
+            return now != uuid
+        }
+        if fromCard, gone(job.source) || swapped(job.source, job.sourceUUID) { throw Halt.waiting(job.sourceVolume) }
+        for drive in drives where gone(job.roots[drive]) || swapped(job.roots[drive], job.rootUUIDs.flatMap { drive < $0.count ? $0[drive] : nil }) {
             throw Halt.waiting(job.rootVolumes[drive])
         }
     }
@@ -283,6 +301,7 @@ final class OffloadRunner: @unchecked Sendable {
                 try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
             } catch {
                 try checkDrivesAfterFailure()
+                if Self.isFull(error) { throw Halt.fatal(String(localized: "There’s no room left on \(job.rootVolumes[destination]).")) }
                 throw error
             }
             if FileManager.default.fileExists(atPath: target) {
@@ -291,8 +310,17 @@ final class OffloadRunner: @unchecked Sendable {
                 continue
             }
             let partial = (folder as NSString).appendingPathComponent("." + (target as NSString).lastPathComponent + ".pluckpart")
-            let fd = open(partial, O_WRONLY | O_CREAT, 0o644)
-            guard fd >= 0 else { let code = errno; try checkDrivesAfterFailure(); throw Self.error(code, partial) }
+            // (Locked while written: another copy writing the same file is refused, not mixed in.)
+            let fd = open(partial, O_WRONLY | O_CREAT | O_EXLOCK | O_NONBLOCK, 0o644)
+            guard fd >= 0 else {
+                let code = errno
+                if code == EWOULDBLOCK || code == EAGAIN {
+                    throw NSError(domain: "Pluck", code: 45, userInfo: [NSLocalizedDescriptionKey: String(localized: "Another copy is writing this file on \(job.rootVolumes[destination]).")])
+                }
+                try checkDrivesAfterFailure()
+                if code == ENOSPC { throw Halt.fatal(String(localized: "There’s no room left on \(job.rootVolumes[destination]).")) }
+                throw Self.error(code, partial)
+            }
             _ = fcntl(fd, F_NOCACHE, 1)
             // Carry on from what was written before, less the last bit (it may not have reached the disk).
             var info = stat()
@@ -359,6 +387,10 @@ final class OffloadRunner: @unchecked Sendable {
             if let speeds = meter.due() { send(.speeds(speeds)) }
         }
         let hash = String(format: "%016llx", hasher.digest())
+        if fromCard, let listed = file.listed, listed != hash {
+            throw NSError(domain: "Pluck", code: 46, userInfo: [NSLocalizedDescriptionKey:
+                String(localized: "It doesn’t match the MHL it came with: it changed since that list was made.")])
+        }
         if let earlier = file.hash, earlier != hash {
             throw NSError(domain: "Pluck", code: 41, userInfo: [NSLocalizedDescriptionKey: fromCard
                 ? String(localized: "It changed on the source since the first copy.")
@@ -368,22 +400,13 @@ final class OffloadRunner: @unchecked Sendable {
         file.hashed = .now
         file.size = position
 
-        // Each copy onto the disk, under its own name, with the source's date.
-        for writer in writers {
-            // Onto the disk itself, not just its cache (drives that can't do that: as far as they can).
-            if fcntl(writer.fd, F_FULLFSYNC) != 0 { _ = fsync(writer.fd) }
-            do {
-                try FileManager.default.moveItem(atPath: writer.partial, toPath: writer.target)
-                try? FileManager.default.setAttributes([.modificationDate: file.modified], ofItemAtPath: writer.target)
-            } catch {
-                try checkDrivesAfterFailure()
-                throw error
-            }
-        }
+        // Each copy onto the disk itself, not just its cache (drives that can't do that: as far as they can).
+        for writer in writers where fcntl(writer.fd, F_FULLFSYNC) != 0 { _ = fsync(writer.fd) }
 
-        // Read back and checked, every drive at once.
-        let checks = writers.map { (destination: $0.destination, target: $0.target, ours: true) }
-            + existing.map { (destination: $0.destination, target: $0.target, ours: false) }
+        // Read back and checked, every drive at once. Ours still under its part name: only a checked copy gets the file's
+        // name (stopped while checking, a bad copy isn't left looking like one that was there before).
+        let checks = writers.map { (destination: $0.destination, target: $0.partial, name: $0.target, ours: true) }
+            + existing.map { (destination: $0.destination, target: $0.target, name: $0.target, ours: false) }
         let groups = byDrive(Array(checks.indices), drive: { checks[$0].destination })
         var hashes = [Result<String, Error>?](repeating: nil, count: checks.count)
         let checked = Counter()
@@ -403,9 +426,19 @@ final class OffloadRunner: @unchecked Sendable {
         // A drive gone, or Stop, before anything else.
         for result in hashes { if case .failure(let halt as Halt)? = result { throw halt } }
         var mismatched = false
-        for (index, (destination, target, ours)) in checks.enumerated() {
+        for (index, (destination, target, final, ours)) in checks.enumerated() {
             let copied = try hashes[index]!.get()
             if copied == hash {
+                if ours {
+                    do {
+                        try FileManager.default.moveItem(atPath: target, toPath: final)
+                        try? FileManager.default.setAttributes([.modificationDate: file.modified], ofItemAtPath: final)
+                    } catch {
+                        try checkDrivesAfterFailure()
+                        if Self.isFull(error) { throw Halt.fatal(String(localized: "There’s no room left on \(job.rootVolumes[destination]).")) }
+                        throw error
+                    }
+                }
                 file.done[destination] = true
             } else if ours {
                 try? FileManager.default.removeItem(atPath: target)
@@ -570,6 +603,14 @@ final class OffloadRunner: @unchecked Sendable {
         return String(format: "%016llx", hasher.digest())
     }
 
+    /// A write that failed for want of room (POSIX or Cocoa's way of saying it).
+    static func isFull(_ error: Error) -> Bool {
+        let error = error as NSError
+        if error.domain == NSPOSIXErrorDomain, error.code == Int(ENOSPC) { return true }
+        if error.domain == NSCocoaErrorDomain, error.code == NSFileWriteOutOfSpaceError { return true }
+        return (error.userInfo[NSUnderlyingErrorKey] as? Error).map(isFull) ?? false
+    }
+
     private static func error(_ code: Int32, _ path: String) -> NSError {
         // The usual ones in plain words; anything else as the system puts it.
         let message: String? = switch code {
@@ -629,6 +670,17 @@ final class OffloadRunner: @unchecked Sendable {
             // Without it the copy can't be checked later: not done until it's there.
             throw Halt.fatal(String(localized: "The MHL couldn’t be written on \(job.rootVolumes[target]): \(error.localizedDescription)"))
         }
+        // And as ASC MHL (the ascmhl folder, a generation more if the folder came with one).
+        let entries = job.files.compactMap { file -> AscMHL.Entry? in
+            guard file.done[target], let hash = file.hash else { return nil }
+            return AscMHL.Entry(path: job.destination(of: file.path), size: file.size, modified: file.modified, hash: hash,
+                                hashed: file.hashed ?? .now, verified: file.listed == hash)
+        }
+        do {
+            try AscMHL.write(into: job.targets[target], entries: entries, tool: "Pluck", version: version)
+        } catch {
+            throw Halt.fatal(String(localized: "The MHL couldn’t be written on \(job.rootVolumes[target]): \(error.localizedDescription)"))
+        }
     }
 }
 
@@ -659,6 +711,7 @@ final class OffloadCenter {
     @ObservationIgnored private var lastSample: [UUID: (Date, Int64)] = [:]
     @ObservationIgnored private var runStarted: [UUID: Date] = [:]
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var unsaved: Set<UUID> = []
     @ObservationIgnored private var observers: [Any] = []
     /// Whether each finished move's originals went to the Trash, once that's decided.
     @ObservationIgnored private(set) var trashed: [UUID: Bool] = [:]
@@ -710,19 +763,23 @@ final class OffloadCenter {
 
     /// Offloads start by themselves when a camera card goes in (with Offload's last settings).
     static let autoKey = "offloadAuto"
+    /// Cards into camera folders (on by default), and the shoot folder they go in.
+    static let cameraFoldersOnKey = "offloadCameraFolders"
+    static let shootKey = "offloadShoot"
 
     /// The name a card's folder gets ("2026-10-17 A001").
     nonisolated static func suggestedName(for url: URL) -> String {
         let day = DateFormatter()
         day.dateFormat = "yyyy-MM-dd"
-        return day.string(from: .now) + " " + volumeName(url)
+        return day.string(from: OffloadProject.shootDate(.now)) + " " + volumeName(url)
     }
 
     /// A camera's card, by what cameras put on it (not any drive plugged in: a backup drive
     /// mustn't be offloaded onto the others).
     nonisolated static func isCameraCard(_ volume: URL) -> Bool {
         let marks: Set<String> = ["dcim", "private", "avchd", "xdroot", "contents", "clip", "clips", "mp_root", "m4root"]
-        let kinds: Set<String> = ["rdc", "r3d", "braw", "crm", "mxf"]
+        // (Sound recorders' cards: WAVs at the top or a folder down; ARRI's raw frames.)
+        let kinds: Set<String> = ["rdc", "r3d", "braw", "crm", "mxf", "ari", "arx", "nev", "wav", "bwf"]
         let top = (try? FileManager.default.contentsOfDirectory(at: volume, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         if top.contains(where: { marks.contains($0.lastPathComponent.lowercased()) || kinds.contains($0.pathExtension.lowercased()) }) { return true }
         // A level down (RED's card folder, Blackmagic's).
@@ -756,9 +813,16 @@ final class OffloadCenter {
               !roots.contains(where: { $0.path == volume.path || $0.path.hasPrefix(volume.path + "/") }) else { return }
         Task {
             guard await Task.detached(operation: { Self.isCameraCard(volume) }).value else { return }
-            let newFolder = defaults.object(forKey: "offloadNewFolder") as? Bool ?? true
-            let problem = await add(source: volume, roots: roots, name: newFolder ? Self.suggestedName(for: volume) : "",
+            let problem: String?
+            if defaults.object(forKey: Self.cameraFoldersOnKey) as? Bool ?? true {
+                let camera = await Task.detached { CameraCard.read(volume) }.value
+                problem = await add(card: volume, roots: roots, shoot: defaults.string(forKey: Self.shootKey) ?? "", camera: Self.cameraFolder(for: camera),
                                     eject: defaults.bool(forKey: "offloadEject"), onlyVideo: defaults.bool(forKey: "offloadOnlyVideo"))
+            } else {
+                let newFolder = defaults.object(forKey: "offloadNewFolder") as? Bool ?? true
+                problem = await add(source: volume, roots: roots, name: newFolder ? Self.suggestedName(for: volume) : "",
+                                    eject: defaults.bool(forKey: "offloadEject"), onlyVideo: defaults.bool(forKey: "offloadOnlyVideo"))
+            }
             AppDelegate.shared?.manager.notify(
                 title: problem == nil ? String(localized: "Offloading \(Self.volumeName(volume))") : String(localized: "\(Self.volumeName(volume)) wasn’t offloaded"),
                 body: problem ?? String(localized: "To \(roots.map(Self.volumeName).formatted(.list(type: .and))), every file checked."))
@@ -874,8 +938,8 @@ final class OffloadCenter {
             // (Only what's in the job: a file that couldn't be read isn't copied, so never trashed.)
             if move { job.moving = list.map { parent.appendingPathComponent($0.path).path }; job.movingVolume = Self.volumeUUID(parent) }
             job.title = list.count == 1 ? list[0].path : String(localized: "\(list.count) files")
-            jobs.insert(job, at: 0)
-            save(job)
+            jobs.insert(Self.stamped(job), at: 0)
+            save(jobs[0])
             resume(job.id)
         }
         return notes.isEmpty ? nil : notes.joined(separator: " ")
@@ -948,9 +1012,10 @@ final class OffloadCenter {
     /// A new offload: the files in the source, to a folder named `name` in each of the roots (an
     /// empty name: straight into the roots, when nothing there has the same name).
     func add(source: URL, roots: [URL], name: String, cascade: Bool = false, eject: Bool = false, quick: Bool = false,
-             onlyVideo: Bool = false, moving: Bool = false) async -> String? {
+             onlyVideo: Bool = false, moving: Bool = false, title: String? = nil, camera: String? = nil) async -> String? {
         if let problem = Self.problem(source: source, roots: roots, quick: quick) { return problem }
-        let found = await Task.detached(priority: .userInitiated) { Self.listing(source, onlyVideo: onlyVideo) }.value
+        // (With the MHL a shuttle drive's folder came with, if there is one.)
+        let (found, known) = await Task.detached(priority: .userInitiated) { (Self.listing(source, onlyVideo: onlyVideo), quick ? nil : MHL.items(in: source)) }.value
         if let unreadable = found.problem { return unreadable }
         let list = found.files
         guard !list.isEmpty else { return String(localized: "There are no files there.") }
@@ -960,22 +1025,109 @@ final class OffloadCenter {
                              files: list.map { OffloadFile(path: $0.path, size: $0.size, modified: $0.modified, done: roots.map { _ in false }) },
                              cascade: cascade, ejectSource: eject)
         if quick { job.quick = true }
+        // Each file checked against its hash in that MHL as it's read (a file that changed since doesn't pass as a good copy).
+        if let known {
+            let hashes = Dictionary(known.filter { ["xxhash64be", "xxh64"].contains($0.kind) && $0.hash.count == 16 }.map { ($0.path, $0) }) { a, _ in a }
+            var seeded = 0
+            for index in job.files.indices {
+                guard let item = hashes[job.files[index].path], item.size == nil || item.size == job.files[index].size else { continue }
+                job.files[index].listed = item.hash
+                seeded += 1
+            }
+            job.checkedAgainstMHL = seeded > 0 ? seeded : nil
+        }
         if moving { job.moving = [source.path]; job.movingVolume = Self.volumeUUID(source) }
         if onlyVideo { job.partial = true }
         if name.isEmpty { job.title = Self.volumeName(source) }
+        if let title { job.title = title }
+        job.camera = camera
+        // Not into a folder another card still copies into (two cards named "Untitled"): numbered; the same card again waits.
+        let busy = jobs.filter { $0.finished == nil }
+        func clash(_ name: String) -> OffloadJob? {
+            let mine = Set(roots.map { (($0.path as NSString).appendingPathComponent(name) as NSString).standardizingPath.lowercased() })
+            return busy.first { $0.targets.contains { mine.contains(($0 as NSString).standardizingPath.lowercased()) } }
+        }
+        if let other = clash(job.name) {
+            if other.source == job.source || job.name.isEmpty || quick {
+                return String(localized: "\(other.displayName) is still copying into that folder: wait for it, or choose another folder.")
+            }
+            var number = 2
+            while clash("\(job.name) \(number)") != nil { number += 1 }
+            job.name = "\(job.name) \(number)"
+        }
         // What's already on every drive (an earlier offload of the same card): only counted. The
         // runner still reads both sides of each, and hashes it into the MHL; nothing is written over.
-        for (index, there) in Self.alreadyThere(list, in: job.targets).enumerated() where !there.contains(false) { job.files[index].skipped = true }
+        let there = Self.alreadyThere(list, in: job.targets)
+        for (index, on) in there.enumerated() where !on.contains(false) { job.files[index].skipped = true }
         let skipped = job.files.filter { $0.skipped == true }.count
         job.skipped = skipped > 0 ? skipped : nil
-        // Room for it everywhere.
-        for root in roots {
-            if let free = Self.freeSpace(root), free < job.totalBytes { return String(localized: "There isn’t enough room on \(Self.volumeName(root)).") }
-        }
-        jobs.insert(job, at: 0)
-        save(job)
+        if let problem = roomProblem(job, already: there) { return problem }
+        jobs.insert(Self.stamped(job), at: 0)
+        save(jobs[0])
         resume(job.id)
         return nil
+    }
+
+    // MARK: Into camera folders
+
+    /// Camera folder names chosen before, by camera (its serial, else its model): suggested again for that camera.
+    static let cameraFoldersKey = "offloadCameraNames"
+
+    /// The camera folder a card's clips suggest: the name chosen for this camera before, else its model (or brand). It comes
+    /// from the clips, not the card, so a card that goes from camera to camera is filed by what's on it now.
+    nonisolated static func cameraFolder(for camera: CameraCard, defaults: UserDefaults = .standard) -> String {
+        let known = defaults.dictionary(forKey: cameraFoldersKey) as? [String: String] ?? [:]
+        if let key = camera.key, let name = known[key] { return name }
+        if let name = known[camera.name] { return name }
+        return FolderTemplate.safe(camera.model?.isEmpty == false ? camera.model! : camera.brand)
+    }
+
+    /// The name chosen for this camera's folder, suggested next time.
+    nonisolated static func remember(cameraFolder name: String, for camera: CameraCard, defaults: UserDefaults = .standard) {
+        let clean = name.trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty else { return }
+        var known = defaults.dictionary(forKey: cameraFoldersKey) as? [String: String] ?? [:]
+        if let key = camera.key { known[key] = clean }
+        known[camera.name] = clean
+        defaults.set(known, forKey: cameraFoldersKey)
+    }
+
+    /// The folder a card goes to: `<shoot>/<camera>/<card>` (an empty shoot: none). A card folder that holds another card
+    /// already, or that a card still waiting will use, gets a number ("Untitled 2"); the same card offloaded again goes back
+    /// into its own folder (what's there is checked, not copied again).
+    nonisolated static func cardFolder(shoot: String, camera: String, card: String, roots: [URL],
+                                       files: [(path: String, size: Int64, modified: Date)], taken: Set<String>) -> String {
+        func clean(_ s: String) -> String {
+            FolderTemplate.safe(s.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "-"))
+        }
+        let base = [clean(shoot), clean(camera)].filter { !$0.isEmpty }.joined(separator: "/")
+        let cardName = clean(card).isEmpty ? "Card" : clean(card)
+        for n in 1... {
+            let name = (base.isEmpty ? "" : base + "/") + cardName + (n > 1 ? " \(n)" : "")
+            guard !taken.contains(name.lowercased()) else { continue }
+            let targets = roots.map { $0.appendingPathComponent(name).path }
+            let used = targets.contains { ((try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? []).contains { !$0.hasPrefix(".") } }
+            if !used || alreadyThere(files, in: targets).contains(where: { $0.contains(true) }) { return name }
+        }
+        return cardName
+    }
+
+    /// A card into its camera folder on each drive (see `cardFolder`).
+    func add(card: URL, roots: [URL], shoot: String, camera: String, eject: Bool = false, onlyVideo: Bool = false) async -> String? {
+        // One card placed at a time, so two cards with the same name don't both take the same folder.
+        if planning { await withCheckedContinuation { planningQueue.append($0) } }
+        planning = true
+        defer {
+            if planningQueue.isEmpty { planning = false } else { planningQueue.removeFirst().resume() }
+        }
+        let taken = Set(jobs.filter { $0.finished == nil }.map { $0.name.lowercased() })
+        let name = await Task.detached(priority: .userInitiated) {
+            Self.cardFolder(shoot: shoot, camera: camera, card: Self.volumeName(card), roots: roots,
+                            files: Self.files(in: card, onlyVideo: onlyVideo), taken: taken)
+        }.value
+        // (The title names the report file too: no slashes.)
+        return await add(source: card, roots: roots, name: name, eject: eject, onlyVideo: onlyVideo,
+                         title: FolderTemplate.safe(camera + " · " + (name as NSString).lastPathComponent), camera: camera)
     }
 
     // MARK: Into a project
@@ -1070,9 +1222,7 @@ final class OffloadCenter {
         job.renames = plan.renames.isEmpty ? nil : plan.renames
         let destinations = plan.files.map { (path: job.destination(of: $0.path), size: $0.size, modified: $0.modified) }
         if let problem = Self.problem(files: destinations, roots: roots) { giveBack(); return problem }
-        for root in roots {
-            if let free = Self.freeSpace(root), free < job.totalBytes { giveBack(); return String(localized: "There isn’t enough room on \(Self.volumeName(root)).") }
-        }
+        if let problem = roomProblem(job) { giveBack(); return problem }
         job.title = FolderTemplate.safe(plan.label + " · " + who.name)
         job.project = id
         job.operatorID = person
@@ -1084,8 +1234,8 @@ final class OffloadCenter {
             project.nextCard[letter] = max(project.nextCard[letter] ?? 1, plan.card + 1)
             project.remember(camera, for: person)
         }
-        jobs.insert(job, at: 0)
-        save(job)
+        jobs.insert(Self.stamped(job), at: 0)
+        save(jobs[0])
         resume(job.id)
         return nil
     }
@@ -1131,10 +1281,66 @@ final class OffloadCenter {
         return nil
     }
 
+    /// Room for a new job on every drive it goes to, with what the jobs not finished yet still have to write there (several
+    /// cards to one drive: each fits alone, not all of them).
+    func roomProblem(_ job: OffloadJob, already: [[Bool]]? = nil) -> String? {
+        Self.roomProblem(job, others: jobs.filter { $0.finished == nil && $0.id != job.id }, already: already,
+                         free: { Self.freeSpace(URL(fileURLWithPath: $0)) },
+                         volume: { Self.volumeUUID(URL(fileURLWithPath: $0)) ?? Self.driveName(URL(fileURLWithPath: $0)) })
+    }
+
+    /// What the jobs not finished yet still write to the drive a folder is on (for the Offload page's room warning).
+    func stillToWrite(on root: URL) -> Int64 {
+        let volume: (String) -> String = { Self.volumeUUID(URL(fileURLWithPath: $0)) ?? Self.driveName(URL(fileURLWithPath: $0)) }
+        let drive = volume(root.path)
+        return jobs.filter { $0.finished == nil }.reduce(0) { sum, job in
+            sum + job.roots.indices.filter { volume(job.roots[$0]) == drive }.reduce(Int64(0)) { $0 + Self.toWrite(job, $1) }
+        }
+    }
+
+    /// What a job still writes to one of its drives: files not there yet (not counting what's already on every drive).
+    /// (`already`: for each file, whether it's on each drive already, as `alreadyThere` says.)
+    nonisolated static func toWrite(_ job: OffloadJob, _ destination: Int, already: [[Bool]]? = nil) -> Int64 {
+        job.files.indices.reduce(0) { sum, k in
+            let file = job.files[k]
+            let there = already.map { k < $0.count && destination < $0[k].count && $0[k][destination] } ?? false
+            return file.skipped == true || file.problem != nil || there || (destination < file.done.count && file.done[destination]) ? sum : sum + file.size
+        }
+    }
+
+    /// The first drive of `job` without room for it and the `others` still to write there (`volume`: which drive a folder
+    /// is on), or nil. A drive whose free space isn't known isn't held against it.
+    nonisolated static func roomProblem(_ job: OffloadJob, others: [OffloadJob], already: [[Bool]]? = nil, free: (String) -> Int64?,
+                                        volume: (String) -> String) -> String? {
+        for (index, root) in job.roots.enumerated() {
+            let drive = volume(root)
+            let mine = job.roots.indices.filter { volume(job.roots[$0]) == drive }.reduce(Int64(0)) { $0 + toWrite(job, $1, already: already) }
+            let waiting = others.filter { other in other.roots.indices.contains { volume(other.roots[$0]) == drive && toWrite(other, $0) > 0 } }
+            let theirs = waiting.reduce(Int64(0)) { sum, other in
+                sum + other.roots.indices.filter { volume(other.roots[$0]) == drive }.reduce(Int64(0)) { $0 + toWrite(other, $1) }
+            }
+            guard let space = free(root), space < mine + theirs else { continue }
+            let name = job.rootVolumes.indices.contains(index) ? job.rootVolumes[index] : (root as NSString).lastPathComponent
+            let short = ByteCountFormatter.string(fromByteCount: mine + theirs - space, countStyle: .file)
+            return theirs > 0
+                ? String(localized: "There isn’t enough room on \(name) for this card and the \(waiting.count) still copying there: \(short) short.")
+                : String(localized: "There isn’t enough room on \(name): \(short) short.")
+        }
+        return nil
+    }
+
+    /// A new job with the volume UUIDs of its card and drives as they are now.
+    nonisolated static func stamped(_ job: OffloadJob) -> OffloadJob {
+        var job = job
+        if job.sourceUUID == nil { job.sourceUUID = volumeUUID(URL(fileURLWithPath: job.source)) }
+        if job.rootUUIDs == nil { job.rootUUIDs = job.roots.map { volumeUUID(URL(fileURLWithPath: $0)) } }
+        return job
+    }
+
     /// A job made elsewhere (a backup's, see OffloadBackup): kept, and in the queue.
     func enqueue(_ job: OffloadJob) {
-        jobs.insert(job, at: 0)
-        save(job)
+        jobs.insert(Self.stamped(job), at: 0)
+        save(jobs[0])
         resume(job.id)
     }
 
@@ -1217,9 +1423,34 @@ final class OffloadCenter {
     }
 
     /// The next waiting job, if none is copying: a card before a backup (a card is needed back in the camera).
+    /// How many offloads copy at once (each from its own card or drive).
+    nonisolated static let maxRunning = 4
+
+    /// The next offloads that can start: cards copy side by side, one per card reader or drive they're read from (two from one
+    /// would only fight over it), up to `maxRunning`; a backup only runs alone, after the cards.
     private func next() {
-        guard runners.isEmpty, let job = jobs.last(where: { states[$0.id] == .queued && $0.backup == nil })
-            ?? jobs.last(where: { states[$0.id] == .queued }) else { return }
+        while let job = nextJob() { run(job) }
+    }
+
+    private func nextJob() -> OffloadJob? {
+        Self.nextJob(queued: jobs.filter { states[$0.id] == .queued }, running: jobs.filter { runners[$0.id] != nil }, drive: Self.sourceDrive)
+    }
+
+    /// Which queued job starts next, if one can (`queued` newest first: the oldest goes first).
+    nonisolated static func nextJob(queued: [OffloadJob], running: [OffloadJob], drive: (OffloadJob) -> String) -> OffloadJob? {
+        guard running.count < maxRunning, !running.contains(where: { $0.backup != nil }) else { return nil }
+        let busy = Set(running.map(drive))
+        if let card = queued.last(where: { $0.backup == nil && !busy.contains(drive($0)) }) { return card }
+        return running.isEmpty ? queued.last : nil
+    }
+
+    /// Which drive a job reads from (its volume's identity; its name when that can't be read).
+    nonisolated static func sourceDrive(_ job: OffloadJob) -> String {
+        if let id = volume(URL(fileURLWithPath: job.source)) { return "\(id)" }
+        return job.sourceVolume
+    }
+
+    private func run(_ job: OffloadJob) {
         let id = job.id
         states[id] = .copying
         if let index = jobs.firstIndex(where: { $0.id == id }), jobs[index].running != true {
@@ -1442,11 +1673,15 @@ final class OffloadCenter {
     // MARK: Saving
 
     private func saveSoon(_ job: OffloadJob) {
+        // (Every job changed meanwhile is saved, not only the first: several cards copy at once.)
+        unsaved.insert(job.id)
         guard saveTask == nil else { return }
         saveTask = Task {
             try? await Task.sleep(for: .seconds(2))
             saveTask = nil
-            if let now = jobs.first(where: { $0.id == job.id }) { save(now) }
+            let ids = unsaved
+            unsaved = []
+            for now in jobs where ids.contains(now.id) { save(now) }
         }
     }
 
@@ -1477,7 +1712,9 @@ final class OffloadCenter {
     }
 
     private nonisolated static func videoOnly(_ all: [(path: String, size: Int64, modified: Date)]) -> [(path: String, size: Int64, modified: Date)] {
-        let videoKinds: Set<String> = ["mov", "mp4", "m4v", "mxf", "avi", "mkv", "mts", "m2ts", "r3d", "braw", "crm", "insv", "lrv"]
+        // (Sound too: a recorder's card is all WAVs, a camera's sound files go with its clips.)
+        let videoKinds: Set<String> = ["mov", "mp4", "m4v", "mxf", "avi", "mkv", "mts", "m2ts", "r3d", "braw", "crm", "insv", "lrv", "ari", "arx", "nev",
+                                       "wav", "bwf", "aif", "aiff", "mp3", "m4a", "flac"]
         func folderOf(_ path: String) -> String { (path as NSString).deletingLastPathComponent.lowercased() }
         func stem(_ path: String) -> String { ((path as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased() }
         // A clip that's a folder (a RED .RDC, a CinemaDNG sequence): all of it.
@@ -1530,6 +1767,8 @@ final class OffloadCenter {
                 if values.isRegularFile != true { walker.skipDescendants() }
                 continue
             }
+            // An ASC MHL folder isn't copied: each copy writes its own (a copied chain would change once it's added to).
+            if values.isRegularFile != true, url.lastPathComponent == "ascmhl" { walker.skipDescendants(); continue }
             guard values.isRegularFile == true else { continue }
             found.append((relative(url), Int64(values.fileSize ?? 0), values.contentModificationDate ?? .now))
         }

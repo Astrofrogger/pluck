@@ -312,6 +312,13 @@ struct PhotoPage: View {
                 focus = photos.first
                 view = .edit
             }
+            // -PluckScreenshotBorder <solid|keyline|filmEdge|frame35>: that border on the first photo, its section open.
+            if ScreenshotMode.scene == "photo", let kind = UserDefaults.standard.string(forKey: "PluckScreenshotBorder").flatMap(PhotoBorder.Kind.init),
+               let first = photos.first {
+                catalog.update([first]) { $0.adjust.border = PhotoBorder(kind: kind) }
+                for fold in ["light", "colour"] { UserDefaults.standard.set(false, forKey: "fold-" + fold) }
+                UserDefaults.standard.set(true, forKey: "fold-border")
+            }
             // -PluckScreenshotStep <seconds>: then on to the next photo every that many seconds, as the arrow key does (timing).
             if ScreenshotMode.scene == "photo", let step = Double(UserDefaults.standard.string(forKey: "PluckScreenshotStep") ?? "") {
                 Task { @MainActor in
@@ -1614,7 +1621,9 @@ struct PhotoLoupe: View {
                     let own = pictureFrame(in: area)
                     let frame = sideBySide ? own.offsetBy(dx: area.width, dy: 0) : own
                     ZStack {
-                        PhotoCanvas(image: shaped(liquified(shownImage ?? picture)), frame: frame,
+                        let border = sideBySide ? nil : shownBorder
+                        PhotoCanvas(image: border.map { PhotoBorder.apply(shaped(liquified(shownImage ?? picture)), $0) } ?? shaped(liquified(shownImage ?? picture)),
+                                    frame: border.map { PhotoBorder.outer(of: frame, picture: picture.extent.size, $0) } ?? frame,
                                     before: comparing ? beforePicture.map(shaped) : nil,
                                     mode: comparing ? editing.beforeAfter : .off, split: editing.split, surround: surroundWhite)
                         if let zoom = editing.zoom, !editing.cropping {
@@ -2044,7 +2053,16 @@ struct PhotoLoupe: View {
         }
         // An Adjust section's eye held: the photo without it.
         if primary, let peek = editing.peek { peek.reset(&shown.adjust) }
+        // (The border is drawn around the picture, not developed into it: `shownBorder`.)
+        shown.adjust.border = nil
         return shown
+    }
+
+    /// The border drawn around the photo: when it's fitted in the view and no tool works on the photo itself.
+    private var shownBorder: PhotoBorder? {
+        guard !original, !comparing, editing.zoom == nil, !editing.cropping, !shapingMask, !healingSpots, !showingDepth, !pickingBase,
+              !(primary && editing.peek == .border) else { return nil }
+        return (primary ? editing.previewRecord ?? record : record).adjust.border
     }
 
     /// The settings to show the full size for: zoomed in past the preview's own pixels. (Whether its film is the
@@ -2088,7 +2106,11 @@ struct PhotoLoupe: View {
             let fitted = Self.fitted(size, in: CGSize(width: area.width, height: max(area.height - 52, 1)), inset: 14)
             return fitted
         }
-        guard let zoom = editing.zoom else { return Self.fitted(size, in: area, inset: 14) }
+        guard let zoom = editing.zoom else {
+            // With a border, the bordered photo is what's fitted; the photo's own frame is inside it.
+            guard let border = shownBorder else { return Self.fitted(size, in: area, inset: 14) }
+            return PhotoBorder.inner(of: Self.fitted(PhotoBorder.outerSize(picture: size, border), in: area, inset: 14), picture: size, border)
+        }
         let width = Double(size.width) * scaleToFull * zoom / displayScale, height = Double(size.height) * scaleToFull * zoom / displayScale
         let c = clamped(center, width: width, height: height, view: area)
         let x = area.width / 2 + (0.5 - c.x) * width + drag.width, y = area.height / 2 + (0.5 - c.y) * height + drag.height

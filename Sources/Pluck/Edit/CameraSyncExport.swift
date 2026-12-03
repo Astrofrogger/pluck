@@ -61,14 +61,23 @@ enum CameraSyncExport {
         let heard = (recorderFirst ? active.filter(\.isSoundRecorder) + active.filter { !$0.isSoundRecorder } : active).filter(\.hasAudio)
         let audioTrack = Dictionary(uniqueKeysWithValues: heard.enumerated().map { ($0.element.id, $0.offset + 1) })
         var placements: [Placement] = []
-        var video = 0
+        var video = 0, extraAudio = heard.count
         for camera in active {
-            let v: Int? = camera.isSoundRecorder ? nil : { video += 1; return video }()
-            for clip in camera.clips {
-                guard let start = clip.start else { continue }
-                placements.append(Placement(clip: clip, camera: camera.name, videoTrack: v, audioTrack: clip.hasAudio ? audioTrack[camera.id] : nil,
-                                            record: Int(((start - first) * rate).rounded()),
-                                            frames: max(Int((clip.duration * (1 + clip.drift) * rate).rounded()), 1), recorder: camera.isSoundRecorder))
+            // A camera's clips that overlap (two bodies taken for one, a place to check) go on a track of their own, one more
+            // each, so none is written over another.
+            var lanes: [(end: Int, video: Int?, audio: Int?)] = []
+            for clip in camera.clips.filter({ $0.start != nil }).sorted(by: { $0.start! < $1.start! }) {
+                let record = Int(((clip.start! - first) * rate).rounded()), frames = max(Int((clip.duration * (1 + clip.drift) * rate).rounded()), 1)
+                var lane = lanes.firstIndex { $0.end <= record }
+                if lane == nil {
+                    let v: Int? = camera.isSoundRecorder ? nil : { video += 1; return video }()
+                    let a: Int? = lanes.isEmpty ? audioTrack[camera.id] : camera.hasAudio ? { extraAudio += 1; return extraAudio }() : nil
+                    lanes.append((0, v, a))
+                    lane = lanes.count - 1
+                }
+                lanes[lane!].end = record + frames
+                placements.append(Placement(clip: clip, camera: camera.name, videoTrack: lanes[lane!].video,
+                                            audioTrack: clip.hasAudio ? lanes[lane!].audio : nil, record: record, frames: frames, recorder: camera.isSoundRecorder))
             }
         }
         return placements
@@ -207,11 +216,28 @@ enum CameraSyncExport {
     }
 
     /// A marker for each clip the sync isn't sure of (to check by eye): its place, its name, how it was placed.
+    /// (Also one where a clip's drift adds up to a frame or more by its end: Resolve plays it at its own speed, so its end is
+    /// that much off however well its start is synced.)
     static func markers(_ placements: [Placement]) -> [[Any]] {
-        placements.filter { $0.clip.quality != .good }.map { placement in
+        placements.compactMap { placement in
             let clip = placement.clip
-            return [placement.record, placement.camera + " · " + clip.name,
-                    methodName(clip) + " · " + clip.confidence.formatted(.percent.precision(.fractionLength(0)))] as [Any]
+            let drifted = Int((abs(clip.drift) * Double(placement.frames)).rounded())
+            if clip.quality != .good {
+                return [placement.record, placement.camera + " · " + clip.name,
+                        methodName(clip) + " · " + clip.confidence.formatted(.percent.precision(.fractionLength(0)))] as [Any]
+            }
+            guard drifted >= 1 else { return nil }
+            return [placement.record + placement.frames - 1, placement.camera + " · " + clip.name,
+                    String(localized: "Drifts \(drifted) frames by its end")] as [Any]
+        }
+    }
+
+    /// The clips with timecode on a sound channel: that channel (from 1), to take out of their sound in Resolve.
+    static func ltcChannels(_ placements: [Placement]) -> [[Any]] {
+        var seen = Set<String>()
+        return placements.compactMap { placement in
+            guard placement.audioTrack != nil, let channel = placement.clip.ltcChannel, seen.insert(placement.clip.path).inserted else { return nil }
+            return [placement.clip.path, channel] as [Any]
         }
     }
 
@@ -250,7 +276,7 @@ enum CameraSyncExport {
                                                       "audioNames": audioNames.map { [$0.value, $0.key] as [Any] },
                                                       "startTimecode": start ?? "", "bin": bin,
                                                       "bins": used.map { [$0.clip.path, label, $0.camera] as [Any] },
-                                                      "metadata": angles(used), "markers": markers(used), "muted": recorderFirst ? muted(used) : []],
+                                                      "metadata": angles(used), "markers": markers(used), "ltc": ltcChannels(used), "muted": recorderFirst ? muted(used) : []],
                                                      script: ResolveBridge.preamble + script)
             timelines.append(answer["timeline"] as? String ?? made.name)
             placed += answer["placed"] as? Int ?? 0
@@ -293,6 +319,30 @@ if action == "syncTimeline":
     if cmd.get("startTimecode"):
         timeline.SetStartTimecode(cmd["startTimecode"])
     start = timeline.GetStartFrame()
+    # Timecode recorded as sound (LTC) isn't heard: in each of the clip's tracks that channel is replaced by the track's
+    # other channel, a track of LTC only is muted. Before placing, so the timeline's items take it.
+    # shortcut: channels counted over all embedded streams as Resolve's docs show for one; check a two-stream file in real Resolve.
+    for path, channel in cmd.get("ltc", []):
+        clip = known.get(path)
+        if clip is None:
+            continue
+        try:
+            tracks = json.loads(clip.GetAudioMapping() or "{}").get("track_mapping", {})
+            changed = False
+            for track in tracks.values():
+                idx = track.get("channel_idx", [])
+                if channel not in idx:
+                    continue
+                rest = [i for i in idx if i and i != channel]
+                if rest:
+                    track["channel_idx"] = [rest[0] if i == channel else i for i in idx]
+                else:
+                    track["mute"] = True
+                changed = True
+            if changed:
+                clip.SetAudioMapping(json.dumps({"track_mapping": tracks}))
+        except Exception:
+            pass
     infos = []
     for item in cmd["items"]:
         clip = known.get(item["path"])

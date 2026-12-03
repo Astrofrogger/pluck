@@ -11,8 +11,12 @@ struct OffloadView: View {
     @AppStorage("offloadOnlyVideo") private var onlyVideo = false
     /// Started by itself when a camera card goes in (see OffloadCenter).
     @AppStorage(OffloadCenter.autoKey) private var automatic = false
-    /// What would be copied, and how much of it is already on every drive chosen.
-    @State private var already: (count: Int, bytes: Int64)?
+    /// What each ticked card would copy, and how much of it is already on every drive chosen.
+    @State private var found: [URL: (count: Int, bytes: Int64)] = [:]
+    @State private var already: [URL: (count: Int, bytes: Int64)] = [:]
+    /// Each card into a folder named after its camera, inside the shoot folder (see OffloadCenter.add(card:)).
+    @AppStorage(OffloadCenter.cameraFoldersOnKey) private var cameraFolders = true
+    @AppStorage(OffloadCenter.shootKey) private var shoot = ""
     @State private var droppingFrom = false
     @State private var droppingTo = false
     @State private var center = OffloadCenter.shared
@@ -22,11 +26,18 @@ struct OffloadView: View {
     /// The project being set up (a new one, or the one cards go into).
     @State private var editing: (project: OffloadProject, isNew: Bool)?
     @State private var cards: [URL] = []
-    @State private var source: URL?
-    @State private var found: (count: Int, bytes: Int64)?
+    /// Folders chosen to copy (not cards plugged in).
+    @State private var folders: [URL] = []
+    /// The cards and folders ticked to copy, in the order they were ticked.
+    @State private var picked: [URL] = []
+    /// Each ticked card's camera folder (suggested from its clips, changeable) and the camera its clips are from.
+    @State private var cameraNames: [URL: String] = [:]
+    @State private var cameraCards: [URL: CameraCard] = [:]
     private var planKey: String {
-        [source?.path ?? "", "\(onlyVideo)", rootsText, "\(newFolder)", name, project?.id.uuidString ?? ""].joined(separator: "|")
+        [picked.map(\.path).joined(separator: ","), "\(onlyVideo)", rootsText, "\(newFolder)", "\(cameraFolders)", shoot, name,
+         picked.map { cameraNames[$0] ?? "" }.joined(separator: ","), project?.id.uuidString ?? ""].joined(separator: "|")
     }
+    /// The one card's folder name, without camera folders.
     @State private var name = ""
     @State private var problem: String?
     /// For screenshots: these instead of the cards plugged in.
@@ -135,22 +146,26 @@ struct OffloadView: View {
                     fromSide
                     toSide
                     VStack(alignment: .leading, spacing: 2) {
-                        StudioSwitchRow(title: "Only video files", isOn: $onlyVideo)
-                            .help("Only the clips, with the sound and files the camera wrote beside each one (XML, RED and BRAW sidecars); no photos or other files")
+                        StudioSwitchRow(title: "Only video and sound files", isOn: $onlyVideo)
+                            .help("Only the clips and sound recordings, with the files the camera wrote beside each one (XML, RED and BRAW sidecars); no photos or other files")
                         StudioSwitchRow(title: "Eject when done", isOn: $eject)
                             .help("Ejects the card when it’s no longer needed")
                         if project == nil {
+                            StudioSwitchRow(title: "Camera folders", isOn: $cameraFolders)
+                                .help("Each card goes into a folder named after its camera: suggested from its clips, yours to change on the card")
                             HStack(spacing: 10) {
-                                StudioSwitchRow(title: "In a new folder", isOn: $newFolder)
-                                    .help("On: each drive gets a new folder with this name, the card’s files in it. Off: only the card’s contents go, straight into the places chosen.")
+                                if cameraFolders {
+                                    Text("Shoot folder").font(Design.Studio.body)
+                                } else {
+                                    StudioSwitchRow(title: "In a new folder", isOn: $newFolder)
+                                        .help("On: each drive gets a new folder with this name, the card’s files in it. Off: only the card’s contents go, straight into the places chosen.")
+                                }
                                 Spacer(minLength: 0)
-                                if newFolder {
-                                    TextField("Folder", text: $name)
-                                        .textFieldStyle(.plain)
-                                        .font(Design.Studio.body)
-                                        .padding(.horizontal, 10)
-                                        .frame(width: 150, height: 26)
-                                        .background(Design.Studio.backdrop, in: .rect(cornerRadius: Design.Studio.controlRadius, style: .continuous))
+                                if cameraFolders {
+                                    field("Optional", text: $shoot, width: 150)
+                                        .help("A folder the camera folders go in (“Wedding”). Empty: straight onto the drive.")
+                                } else if newFolder, picked.count <= 1 {
+                                    field("Folder", text: $name, width: 150)
                                 }
                             }
                         }
@@ -193,21 +208,26 @@ struct OffloadView: View {
 
     private var fromSide: some View {
         VStack(alignment: .leading, spacing: 8) {
-            sideTitle("Copy from")
-            ForEach(cards, id: \.self) { card in
-                tile(selected: source == card, symbol: "sdcard", title: OffloadCenter.volumeName(card),
-                     detail: source == card ? planText : Self.usedText(card)) { choose(card) }
+            HStack {
+                sideTitle("Copy from")
+                Spacer()
+                if sources.count > 1 {
+                    let all = sources.allSatisfy(picked.contains)
+                    Button(all ? "None" : "All") {
+                        if all { picked = [] } else { for url in sources where !picked.contains(url) { pick(url) } }
+                    }
+                    .buttonStyle(.plain)
+                    .font(Design.Studio.hint)
+                    .foregroundStyle(Design.Studio.textQuiet)
+                }
             }
-            // A folder chosen (not a card plugged in).
-            if let source, !cards.contains(source) {
-                tile(selected: true, symbol: "folder", title: source.lastPathComponent, detail: planText) {}
-                    .help(source.path)
-            }
-            StudioDashedButton(title: source == nil && cards.isEmpty ? "Choose a card or folder…" : "Folder…", symbol: "folder") { pickSource() }
+            ForEach(sources, id: \.self) { url in sourceTile(url) }
+            StudioDashedButton(title: sources.isEmpty ? "Choose a card or folder…" : "Folder…", symbol: "folder") { pickSource() }
         }
         .dropZone(targeted: $droppingFrom) { urls in
-            guard let folder = urls.first(where: Self.isFolder) else { return false }
-            choose(folder)
+            let folders = urls.filter(Self.isFolder)
+            guard !folders.isEmpty else { return false }
+            folders.forEach(choose)
             return true
         }
     }
@@ -216,7 +236,8 @@ struct OffloadView: View {
         VStack(alignment: .leading, spacing: 8) {
             sideTitle("Copy to")
             ForEach(roots, id: \.self) { root in
-                DriveTile(root: root, needed: neededBytes) { removeRoot(root) }
+                // (With what other cards still copy there: each may fit alone, not all of them.)
+                DriveTile(root: root, needed: neededBytes.map { $0 + center.stillToWrite(on: root) }) { removeRoot(root) }
             }
             if roots.count < 4 {
                 StudioDashedButton(title: roots.isEmpty ? "Choose a drive…" : "Add a drive…") { addRoot() }
@@ -290,59 +311,86 @@ struct OffloadView: View {
         Text(title).font(Design.Studio.body).foregroundStyle(Design.Studio.textQuiet)
     }
 
-    /// A card or folder to copy: plum outline and symbol when it's the one chosen.
-    private func tile(selected: Bool, symbol: String, title: String, detail: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: symbol).font(.system(size: 14)).frame(width: 18)
-                    .foregroundStyle(selected ? Design.Brand.pink : Design.Studio.textQuiet)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(Design.Studio.body.weight(.medium)).foregroundStyle(Design.Studio.text).lineLimit(1).truncationMode(.middle)
-                    Text(detail).font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet).lineLimit(1)
+    /// The cards plugged in, then the folders chosen.
+    private var sources: [URL] { cards + folders.filter { !cards.contains($0) } }
+
+    /// A card or folder to copy, ticked or not (plum when ticked), with the camera folder it goes into.
+    private func sourceTile(_ url: URL) -> some View {
+        let on = picked.contains(url), isCard = cards.contains(url)
+        return HStack(spacing: 10) {
+            Button { if on { picked.removeAll { $0 == url } } else { pick(url) } } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.system(size: 14)).frame(width: 18)
+                        .foregroundStyle(on ? Design.Brand.pink : Design.Studio.textQuiet)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(isCard ? OffloadCenter.volumeName(url) : url.lastPathComponent)
+                            .font(Design.Studio.body.weight(.medium)).foregroundStyle(Design.Studio.text).lineLimit(1).truncationMode(.middle)
+                        Text(on ? planText(url) : isCard ? Self.usedText(url) : "")
+                            .font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .contentShape(.rect)
             }
-            .padding(.horizontal, 14)
-            .frame(height: 56)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .studioBox(outline: selected ? Design.rgb(0x8E4C64) : nil)
-            .contentShape(.rect)
+            .buttonStyle(.plain)
+            if on, cameraFolders, project == nil {
+                field("Camera", text: Binding(get: { cameraNames[url] ?? "" }, set: { cameraNames[url] = $0 }), width: 110)
+                    .help("The camera folder this card goes into")
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .frame(height: 56)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .studioBox(outline: on ? Design.rgb(0x8E4C64) : nil)
+        .help(url.path)
+    }
+
+    private func field(_ prompt: LocalizedStringKey, text: Binding<String>, width: CGFloat) -> some View {
+        TextField(prompt, text: text)
+            .textFieldStyle(.plain)
+            .font(Design.Studio.body)
+            .padding(.horizontal, 10)
+            .frame(width: width, height: 26)
+            .background(Design.Studio.backdrop, in: .rect(cornerRadius: Design.Studio.controlRadius, style: .continuous))
     }
 
     // MARK: What will happen
 
-    /// What the chosen card holds for this offload, and how much of it is already there.
-    private var planText: String {
-        guard let found else { return String(localized: "Looking…") }
+    /// What a ticked card holds for this offload, and how much of it is already there.
+    private func planText(_ url: URL) -> String {
+        guard let found = found[url] else { return String(localized: "Looking…") }
         let size = ByteCountFormatter.string(fromByteCount: found.bytes, countStyle: .file)
         var text = String(AttributedString(localized: "^[\(found.count) file](inflect: true), \(size)").characters)
-        if let already, already.count > 0 { text += " · " + String(localized: "\(already.count) already there") }
+        if let already = already[url], already.count > 0 { text += " · " + String(localized: "\(already.count) already there") }
         return text
     }
 
-    /// Bytes still to copy onto each drive.
+    /// Bytes still to copy onto each drive, for all the ticked cards (nil while one is still being looked at).
     private var neededBytes: Int64? {
-        guard let found else { return nil }
-        return found.bytes - (already?.bytes ?? 0)
+        guard !picked.isEmpty, picked.allSatisfy({ found[$0] != nil }) else { return nil }
+        return picked.reduce(0) { $0 + (found[$1]?.bytes ?? 0) - (already[$1]?.bytes ?? 0) }
     }
 
-    private var remaining: Int? { found.map { $0.count - (already?.count ?? 0) } }
+    private var remaining: Int? {
+        guard !picked.isEmpty, picked.allSatisfy({ found[$0] != nil }) else { return nil }
+        return picked.reduce(0) { $0 + (found[$1]?.count ?? 0) - (already[$1]?.count ?? 0) }
+    }
 
     private var canStart: Bool {
-        if let project { return source != nil && !roots.isEmpty && !project.operators.isEmpty && !starting && (found?.count ?? 1) > 0 }
-        return source != nil && !roots.isEmpty && !starting && (!newFolder || !name.trimmingCharacters(in: .whitespaces).isEmpty)
-            && (remaining ?? 1) > 0
+        guard !picked.isEmpty, !roots.isEmpty, !starting, (remaining ?? 1) > 0 else { return false }
+        if let project { return !project.operators.isEmpty }
+        if cameraFolders { return picked.allSatisfy { !(cameraNames[$0] ?? "").trimmingCharacters(in: .whitespaces).isEmpty } }
+        return !newFolder || picked.count > 1 || !name.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     /// The button says what it'll do.
     private var actionTitle: String {
-        if source == nil { return String(localized: "Choose a Card") }
+        if picked.isEmpty { return String(localized: "Choose a Card") }
         if roots.isEmpty { return String(localized: "Choose a Drive") }
         if remaining == 0 { return String(localized: "Nothing New to Copy") }
         guard let bytes = neededBytes else { return String(localized: "Offload") }
         let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        if picked.count > 1 { return String(localized: "Offload \(picked.count) Cards, \(size)") }
         return roots.count == 1 ? String(localized: "Offload \(size)") : String(localized: "Offload \(size) to \(roots.count) drives")
     }
 
@@ -361,33 +409,66 @@ struct OffloadView: View {
     private func refreshCards() {
         // Not the drives the copies go to.
         let targets = Set(roots.compactMap { (try? $0.resourceValues(forKeys: [.volumeURLKey]))?.volume?.standardizedFileURL.path })
+        let before = Set(cards)
         cards = (Self.cardsShown ?? OffloadCenter.cards()).filter { !targets.contains($0.standardizedFileURL.path) }
-        if source == nil, let card = cards.first { choose(card) }
-        if let source, !FileManager.default.fileExists(atPath: source.path) { self.source = nil; found = nil }
+        folders.removeAll { !FileManager.default.fileExists(atPath: $0.path) }
+        picked.removeAll { !sources.contains($0) }
+        // A card that goes in is ticked: Start copies every card in.
+        for card in cards where !before.contains(card) && !picked.contains(card) { pick(card) }
     }
 
+    /// A folder chosen (a drop, the Folder… button, the Library): shown and ticked.
     private func choose(_ url: URL) {
-        source = url
-        found = nil
+        if !cards.contains(url), !folders.contains(url) { folders.append(url) }
+        if !picked.contains(url) { pick(url) }
         problem = nil
-        name = OffloadCenter.suggestedName(for: url)
     }
 
-    /// What the offload would copy, worked out again when anything it depends on changes.
+    /// Ticked: its camera worked out from its clips, and its folder suggested.
+    private func pick(_ url: URL) {
+        if picked.isEmpty { name = OffloadCenter.suggestedName(for: url) }
+        picked.append(url)
+        guard cameraCards[url] == nil else { return }
+        Task {
+            let camera = await Task.detached(priority: .userInitiated) { CameraCard.read(url) }.value
+            cameraCards[url] = camera
+            if (cameraNames[url] ?? "").isEmpty { cameraNames[url] = OffloadCenter.cameraFolder(for: camera) }
+        }
+    }
+
+    /// Where a card's files would go on a drive (for "already there"; a card folder that turns out to be taken gets a number
+    /// when it starts).
+    private func plannedFolder(_ url: URL, in root: URL) -> String {
+        if project != nil { return root.path }
+        if cameraFolders {
+            let parts = [shoot, cameraNames[url] ?? "", OffloadCenter.volumeName(url)]
+                .map { FolderTemplate.safe($0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "-")) }.filter { !$0.isEmpty }
+            return parts.reduce(root) { $0.appendingPathComponent($1) }.path
+        }
+        guard newFolder else { return root.path }
+        return root.appendingPathComponent(picked.count == 1 ? name : OffloadCenter.suggestedName(for: url)).path
+    }
+
+    /// What the ticked cards would copy, worked out again when anything it depends on changes.
     private func plan() async {
-        guard let source else { found = nil; already = nil; return }
         // (In a project, what's already there is worked out once the card's operator is known.)
-        let onlyVideo = onlyVideo, targets = project != nil ? [] : roots.map { newFolder ? $0.appendingPathComponent(name).path : $0.path }
-        found = nil
-        already = nil
-        let (list, there) = await Task.detached(priority: .userInitiated) {
-            let list = OffloadCenter.files(in: source, onlyVideo: onlyVideo)
-            return (list, targets.isEmpty ? [] : OffloadCenter.alreadyThere(list, in: targets))
+        let onlyVideo = onlyVideo, inProject = project != nil
+        let work = picked.map { url in (url, inProject ? [] : roots.map { plannedFolder(url, in: $0) }) }
+        let results = await Task.detached(priority: .userInitiated) {
+            work.map { url, targets in
+                let list = OffloadCenter.files(in: url, onlyVideo: onlyVideo)
+                let there = targets.isEmpty ? [] : OffloadCenter.alreadyThere(list, in: targets)
+                let skipped = list.indices.filter { there.indices.contains($0) && !there[$0].contains(false) }
+                return (url, (list.count, list.reduce(0) { $0 + $1.size }), (skipped.count, skipped.reduce(0) { $0 + list[$1].size }))
+            }
         }.value
         guard !Task.isCancelled else { return }
-        found = (list.count, list.reduce(0) { $0 + $1.size })
-        let skipped = list.indices.filter { there.indices.contains($0) && !there[$0].contains(false) }
-        already = (skipped.count, skipped.reduce(0) { $0 + list[$1].size })
+        found = [:]
+        already = [:]
+        for (url, total, there) in results {
+            found[url] = total
+            already[url] = there
+        }
     }
 
     private func pickCheck() {
@@ -418,7 +499,7 @@ struct OffloadView: View {
     }
 
     private func add(root url: URL) {
-        guard !roots.contains(url), roots.count < 4, url != source else { return }
+        guard !roots.contains(url), roots.count < 4, !picked.contains(url) else { return }
         if let project {
             projects.change(project.id) { $0.drives.append(url.path) }
             refreshCards()
@@ -442,26 +523,39 @@ struct OffloadView: View {
         refreshCards()
     }
 
+    /// Every ticked card, each its own offload (cards from different readers copy side by side).
     private func start() {
-        guard let source else { return }
-        let targets = roots
-        // Not into the card itself.
-        if targets.contains(where: { $0.path.hasPrefix(source.path + "/") || $0 == source }) {
+        let chosen = picked, targets = roots
+        // Not into a card itself.
+        if chosen.contains(where: { card in targets.contains { $0.path.hasPrefix(card.path + "/") || $0 == card } }) {
             problem = String(localized: "A copy can’t go onto the card it comes from.")
             return
         }
         starting = true
         problem = nil
-        if let project {
-            Task {
-                problem = await center.offload(card: source, project: project.id, eject: eject, onlyVideo: onlyVideo)
-                starting = false
-            }
-            return
-        }
-        let folder = newFolder ? name.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "-") : ""
+        let project = project, cameraFolders = cameraFolders, shoot = shoot, newFolder = newFolder, single = chosen.count == 1, folderName = name
         Task {
-            problem = await center.add(source: source, roots: targets, name: folder, eject: eject, onlyVideo: onlyVideo)
+            var problems: [String] = []
+            for card in chosen {
+                let trouble: String?
+                if let project {
+                    trouble = await center.offload(card: card, project: project.id, eject: eject, onlyVideo: onlyVideo)
+                } else if cameraFolders {
+                    let camera = (cameraNames[card] ?? "").trimmingCharacters(in: .whitespaces)
+                    if let read = cameraCards[card] { OffloadCenter.remember(cameraFolder: camera, for: read) }
+                    trouble = await center.add(card: card, roots: targets, shoot: shoot, camera: camera, eject: eject, onlyVideo: onlyVideo)
+                } else {
+                    let folder = newFolder ? (single ? folderName : OffloadCenter.suggestedName(for: card)).trimmingCharacters(in: .whitespaces)
+                        .replacingOccurrences(of: "/", with: "-") : ""
+                    trouble = await center.add(source: card, roots: targets, name: folder, eject: eject, onlyVideo: onlyVideo)
+                }
+                if let trouble {
+                    problems.append(single ? trouble : OffloadCenter.volumeName(card) + ": " + trouble)
+                } else {
+                    picked.removeAll { $0 == card }
+                }
+            }
+            problem = problems.isEmpty ? nil : problems.joined(separator: "\n")
             starting = false
         }
     }
@@ -508,9 +602,15 @@ private struct OffloadRow: View {
                     Text(ByteCountFormatter.string(fromByteCount: job.totalBytes, countStyle: .file)).foregroundStyle(Design.Studio.textQuiet)
                     Spacer()
                     // Every file on every drive and checked: the card can be formatted.
+                    // Every file on two drives or more and checked: the card can be formatted. On one drive only: not yet.
                     if job.problems.isEmpty, job.quick != true, job.partial != true, job.backup == nil {
-                        StudioChip(text: Text("Safe to format"), symbol: "checkmark.seal", colour: Design.Studio.good, tinted: true)
-                            .help("Every file of the card is on \(job.roots.count == 1 ? String(localized: "the drive") : String(localized: "every drive")) and checked against it")
+                        if job.drivesHolding >= 2 {
+                            StudioChip(text: Text("Safe to format"), symbol: "checkmark.seal", colour: Design.Studio.good, tinted: true)
+                                .help("Every file of the card is on \(job.drivesHolding) drives and checked against each")
+                        } else {
+                            StudioChip(text: Text("One copy only"), symbol: "exclamationmark.triangle", colour: Design.Studio.warn, tinted: true)
+                                .help("Every file is checked, but on one drive only. Copy it to a second drive before formatting the card.")
+                        }
                     }
                     if let finished = job.finished {
                         Text(finished.formatted(.dateTime.day().month(.abbreviated))).foregroundStyle(Design.Studio.textQuiet)

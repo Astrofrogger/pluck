@@ -540,6 +540,9 @@ struct PhotoInspector: View {
                     change { var d = $0.adjust.depth ?? PhotoDepthEffects(); edit(&d); $0.adjust.depth = d }
                 }
             }
+            AdjustFold(title: "Border", section: .border, adjust: record.adjust, reset: { resetSection(.border) }) {
+                PhotoBorderControls(border: record.adjust.border) { edit in change { edit(&$0.adjust.border) } }
+            }
             Button("Reset Adjustments") { change { $0.adjust = PhotoAdjustments() } }
                 .buttonStyle(.link)
                 .padding(.horizontal, 8)

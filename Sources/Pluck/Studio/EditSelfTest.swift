@@ -34,6 +34,18 @@ enum EditSelfTest {
             NSApp.terminate(nil)
             return
         }
+        // -PluckScreenshotOnly offload: only Offload (projects, safety, several cards, camera folders, clips, backup, phone).
+        if defaults.string(forKey: "PluckScreenshotOnly") == "offload" {
+            await offloadProjects()
+            await offloadMulti()
+            await offloadClips()
+            await offloadBackup()
+            await offloadPhone()
+            lines.append("done")
+            write()
+            NSApp.terminate(nil)
+            return
+        }
         if defaults.string(forKey: "PluckScreenshotOnly") == "libraryfiles" {
             await libraryFiles()
             lines.append("done")

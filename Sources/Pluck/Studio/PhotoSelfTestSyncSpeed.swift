@@ -41,6 +41,7 @@ extension PhotoSelfTest {
         await withTaskGroup(of: Bool.self) { group in
             for k in 0..<6 {
                 for j in 0..<4 {
+                    // (110 s clips 120 s apart: a camera never records two at once.)
                     let start = 10 + Double(j) * 120 + Double(k) * 3.137 + random()
                     let name = "Cam\(k + 1)/C\(k + 1)_\(String(format: "%03d", j + 1)).mov"
                     shots.append(Shot(name: name, start: start, timecode: k >= 4))
@@ -50,8 +51,8 @@ extension PhotoSelfTest {
                     let out = base.appendingPathComponent(name).path
                     let filters = k % 2 == 0 ? "lowpass=f=3000" : "highpass=f=200"
                     group.addTask {
-                        run(["-ss", String(start), "-t", "150", "-i", set.path, "-f", "lavfi", "-i", "anoisesrc=d=150:c=white:r=16000:a=0.02:seed=\(100 + k * 4 + j)",
-                             "-f", "lavfi", "-i", "color=c=0x\(String(format: "%02x", 40 + k * 30))4040:s=64x36:r=\(fps):d=150",
+                        run(["-ss", String(start), "-t", "110", "-i", set.path, "-f", "lavfi", "-i", "anoisesrc=d=110:c=white:r=16000:a=0.02:seed=\(100 + k * 4 + j)",
+                             "-f", "lavfi", "-i", "color=c=0x\(String(format: "%02x", 40 + k * 30))4040:s=64x36:r=\(fps):d=110",
                              "-filter_complex", "[0:a]\(filters),volume=\(0.5 + Double(k) * 0.15)[a];[a][1:a]amix=inputs=2:normalize=0[m]",
                              "-map", "2:v", "-map", "[m]", "-c:v", "mpeg4", "-q:v", "10", "-c:a", "pcm_s16le", "-shortest"]
                             + (k >= 4 ? ["-timecode", tc] : []) + [out])
@@ -61,6 +62,9 @@ extension PhotoSelfTest {
             for await made in group { ok = ok && made }
         }
         try? fm.removeItem(at: set)
+        // (Each file dated when its take ended, as a camera's are: made all at once here, they'd share one date.)
+        let day = Date(timeIntervalSinceReferenceDate: 817_500_000)
+        for shot in shots { try? fm.setAttributes([.modificationDate: day.addingTimeInterval(shot.start + 110)], ofItemAtPath: base.appendingPathComponent(shot.name).path) }
         guard ok else { return check("sync speed: test clips made", false) }
         note("sync speed: 24 clips made in \(String(format: "%.1f", Date().timeIntervalSince(made))) s")
         let probes = CameraSync.files(in: [base]).compactMap { CameraSync.probe($0.file, root: $0.root, ffprobe: ffprobe) }
@@ -68,7 +72,12 @@ extension PhotoSelfTest {
         check("sync speed: six cameras of four", cameras.count == 6 && cameras.allSatisfy { $0.clips.count == 4 }, cameras.map(\.name).joined(separator: ", "))
         func errors(_ synced: [SyncCamera]) -> [String: Double] {
             let clips = synced.flatMap(\.clips)
-            guard let anchor = clips.first(where: { $0.path.hasSuffix(shots[0].name) }), let a = anchor.start else { return [:] }
+            guard let anchor = clips.first(where: { $0.path.hasSuffix(shots[0].name) }), let a = anchor.start else {
+                note("sync speed: anchor not synced; " + clips.map { "\($0.name) \($0.start.map { String(format: "%.2f", $0) } ?? "-") \($0.method?.rawValue ?? "-") \(String(format: "%.2f", $0.confidence))" }.joined(separator: ", "))
+                return [:]
+            }
+            let missing = clips.filter { $0.start == nil }
+            if !missing.isEmpty { note("sync speed: not placed: " + missing.map { "\($0.name) \($0.method?.rawValue ?? "-") \(String(format: "%.2f", $0.confidence)) rough \($0.rough.map { String(format: "%.1f", $0 - a) } ?? "-") tc \($0.timecode ?? -1) ltc \($0.timecodeFromSound ?? false) audio \($0.hasAudio)" }.joined(separator: ", ")) }
             var out: [String: Double] = [:]
             for shot in shots { out[shot.name] = clips.first { $0.path.hasSuffix(shot.name) }?.start.map { ($0 - a) - (shot.start - shots[0].start) } ?? .infinity }
             return out
@@ -76,6 +85,8 @@ extension PhotoSelfTest {
         var timings: [Double] = []
         var results: [[String: Double]] = []
         for width in [1, CameraSync.width] {
+            // (Each run listens afresh: nothing heard before is remembered.)
+            try? FileManager.default.removeItem(at: SyncCache.rememberedFolder)
             let started = Date(), stages = StageClock()
             let synced = await CameraSync.sync(cameras, options: .init(ffmpeg: ffmpeg, cache: SyncCache(), width: width)) { _, text in stages.mark(text) }
             timings.append(Date().timeIntervalSince(started))

@@ -190,8 +190,8 @@ final class CameraSyncModel {
         let slates = String(localized: "Looking for timecode slates")
         task = Task {
             status = String(localized: "Listening")
-            var result = await CameraSync.sync(input, options: .init(ffmpeg: ffmpeg, sound: { cache.sound($0) }, cache: cache, audioFirst: audioFirst,
-                                                                     shownTimecode: shownTimecode, live: { buffer.add(.event($0)) })) { share, text in
+            var result = await CameraSync.sync(input, options: .init(ffmpeg: ffmpeg, sound: { cache.sound($0) }, piece: { cache.piece($0) }, cache: cache, audioFirst: audioFirst,
+                                                                     shownTimecode: shownTimecode, live: { buffer.add(.event($0)) }, ffprobe: ffprobe, inParts: { cache.worthParts($0) })) { share, text in
                 buffer.add(.progress(share, text == slates ? .reading : share < 0.4 ? .listening : .matching, text))
             }
             flusher.cancel()
@@ -205,6 +205,8 @@ final class CameraSyncModel {
             let missed = result.flatMap(\.clips).filter { $0.start == nil }.count
             var problems: [String] = []
             if missed > 0 { problems.append(String(localized: "Not synced: \(missed). Nudge them into place, or check they’re from this event.")) }
+            let unsure = result.flatMap(\.clips).filter { $0.start != nil && $0.quality != .good }.count
+            if unsure > 0 { problems.append(String(localized: "To check: \(unsure). Pluck isn’t sure of their place.")) }
             for clip in result.flatMap(\.clips) { if let off = clip.slateOff { problems.append("\(clip.name): " + String(localized: "Slate doesn't match: \(off) frames")) } }
             problem = problems.isEmpty ? nil : problems.joined(separator: "\n")
             // Cameras whose timecode the sound moved.
@@ -220,7 +222,8 @@ final class CameraSyncModel {
     /// The placed clips a sync leaves where they are: all but `only`, or all but the fresh ones (none: a full sync).
     static func held(_ clips: [SyncClip], only: UUID?, fresh: Set<UUID>) -> Set<UUID> {
         let keep: (SyncClip) -> Bool = only != nil ? { $0.id != only } : { !fresh.isEmpty && !fresh.contains($0.id) }
-        return Set(clips.filter { $0.start != nil && !$0.locked && keep($0) }.map(\.id))
+        // (Only sure places are held: an unsure one isn't something to match the new cards against.)
+        return Set(clips.filter { $0.start != nil && !$0.locked && $0.quality == .good && keep($0) }.map(\.id))
     }
 
     /// Saved beside the media a moment after a change, once something is placed (see SyncSave).

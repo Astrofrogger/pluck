@@ -1569,7 +1569,7 @@ enum PhotoRender {
         // (Sorted keys: JSONEncoder's own order isn't fixed, so the same edit could get a new name and be made again.)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        if let data = try? encoder.encode(record.adjust) { key += String(decoding: data, as: UTF8.self) }
+        if let data = try? encoder.encode(record.adjust.rendered) { key += String(decoding: data, as: UTF8.self) }
         if record.filmOn, let data = try? encoder.encode(record.film) { key += String(decoding: data, as: UTF8.self) }
         // (Lens Blur and Fog show once the depth finder is there.)
         if record.adjust.depth != nil, PhotoDepth.isReady { key += "|depth" }
@@ -1703,6 +1703,7 @@ enum PhotoRender {
         }
         func finish(_ image: CIImage) -> CIImage {
             var image = image
+            if let border = record.adjust.border { image = PhotoBorder.apply(image, border) }
             let long = max(image.extent.width, image.extent.height)
             if settings.longSide > 0, long > Double(settings.longSide) {
                 image = image.applyingFilter("CILanczosScaleTransform", parameters: ["inputScale": Double(settings.longSide) / long, "inputAspectRatio": 1])

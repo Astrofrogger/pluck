@@ -72,14 +72,25 @@ enum OffloadReport {
             (String(localized: "Date"), finished.formatted(date: .long, time: .shortened)),
             (String(localized: "Source"), "\(job.sourceVolume) (\(job.source))"),
         ]
+        // What production files it under: the project and its day, whose camera, which card.
+        let project = OffloadProjects.shared.project(job.project)
+        if let project {
+            let day = project.day(of: job.started, firstOffload: project.firstOffload(in: OffloadCenter.shared.jobs))
+            facts.append((String(localized: "Project"), project.name + " · " + String(localized: "Day \(day)")))
+        }
+        if let person = project?.person(job.operatorID) { facts.append((String(localized: "Operator"), "\(person.letter) · \(person.name)")) }
+        if let camera = job.camera { facts.append((String(localized: "Camera"), camera)) }
+        if let card = job.card { facts.append((String(localized: "Card"), card)) }
         for (target, volume) in zip(job.targets, job.rootVolumes) { facts.append((String(localized: "Copy"), "\(volume) (\(target))")) }
         facts += [
             (String(localized: "Files"), "\(job.files.count) · \(size)"),
             (String(localized: "Time"), Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated))
                 + " · " + String(localized: "\(speed)/s")),
-            (String(localized: "Checksum"), "xxHash64 · " + String(localized: "every copy read back from the drive")),
-            (String(localized: "Result"), problems == 0 ? String(localized: "Every file matches on every drive.")
-                : String(localized: "\(problems) files couldn’t be copied.")),
+            (String(localized: "Checksum"), "xxHash64 · " + String(localized: "every copy read back from the drive")
+                + (job.checkedAgainstMHL.map { " · " + String(localized: "\($0) files checked against the MHL they came with") } ?? "")),
+            (String(localized: "Result"), problems > 0 ? String(localized: "\(problems) files couldn’t be copied.")
+                : job.partial == true ? String(localized: "Every video and sound file matches on every drive. Only those were copied: the card isn’t complete here.")
+                : String(localized: "Every file matches on every drive.")),
         ]
         let factStyle = NSMutableParagraphStyle()
         factStyle.tabStops = [NSTextTab(textAlignment: .left, location: 90)]
@@ -180,7 +191,7 @@ struct OffloadCheck: Identifiable, Equatable {
     var changed: [String] = []
     var missing: [String] = []
     var extra: [String] = []
-    /// Checksums Pluck can't work out (xxh3, xxh128, C4).
+    /// Checksums Pluck can't work out (xxh3, xxh128).
     var unchecked = 0
     var problem: String?
 
@@ -242,7 +253,8 @@ enum MHL {
                 inHash = false
                 let path = fields["file"] ?? fields["path"]
                 if let path, let kind = MHL.kinds.first(where: { fields[$0] != nil }), let hash = fields[kind] {
-                    items.append(Item(path: path, size: size ?? fields["size"].flatMap { Int64($0) }, kind: kind, hash: hash.lowercased()))
+                    // (A C4 ID is base 58: its capitals count.)
+                    items.append(Item(path: path, size: size ?? fields["size"].flatMap { Int64($0) }, kind: kind, hash: kind == "c4" ? hash : hash.lowercased()))
                 }
             } else if inHash, fields[name] == nil {
                 fields[name] = value
@@ -253,10 +265,10 @@ enum MHL {
 
     /// A file's checksum of this kind, or nil when Pluck can't work it out.
     static func hash(_ path: String, kind: String, progress: (Int64) -> Void, stopped: () -> Bool) -> String? {
-        guard ["xxhash64be", "xxhash64", "xxh64", "md5", "sha1"].contains(kind), let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        guard ["xxhash64be", "xxhash64", "xxh64", "md5", "sha1", "c4"].contains(kind), let handle = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? handle.close() }
         _ = fcntl(handle.fileDescriptor, F_NOCACHE, 1)
-        var xxh = XXH64(), md5 = Insecure.MD5(), sha1 = Insecure.SHA1()
+        var xxh = XXH64(), md5 = Insecure.MD5(), sha1 = Insecure.SHA1(), sha512 = SHA512()
         while true {
             // Stopped, or a read that failed: no hash rather than one of part of the file.
             if stopped() { return nil }
@@ -266,6 +278,7 @@ enum MHL {
             switch kind {
             case "md5": md5.update(data: data)
             case "sha1": sha1.update(data: data)
+            case "c4": sha512.update(data: data)
             default: data.withUnsafeBytes { xxh.update($0) }
             }
             progress(Int64(data.count))
@@ -273,6 +286,7 @@ enum MHL {
         switch kind {
         case "md5": return md5.finalize().map { String(format: "%02x", $0) }.joined()
         case "sha1": return sha1.finalize().map { String(format: "%02x", $0) }.joined()
+        case "c4": return AscMHL.c4(digest: Array(sha512.finalize()))
         default: return String(format: "%016llx", xxh.digest())
         }
     }

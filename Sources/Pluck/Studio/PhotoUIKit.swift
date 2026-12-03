@@ -181,7 +181,7 @@ struct AdjustSlider: View {
 /// The Adjust panel's sections, each with what it holds (to show it's edited, to peek at the photo
 /// without it, and to reset it).
 enum AdjustSection: String, CaseIterable {
-    case light, colour, presence, mixer, curves, colourCurves, warper, wheels, detail, calibration, effects, perspective, lens, depth, negative
+    case light, colour, presence, mixer, curves, colourCurves, warper, wheels, detail, calibration, effects, perspective, lens, depth, negative, border
 
     /// The words it's found by: its name and its tools'.
     var words: [String] {
@@ -215,6 +215,8 @@ enum AdjustSection: String, CaseIterable {
                       String(localized: "Fog"), String(localized: "Haze")]
         case .negative: [String(localized: "Negative"), String(localized: "Film Base"), String(localized: "Density"), String(localized: "Scan"),
                          String(localized: "Invert")]
+        case .border: [String(localized: "Border"), String(localized: "Keyline"), String(localized: "Film Edge"), String(localized: "35mm Frame"),
+                       String(localized: "Frame")]
         }
     }
 
@@ -266,6 +268,8 @@ enum AdjustSection: String, CaseIterable {
             a.depth = nil
         case .negative:
             a.negative = nil
+        case .border:
+            a.border = nil
         }
     }
 }

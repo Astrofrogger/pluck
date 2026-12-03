@@ -51,15 +51,15 @@ enum OffloadWrap {
 
     static func cameraName(_ job: OffloadJob) -> String { job.camera ?? String(localized: "Camera") }
 
-    /// All of one calendar day.
+    /// All of the shoot day a moment is in (5:00 to 5:00, see OffloadProject.shootDayStart).
     static func range(of day: Date) -> ClosedRange<Date> {
-        let start = Calendar.current.startOfDay(for: day)
+        let start = OffloadProject.shootDayStart(day)
         return start...(Calendar.current.date(byAdding: .day, value: 1, to: start)!.addingTimeInterval(-0.001))
     }
 
     /// The days the project has cards on, oldest first.
     static func days(_ project: OffloadProject, _ jobs: [OffloadJob]) -> [Date] {
-        Set(jobs.filter { $0.project == project.id }.map { Calendar.current.startOfDay(for: $0.started) }).sorted()
+        Set(jobs.filter { $0.project == project.id }.map { OffloadProject.shootDayStart($0.started) }).sorted()
     }
 
     static func hours(_ seconds: Double) -> String {
@@ -91,12 +91,12 @@ enum OffloadWrap {
         // Title: the project, and the day or the days.
         var when = String(localized: "All days")
         if let days {
-            let one = Calendar.current.isDate(days.lowerBound, inSameDayAs: days.upperBound)
+            let one = Calendar.current.isDate(OffloadProject.shootDate(days.lowerBound), inSameDayAs: OffloadProject.shootDate(days.upperBound))
             let number = project.day(of: days.lowerBound, firstOffload: first)
-            when = one ? String(localized: "Day \(number)") + " · " + days.lowerBound.formatted(date: .long, time: .omitted)
-                : days.lowerBound.formatted(date: .abbreviated, time: .omitted) + " – " + days.upperBound.formatted(date: .abbreviated, time: .omitted)
+            when = one ? String(localized: "Day \(number)") + " · " + OffloadProject.shootDate(days.lowerBound).formatted(date: .long, time: .omitted)
+                : OffloadProject.shootDate(days.lowerBound).formatted(date: .abbreviated, time: .omitted) + " – " + OffloadProject.shootDate(days.upperBound).formatted(date: .abbreviated, time: .omitted)
         } else if let first, let last = list.last?.started {
-            when = first.formatted(date: .abbreviated, time: .omitted) + " – " + last.formatted(date: .abbreviated, time: .omitted)
+            when = OffloadProject.shootDate(first).formatted(date: .abbreviated, time: .omitted) + " – " + OffloadProject.shootDate(last).formatted(date: .abbreviated, time: .omitted)
         }
         add(String(localized: "Wrap Report"), .systemFont(ofSize: 11, weight: .medium), .gray, after: 2)
         add(project.name, .systemFont(ofSize: 22, weight: .bold), after: 2)

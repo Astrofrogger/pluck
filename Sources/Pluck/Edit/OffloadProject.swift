@@ -46,8 +46,18 @@ struct OffloadProject: Codable, Identifiable, Hashable {
     /// date itself, while there isn't one yet).
     func day(of date: Date, firstOffload: Date? = nil) -> Int {
         let calendar = Calendar.current
-        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: firstOffload ?? date), to: calendar.startOfDay(for: date)).day ?? 0
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: Self.shootDate(firstOffload ?? date)),
+                                           to: calendar.startOfDay(for: Self.shootDate(date))).day ?? 0
         return max(days, 0) + 1
+    }
+
+    /// A shoot day runs from 5:00 to 5:00: cards offloaded after midnight belong to the evening before.
+    nonisolated static let dayStartsAt: TimeInterval = 5 * 3600
+    /// A moment whose calendar day is the shoot day `date` belongs to.
+    nonisolated static func shootDate(_ date: Date) -> Date { date.addingTimeInterval(-dayStartsAt) }
+    /// When the shoot day `date` belongs to started (its 5:00).
+    nonisolated static func shootDayStart(_ date: Date) -> Date {
+        Calendar.current.startOfDay(for: shootDate(date)).addingTimeInterval(dayStartsAt)
     }
 
     /// Whose camera a card is from, or that Pluck has to ask (with who to suggest).
@@ -99,7 +109,7 @@ enum FolderTemplate {
                 let format = DateFormatter()
                 format.calendar = Calendar(identifier: .gregorian)
                 format.dateFormat = argument ?? "yyyy-MM-dd"
-                result += format.string(from: date)
+                result += format.string(from: OffloadProject.shootDate(date))
             case "day": result += padded(day, argument)
             case "letter": result += letter
             case "operator": result += `operator`

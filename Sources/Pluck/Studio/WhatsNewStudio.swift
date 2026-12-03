@@ -7,6 +7,14 @@ import SwiftUI
 extension WhatsNew {
     static var studioReleases: [Release] {
         [
+            Release(version: "4.0.8", items: [
+                Item(symbol: "photo.artframe", title: String(localized: "Photo borders"),
+                     detail: String(localized: "A border, keyline, film edge or 35mm frame around your photos, added when you export.")),
+                Item(symbol: "externaldrive.badge.checkmark", title: String(localized: "Safer offloads"),
+                     detail: String(localized: "Safe to format only once two drives hold the card. ASC MHL, shuttle drives checked against their MHL, and a space check before you start.")),
+                Item(symbol: "waveform.path", title: String(localized: "Faster sync from the NAS"),
+                     detail: String(localized: "Clips on a share sync much faster, a second sync is almost instant, and timecode recorded on a sound track (LTC) is read.")),
+            ]),
             Release(version: "4.0.7", items: [
                 Item(symbol: "envelope", title: String(localized: "Email updates and @mentions"),
                      detail: String(localized: "Clients and your team get an email about new comments; @name reaches the right person.")),

@@ -1,3 +1,4 @@
+import CryptoKit
 import Accelerate
 import Foundation
 import Vision
@@ -55,7 +56,25 @@ struct SyncClip: Identifiable, Hashable, Sendable, Codable {
     /// A proxy whose original isn't here: the only copy of that angle.
     var isProxy = false
 
+    /// Its sound streams' channel counts (ffprobe), and whether its sound was listened to for timecode (LTC), and how to read
+    /// its sound without that channel (nil: as it is).
+    var audioLayout: [Int]?
+    var ltcChecked: Bool?
+    var soundMap: [String]?
+    /// Its timecode was read off a sound channel (LTC).
+    var timecodeFromSound: Bool?
+    /// That channel, counted from 1 over all its sound streams (as Resolve counts a clip's channels): left out of the edit.
+    var ltcChannel: Int?
+    /// The file's size and date when it was read: a saved sync whose file changed since reads it again.
+    var fileSize: Int64?
+    var fileDate: Date?
     var file: URL { URL(fileURLWithPath: path) }
+    /// The file is as it was read (true when that wasn't noted).
+    var unchanged: Bool {
+        guard fileSize != nil || fileDate != nil else { return true }
+        let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        return values?.fileSize.map(Int64.init) == fileSize && values?.contentModificationDate == fileDate
+    }
     var name: String { file.lastPathComponent }
     func time(_ local: Double) -> Double? { start.map { $0 + local * (1 + drift) } }
     var end: Double? { time(duration) }
@@ -125,6 +144,9 @@ enum CameraSync {
     /// A clip's length, rate, sound, timecode and camera (ffprobe; RED and Blackmagic RAW through the raw decoder).
     static func probe(_ file: URL, root: URL, ffprobe: String) -> Probe? {
         var clip = SyncClip(path: file.path)
+        let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        clip.fileSize = values?.fileSize.map(Int64.init)
+        clip.fileDate = values?.contentModificationDate
         if RawFormats.isRawVideo(file) {
             guard let source = try? openRaw(file) else { return nil }
             defer { source.close() }
@@ -166,6 +188,7 @@ enum CameraSync {
         func number(_ value: Any?) -> Double? { (value as? String).flatMap(Double.init) }
         clip.hasVideo = video != nil
         clip.hasAudio = audio != nil
+        clip.audioLayout = streams.filter { $0["codec_type"] as? String == "audio" }.map { $0["channels"] as? Int ?? 1 }
         clip.width = video?["width"] as? Int ?? 0
         clip.height = video?["height"] as? Int ?? 0
         clip.codec = [video?["codec_name"] as? String, video?["profile"] as? String].compactMap { $0 }.joined(separator: " ")
@@ -216,6 +239,15 @@ enum CameraSync {
         return (name.uppercased(), false)
     }
 
+    /// The low-resolution copy a camera wrote beside a clip (DJI's .LRF): the same sound in a small file, listened to instead.
+    static func lowRes(_ file: URL) -> URL? {
+        for kind in ["LRF", "lrf"] {
+            let url = file.deletingPathExtension().appendingPathExtension(kind)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        return nil
+    }
+
     /// How much a clip looks like a proxy: in a proxy folder, a proxy's mark in its name, a proxy codec.
     static func proxyLook(_ clip: SyncClip) -> Int {
         let codec = clip.codec.lowercased()
@@ -234,7 +266,9 @@ enum CameraSync {
             let frame = 1.5 / max(proxy.fps, 24)
             let named = bases[baseName(proxy).name] ?? []
             // (Resolve's OptimizedMedia has names of its own: there, the timecode has to match.)
-            let timed = inProxyFolder(proxy) && proxy.timecode != nil ? videos.filter { $0.timecode.map { abs($0 - proxy.timecode!) < frame } ?? false } : []
+            var timed = inProxyFolder(proxy) && proxy.timecode != nil ? videos.filter { $0.id != proxy.id && ($0.timecode.map { abs($0 - proxy.timecode!) < frame } ?? false) } : []
+            // (Jam-synced cameras share timecode: only a timecode no other clip has tells which original it is.)
+            if timed.count > 1 { timed = [] }
             let original = (named + timed).filter { o in
                 guard o.id != proxy.id, abs(o.duration - proxy.duration) < frame else { return false }
                 if let a = o.timecode, let b = proxy.timecode, abs(a - b) >= frame { return false }
@@ -377,6 +411,9 @@ enum CameraSync {
         var ffmpeg: String
         /// The sound of a clip as a file ffmpeg reads (RED and BRAW: made by the raw decoder).
         var sound: @Sendable (SyncClip) -> URL? = { $0.file }
+        /// Where short pieces of a clip's sound are read (the exact match): its sound copy if one was made, else the clip
+        /// (a few seconds read off a share are quick; a whole copy for them isn't). Nil: `sound`.
+        var piece: (@Sendable (SyncClip) -> URL?)? = nil
         /// Sound already measured, kept between syncs.
         var cache: SyncCache?
         /// Sound before timecode, for a shoot whose timecode can't be trusted.
@@ -387,6 +424,12 @@ enum CameraSync {
         var width = CameraSync.width
         /// What's happening as it happens, to show it.
         var live: (@Sendable (Live) -> Void)?
+        /// For a clip read before its sound streams were noted (a saved sync): their channels.
+        var ffprobe: String?
+        /// Clips listened to in parts first (long clips on a share: their sound is in many small pieces there, each read
+        /// apart): `partLength` seconds every `partEvery`. One that can't be placed from them is listened to in full.
+        var inParts: (@Sendable (SyncClip) -> Bool)? = nil
+        var partEvery = 300.0, partLength = 60.0
     }
 
     enum Live: Sendable {
@@ -404,13 +447,36 @@ enum CameraSync {
     /// What the sound of each clip is like, every 10 ms: the onset curve and its six bands.
     private struct Heard {
         var channels: [[Float]]
+        /// Listened to in parts (a long clip on a share, first): the stretches heard, in values; nil: all of it.
+        var parts: [Range<Int>]? = nil
         var count: Int { channels.first?.count ?? 0 }
+    }
+
+    /// The times a clip is listened to in parts: `length` seconds every `every` (a last one too short to match left out).
+    static func partWindows(duration: Double, every: Double, length: Double) -> [ClosedRange<Double>] {
+        stride(from: 0.0, to: duration, by: every).map { $0...min($0 + length, duration) }.filter { $0.upperBound - $0.lowerBound >= min(length, 35) }
+    }
+
+    /// Those times in values (100 a second), less the first few of each (the sound starting there isn't a sound).
+    static func partRanges(_ windows: [ClosedRange<Double>], frames: Int, skip: Int) -> [Range<Int>] {
+        windows.compactMap { w in
+            let at = Int((w.lowerBound / AudioFeatures.step).rounded()), to = min(at + Int(((w.upperBound - w.lowerBound) / AudioFeatures.step).rounded()) - 1, frames)
+            return at + skip < to ? (at + skip)..<to : nil
+        }
     }
 
     /// Syncs every clip that isn't locked: timecode (embedded or a slate) checked by sound, then
     /// sound, then light flashes (sound first with `audioFirst`); clock times give what's left a
     /// rough place. `progress` gets a share (0…1) and what's happening.
+    /// For the self-tests: every clip listened to in parts (seconds every, seconds long).
+    nonisolated(unsafe) static var forceParts: (every: Double, length: Double)?
+    /// For the self-tests: clips heard in parts, and those that then had to be heard in full.
+    nonisolated(unsafe) static var partsHeard = 0, partsRelistened = 0
+    nonisolated(unsafe) static var partsWhy: [String] = []
+
     static func sync(_ cameras: [SyncCamera], options: Options, progress: @escaping @Sendable (Double, String) -> Void = { _, _ in }) async -> [SyncCamera] {
+        var options = options
+        if let forced = forceParts { options.inParts = { _ in true }; options.partEvery = forced.every; options.partLength = forced.length }
         var cameras = cameras
         let all = cameras.indices.flatMap { c in cameras[c].clips.indices.map { (c, $0) } }
         for (c, i) in all where !cameras[c].clips[i].locked {
@@ -436,7 +502,24 @@ enum CameraSync {
             cameras[c].clips[i].shown = found?.shown ?? []
             cameras[c].clips[i].slateChecked = true
         }
-        var sound = await bySound(cameras, options: options, progress: progress)
+        // Timecode recorded as sound (a Tentacle into a camera's audio input): read once per clip.
+        let ltcWaiting = all.filter { cameras[$0.0].clips[$0.1].hasAudio && cameras[$0.0].clips[$0.1].ltcChecked != true && !RawFormats.isRawVideo(cameras[$0.0].clips[$0.1].file) }
+        if !ltcWaiting.isEmpty { progress(0, String(localized: "Looking for timecode on sound tracks")) }
+        let ltcKnown = cameras
+        let ltcFound = await each(ltcWaiting, width: options.width) { c, i -> (layout: [Int], found: LTC.Found?) in
+            let clip = ltcKnown[c].clips[i]
+            guard !Task.isCancelled else { return ([], nil) }
+            let layout = clip.audioLayout ?? options.ffprobe.map { LTC.layout(clip.file, ffprobe: $0) } ?? []
+            return (layout, await LTC.find(in: clip.file, layout: layout, fps: clip.fps, audioOffset: clip.audioOffset, ffmpeg: options.ffmpeg))
+        }
+        if Task.isCancelled { return cameras }
+        for ((c, i), result) in zip(ltcWaiting, ltcFound) {
+            cameras[c].clips[i].ltcChecked = true
+            if cameras[c].clips[i].audioLayout == nil, !result.layout.isEmpty { cameras[c].clips[i].audioLayout = result.layout }
+            guard let found = result.found else { continue }
+            Self.useLTC(found, on: &cameras[c].clips[i])
+        }
+        var sound = await bySound(cameras, options: options, last: options.audioFirst, progress: progress)
         if Task.isCancelled { return sound }
         let heard = sound
         resolveSlates(&cameras, sound: heard)
@@ -449,12 +532,39 @@ enum CameraSync {
             progress(0.8, String(localized: "Checking timecode"))
             placeByTimecode(&cameras)
         }
+        // Clips whose sound overlaps nothing the first round placed (a set only timecode cameras also filmed), or that it placed
+        // too unsure to keep (a wrong match then): matched again, against everything placed now (the sound is kept from the
+        // first round).
+        func open(_ c: Int, _ i: Int) -> Bool {
+            let clip = cameras[c].clips[i]
+            return !clip.locked && clip.method != .manual && (clip.start == nil || clip.confidence < unsure)
+        }
+        if !options.audioFirst, all.contains(where: { open($0.0, $0.1) && cameras[$0.0].clips[$0.1].hasAudio }),
+           all.contains(where: { cameras[$0.0].clips[$0.1].start != nil && !open($0.0, $0.1) }) {
+            progress(0.8, String(localized: "Matching what's left"))
+            var known = cameras
+            for (c, i) in all where open(c, i) { known[c].clips[i].start = nil }
+            let again = await bySound(known, options: options, last: true, progress: progress)
+            if Task.isCancelled { return cameras }
+            for (c, i) in all where open(c, i) && again[c].clips[i].start != nil && again[c].clips[i].confidence > cameras[c].clips[i].confidence {
+                cameras[c].clips[i] = again[c].clips[i]
+            }
+        }
         // Cameras without sound (or whose sound didn't match): light flashes.
         if all.contains(where: { cameras[$0.0].clips[$0.1].start == nil && cameras[$0.0].clips[$0.1].hasVideo }) {
             progress(0.85, String(localized: "Looking for flashes"))
             await placeByFlashes(&cameras, options: options)
         }
         joinRollovers(&cameras)
+        // Never forced: a place too unsure to use (under 0.4) is left out; the clip is shown not synced, at its clock's rough
+        // place, to be placed by hand.
+        for (c, i) in all where !cameras[c].clips[i].locked && cameras[c].clips[i].method != .manual && cameras[c].clips[i].start != nil
+            && cameras[c].clips[i].confidence < unsure {
+            cameras[c].clips[i].start = nil
+            cameras[c].clips[i].method = nil
+            cameras[c].clips[i].confidence = 0
+            cameras[c].clips[i].drift = 0
+        }
         for (c, i) in all where cameras[c].clips[i].start == nil { cameras[c].clips[i].rough = clockHint(cameras, c, i, shared: true) }
         checkSlates(&cameras)
         progress(1, "")
@@ -462,7 +572,8 @@ enum CameraSync {
     }
 
     /// Every clip with sound placed by its sound alone (the master's frame, or the locked clips').
-    private static func bySound(_ cameras: [SyncCamera], options: Options, progress: @escaping @Sendable (Double, String) -> Void) async -> [SyncCamera] {
+    /// `last`: the last round of matching (what's left): clips heard in parts that still aren't placed are heard in full.
+    private static func bySound(_ cameras: [SyncCamera], options: Options, last: Bool = false, progress: @escaping @Sendable (Double, String) -> Void) async -> [SyncCamera] {
         var cameras = cameras
         let all = cameras.indices.flatMap { c in cameras[c].clips.indices.map { (c, $0) } }
         // Matching by sound works in each clip's sound time (its sound can start a moment after its picture).
@@ -475,28 +586,64 @@ enum CameraSync {
         // 1. Listen to every clip (several at once; a clip's proxy where there is one: smaller, quicker over a network).
         let sounding = all.filter { cameras[$0.0].clips[$0.1].hasAudio }.map { cameras[$0.0].clips[$0.1] }
         let listened = Counter()
-        let heardList = await each(sounding, width: options.width) { clip -> (UUID, Heard)? in
+        // The first values jump just for the sound starting (nothing before it): left out, or every clip's start "matches".
+        let skip = Int(AudioFeatures.latency / AudioFeatures.step) + 3
+        @Sendable func listen(_ clip: SyncClip, partly: Bool) async -> Heard? {
             if Task.isCancelled { return nil }
             // (Kept per file read: a proxy's rough listen isn't reused for its original.)
-            let proxy = options.width > 1 ? clip.proxy.map { URL(fileURLWithPath: $0) } : nil
-            if let known = options.cache?.heard(proxy?.path ?? clip.path) ?? (proxy != nil ? options.cache?.heard(clip.path) : nil) { return (clip.id, Heard(channels: known)) }
+            // (Not with a timecode channel: its proxy's channels may be laid out otherwise; it's kept apart in the cache.)
+            let proxy = options.width > 1 && clip.soundMap == nil ? (clip.proxy.map { URL(fileURLWithPath: $0) } ?? Self.lowRes(clip.file)) : nil
+            // (In parts only without a proxy: a proxy's sound is quick to read whole.)
+            let partly = partly && proxy == nil
+            let windows = partly ? partWindows(duration: clip.duration, every: options.partEvery, length: options.partLength) : []
+            let frames = Int(clip.duration / AudioFeatures.step) + 1
+            let parts = partly ? partRanges(windows, frames: frames, skip: skip) : nil
+            let key = (clip.soundMap == nil ? clip.path : clip.path + "|without timecode") + (partly ? "|parts \(Int(options.partEvery)) \(Int(options.partLength))" : "")
+            if let known = options.cache?.heard(proxy?.path ?? key) ?? (proxy != nil ? options.cache?.heard(clip.path) : nil) { return Heard(channels: known, parts: parts) }
             options.live?(.listening(clip.id))
             defer { options.live?(.heard(clip.id)) }
             let number = listened.next()
             progress(Double(number) / Double(max(sounding.count, 1)) * 0.4, String(localized: "Listening to \(clip.name)"))
+            if partly, let parts {
+                // Each part read on its own (from a copy of only those parts' sound, on a share), measured, and laid at its
+                // place in curves the clip's length; nothing between them.
+                let skipSound = max(0, clip.audioOffset)
+                let source = options.cache?.partCopy(clip.file, parts: windows.map { ($0.lowerBound + skipSound - 2)...($0.upperBound + skipSound + 2) }) ?? clip.file
+                var channels: [[Float]]?
+                for (window, range) in zip(windows, parts) {
+                    guard !Task.isCancelled, let samples = try? await AudioFeatures.samples(of: source, ffmpeg: options.ffmpeg, from: window.lowerBound + skipSound,
+                                                                                        duration: window.upperBound - window.lowerBound, map: clip.soundMap) else { continue }
+                    let features = AudioFeatures(samples: samples)
+                    let curves = [features.onset] + features.bands
+                    if channels == nil { channels = Array(repeating: [Float](repeating: 0, count: frames), count: curves.count) }
+                    let at = Int((window.lowerBound / AudioFeatures.step).rounded())
+                    for c in curves.indices { for k in range where k - at < curves[c].count { channels![c][k] = curves[c][k - at] } }
+                }
+                guard let channels else { return nil }
+                options.cache?.keep(key, channels)
+                return Heard(channels: channels, parts: parts)
+            }
             // (The proxy only for this rough listen: the exact match reads the original.)
-            var samples: [Float]?, read = clip.path
-            if let proxy { samples = try? await AudioFeatures.samples(of: proxy, ffmpeg: options.ffmpeg); if samples != nil { read = proxy.path } }
-            if samples == nil, let file = options.sound(clip) { samples = try? await AudioFeatures.samples(of: file, ffmpeg: options.ffmpeg) }
+            var samples: [Float]?, read = key
+            if let proxy {
+                samples = try? await AudioFeatures.samples(of: options.cache?.local(proxy) ?? proxy, ffmpeg: options.ffmpeg)
+                if samples != nil { read = proxy.path }
+            }
+            if samples == nil, let file = options.sound(clip) { samples = try? await AudioFeatures.samples(of: file, ffmpeg: options.ffmpeg, map: clip.soundMap) }
             guard let samples else { return nil }
             let features = AudioFeatures(samples: samples)
-            // The first values jump just for the sound starting (nothing before it): left out, or every clip's start "matches".
-            let skip = Int(AudioFeatures.latency / AudioFeatures.step) + 3
             let channels = ([features.onset] + features.bands).map { curve in curve.enumerated().map { $0.offset < skip ? 0 : $0.element } }
             options.cache?.keep(read, channels)
-            return (clip.id, Heard(channels: channels))
+            return Heard(channels: channels)
         }
-        let heard = Dictionary(heardList.compactMap { $0 }, uniquingKeysWith: { a, _ in a })
+        func wantsParts(_ clip: SyncClip) -> Bool {
+            options.width > 1 && (options.inParts?(clip) ?? false) && clip.duration >= options.partEvery * 2
+        }
+        let heardList = await each(sounding, width: options.width) { clip -> (UUID, Heard)? in
+            await listen(clip, partly: wantsParts(clip)).map { (clip.id, $0) }
+        }
+        var heard = Dictionary(heardList.compactMap { $0 }, uniquingKeysWith: { a, _ in a })
+        partsHeard += heard.values.filter { $0.parts != nil }.count
         if Task.isCancelled { return cameras }
         // 2. By sound: the master's longest clip first, then whatever matches what's placed, round by round.
         let master = Self.master(cameras)
@@ -508,12 +655,13 @@ enum CameraSync {
             cameras[master].clips[anchor].confidence = 1
             options.live?(.placed(cameras[master].clips[anchor]))
         }
+        for pass in 0..<2 {
         for round in 0..<8 {
             if Task.isCancelled { return cameras }
             let placed = all.filter { cameras[$0.0].clips[$0.1].start != nil && heard[cameras[$0.0].clips[$0.1].id] != nil }
             let waiting = all.filter { cameras[$0.0].clips[$0.1].start == nil && heard[cameras[$0.0].clips[$0.1].id] != nil }
             guard !placed.isEmpty, !waiting.isEmpty else { break }
-            let composite = Composite(placed.map { (cameras[$0.0].clips[$0.1], heard[cameras[$0.0].clips[$0.1].id]!.channels) })
+            let composite = Composite(placed.map { (cameras[$0.0].clips[$0.1], heard[cameras[$0.0].clips[$0.1].id]!.channels, heard[cameras[$0.0].clips[$0.1].id]!.parts) })
             let others = placed.map { cameras[$0.0].clips[$0.1] }
             let masterClips = master.map { Set(cameras[$0].clips.map(\.id)) } ?? []
             let known = cameras
@@ -526,13 +674,22 @@ enum CameraSync {
                 clip.confidence = match.confidence
                 clip.method = .audio
                 func worth(_ o: SyncClip) -> Double { overlap(o, clip) * o.confidence * (masterClips.contains(o.id) ? 2 : 1) * (o.drift == 0 ? 1.5 : 1) }
-                guard let reference = others.filter({ o in !known[c].clips.contains { $0.id == o.id } && overlap(o, clip) > 10 }).max(by: { worth($0) < worth($1) })
-                    ?? others.max(by: { overlap($0, clip) < overlap($1, clip) }),
+                // (Never its own camera's: a camera doesn't record two clips at once.)
+                let candidates = others.filter { o in !known[c].clips.contains { $0.id == o.id } }
+                guard let reference = candidates.filter({ overlap($0, clip) > 10 }).max(by: { worth($0) < worth($1) })
+                    ?? candidates.max(by: { overlap($0, clip) < overlap($1, clip) }),
                       overlap(reference, clip) > 1,
-                      let fine = await fine(clip, reference: reference, around: match.at, options: options, windows: quick ? 3 : 24) else { return (clip, nil) }
+                      let fine = await fine(clip, reference: reference, around: match.at, options: options, windows: quick ? 3 : 24) else {
+                    // Not confirmed on the waveforms: never sure.
+                    clip.confidence = min(clip.confidence, 0.6)
+                    return (clip, nil)
+                }
                 clip.start = fine.start
                 clip.drift = fine.drift
-                clip.confidence = min(1, (clip.confidence + fine.confidence) / 2 + 0.2)
+                // The waveforms confirm a place, they don't make an unclear one unique: no surer than the onsets were clear
+                // (+0.3), nor than what it was matched against.
+                clip.confidence = min(1, (clip.confidence + fine.confidence) / 2 + 0.2, match.confidence + 0.3)
+                if reference.confidence < 0.7, !reference.locked { clip.confidence = min(clip.confidence, 0.65) }
                 return (clip, fine)
             }
             // Each waiting clip against what was placed before this round (several at once).
@@ -543,22 +700,43 @@ enum CameraSync {
                 progress(0.4 + 0.35 * Double(matched.next()) / Double(waiting.count) / Double(round + 1), String(localized: "Matching \(clip.name)"))
                 // Where the camera's clock puts it (its clock offset known from its placed clips) narrows the search.
                 let hint = clip.clockFromFile ? nil : clockHint(known, c, i, shared: false)
-                let matches = narrowed(coarse(heard[clip.id]!.channels, composite), hint: hint)
+                let matches = narrowed(coarse(heard[clip.id]!.channels, composite, parts: heard[clip.id]!.parts), hint: hint)
                 guard let first = matches.first else { return nil }
-                if first.confidence >= 0.35 { return await refined(c, clip, first, quick: false).0 }
-                // Not clear from the onsets (a steady beat repeats): the likely places checked on the waveform itself.
-                for match in matches {
-                    let (found, fine) = await refined(c, clip, match, quick: true)
-                    guard let fine, fine.confidence >= 0.5 else { continue }
-                    var placed = await refined(c, clip, Match(start: found.start!, confidence: 0.3, at: match.at, drift: found.drift), quick: false).0
+                var result: SyncClip?
+                if first.confidence >= 0.35 {
+                    result = await refined(c, clip, first, quick: false).0
+                } else {
+                    // Not clear from the onsets (a steady beat repeats, a song played twice): every likely place checked on the
+                    // waveform itself; sure only when the best is clearly better than the next (one bar off can match too).
+                    var tried: [(clip: SyncClip, fine: Double, at: Double)] = []
+                    for match in matches {
+                        let (found, fine) = await refined(c, clip, match, quick: true)
+                        if let fine, fine.confidence >= 0.5 { tried.append((found, fine.confidence, match.at)) }
+                    }
+                    guard let best = tried.max(by: { $0.fine < $1.fine }) else { return nil }
+                    let next = tried.filter { abs($0.clip.start! - best.clip.start!) > 0.3 }.map(\.fine).max() ?? 0
+                    // Repeats it can't tell apart (one bar off sounds the same): not placed, not guessed.
+                    guard next < best.fine * 0.6 else { return nil }
+                    var placed = await refined(c, clip, Match(start: best.clip.start!, confidence: 0.5, at: best.at, drift: best.clip.drift), quick: false).0
                     placed.confidence = max(placed.confidence, 0.5)
-                    return placed
+                    result = placed
                 }
-                return nil
+                // Far from where its own camera's clock puts it (its other clips placed): to check, not sure. (A cap, not a
+                // no: a clock can jump after a battery change. A camera dating a take at its end: the take's length more.)
+                if var placed = result, let hint, let start = placed.start, abs(start - hint) > 600 + clip.duration {
+                    placed.confidence = min(placed.confidence, 0.4)
+                    result = placed
+                }
+                return result
             }
             var found = 0
             for ((c, i), result) in zip(waiting, results) {
-                guard let result else { continue }
+                guard var result else { continue }
+                // A camera can't record two clips at once: overlapping one of its own placed clips, it's to check.
+                if let a = result.start, let b = result.end,
+                   cameras[c].clips.contains(where: { o in o.id != result.id && o.start != nil && min(b, o.end!) - max(a, o.start!) > 1 }) {
+                    result.confidence = min(result.confidence, 0.3)
+                }
                 cameras[c].clips[i] = result
                 found += 1
                 // (Shown in picture time.)
@@ -567,6 +745,28 @@ enum CameraSync {
                 options.live?(.placed(shown))
             }
             guard found > 0 else { break }
+        }
+            // Clips heard in parts that couldn't be placed from them, or not surely: listened to in full, and matched again
+            // (so listening in parts is only ever quicker, never a sync missed).
+            guard pass == 0, last else { break }
+            let partly = all.filter { c, i in
+                let clip = cameras[c].clips[i]
+                return heard[clip.id]?.parts != nil && !clip.locked && clip.method != .manual && (clip.start == nil || clip.confidence < unsure)
+            }
+            guard !partly.isEmpty, !Task.isCancelled else { break }
+            partsRelistened += partly.count
+            partsWhy += partly.map { c, i in
+                let clip = cameras[c].clips[i]
+                return "\(clip.name) \(Int(clip.duration)) s: " + (clip.start == nil ? "not placed" : String(format: "%.2f %@", clip.confidence, clip.method?.rawValue ?? ""))
+            }
+            let whole = await each(partly.map { cameras[$0.0].clips[$0.1] }, width: options.width) { clip in await listen(clip, partly: false) }
+            for ((c, i), full) in zip(partly, whole) {
+                guard let full else { continue }
+                heard[cameras[c].clips[i].id] = full
+                cameras[c].clips[i].start = nil
+                cameras[c].clips[i].method = nil
+                cameras[c].clips[i].confidence = 0
+            }
         }
         shift(-1)
         return cameras
@@ -615,8 +815,10 @@ enum CameraSync {
     private struct Composite {
         var origin: Double
         var channels: [[Float]]
+        /// Where something placed is heard (a gap between placed clips is silence, not sound to match).
+        var covered: [Bool] = []
 
-        init(_ placed: [(SyncClip, [[Float]])]) {
+        init(_ placed: [(SyncClip, [[Float]], [Range<Int>]?)]) {
             let step = AudioFeatures.step
             let first = placed.compactMap(\.0.start).min() ?? 0
             let last = placed.compactMap { $0.0.time(Double($0.1.first?.count ?? 0) * step) }.max() ?? first
@@ -625,9 +827,11 @@ enum CameraSync {
             let bands = placed.first?.1.count ?? 0
             var sums = [[Float]](repeating: [Float](repeating: 0, count: length), count: bands)
             var counts = [Float](repeating: 0, count: length)
-            for (clip, curves) in placed {
+            for (clip, curves, parts) in placed {
                 guard let start = clip.start else { continue }
-                for k in 0..<(curves.first?.count ?? 0) {
+                // (Heard in parts: only those; between them nothing was heard, it isn't silence to match.)
+                let count = curves.first?.count ?? 0
+                for k in (parts ?? [0..<count]).flatMap({ Array($0.clamped(to: 0..<count)) }) {
                     let index = Int(((start + Double(k) * step * (1 + clip.drift) - first) / step).rounded())
                     guard index >= 0, index < length else { continue }
                     counts[index] += 1
@@ -636,6 +840,7 @@ enum CameraSync {
             }
             for b in 0..<bands { for k in 0..<length where counts[k] > 1 { sums[b][k] /= counts[k] } }
             channels = sums
+            covered = counts.map { $0 > 0 }
         }
     }
 
@@ -653,12 +858,19 @@ enum CameraSync {
     /// blur the match) searched at 25 values a second, the best few places checked at 100, the
     /// clearest piece kept.
     /// The best first; then the other likely places of the same piece (a steady beat makes several), unconfirmed.
-    private static func coarse(_ curves: [[Float]], _ composite: Composite) -> [Match] {
+    private static func coarse(_ curves: [[Float]], _ composite: Composite, parts: [Range<Int>]? = nil) -> [Match] {
         let count = curves.first?.count ?? 0, piece = min(count, 3000)
         guard piece >= 300, (composite.channels.first?.count ?? 0) >= 300 else { return [] }
         // Half-minute pieces along the clip (up to eight), so a piece lies inside what's placed even when the clip only partly does.
         let pieces = count > piece ? min(8, Int(ceil(Double(count) / Double(piece) * 1.5))) : 1
-        let starts = (0..<pieces).map { pieces == 1 ? 0 : (count - piece) * $0 / (pieces - 1) }
+        var starts = (0..<pieces).map { pieces == 1 ? 0 : (count - piece) * $0 / (pieces - 1) }
+        // Heard in parts: the pieces from inside the parts (up to eight, spread over them).
+        if let parts {
+            let room = parts.filter { $0.count >= piece }
+            guard !room.isEmpty else { return [] }
+            let picked = room.count <= 8 ? room : (0..<8).map { room[$0 * (room.count - 1) / 7] }
+            starts = picked.map { $0.lowerBound + ($0.count - piece) / 2 }
+        }
         let wide = composite.channels.map { decimated($0, 4) }
         var best: (lag: Int, from: Int, peak: Float, second: Float, others: [Int])?
         var clear: [(lag: Int, from: Int)] = []
@@ -687,6 +899,9 @@ enum CameraSync {
         guard let best, best.peak > 0 else { return [] }
         let clarity = Double(1 - max(best.second, 0) / best.peak)
         var confidence = min(1, clarity / 0.4) * min(1, Double(best.peak) / 0.3)
+        // How much of the piece really lies over placed sound there (gaps between placed clips are zeros, not sound).
+        let heard = (0..<piece).filter { k in composite.covered.indices.contains(best.lag + k) && composite.covered[best.lag + k] }.count
+        let tooLittle = Double(heard) < min(1000, Double(piece) * 0.5)
         let step = AudioFeatures.step
         // Pieces that agree on one line: surer, and the line's slope is the drift (to 1/10,000 or so).
         var drift = 0.0
@@ -699,6 +914,7 @@ enum CameraSync {
             if abs(drift) < 0.0001 { drift = 0 }
             confidence = min(1, confidence + 0.25 * Double(agreeing.count))
         }
+        if tooLittle { confidence = min(confidence, 0.3) }
         let at = Double(best.from + piece / 2) * step
         return [Match(start: composite.origin + (Double(best.lag) - Double(best.from) * (1 + drift)) * step, confidence: confidence, at: at, drift: drift)]
             + best.others.map { Match(start: composite.origin + Double($0 - best.from) * step, confidence: 0, at: at) }
@@ -821,7 +1037,7 @@ enum CameraSync {
 
     // MARK: Fine: the waveforms themselves, along the overlap
 
-    struct Fine {
+    struct Fine: Codable {
         var start: Double
         var drift: Double
         var confidence: Double
@@ -834,9 +1050,23 @@ enum CameraSync {
     /// each one searched close to where the ones before put it. A straight line through them gives
     /// the exact start and the drift between the two clocks.
     static func fine(_ clip: SyncClip, reference: SyncClip, around: Double, options: Options, windows: Int = 24) async -> Fine? {
+        // The same two clips, placed the same, matched near the same place: as it came out before (a sync again doesn't read
+        // the pieces off a share again). Kept with what was heard (see SyncCache.remembered).
+        guard options.cache != nil, let start = clip.start, let refStart = reference.start else {
+            return await measuredFine(clip, reference: reference, around: around, options: options, windows: windows)
+        }
+        let key = [clip.path, (clip.soundMap ?? []).joined(separator: " "), reference.path, (reference.soundMap ?? []).joined(separator: " "),
+                   String(format: "%.5f %.5f %.5f %.4f %.4f %d", start, refStart, around, clip.audioOffset, reference.audioOffset, windows)].joined(separator: "|")
+        if let known = SyncCache.rememberedFine(key, files: [clip.file, reference.file]) { return known.fine }
+        let fine = await measuredFine(clip, reference: reference, around: around, options: options, windows: windows)
+        if !Task.isCancelled { SyncCache.rememberFine(key, files: [clip.file, reference.file], fine) }
+        return fine
+    }
+
+    private static func measuredFine(_ clip: SyncClip, reference: SyncClip, around: Double, options: Options, windows: Int) async -> Fine? {
         // (ffmpeg seeks from the file's start: the picture's, when the sound starts after it.)
         let skipClip = max(0, clip.audioOffset), skipReference = max(0, reference.audioOffset)
-        guard let start = clip.start, let refStart = reference.start, let clipSound = options.sound(clip), let refSound = options.sound(reference) else { return nil }
+        guard let start = clip.start, let refStart = reference.start, let clipSource = (options.piece ?? options.sound)(clip), let refSource = (options.piece ?? options.sound)(reference) else { return nil }
         let rate = AudioFeatures.sampleRate, window = 4.0
         // The overlap in the clip's own time.
         let from = max(0, (refStart - start) / (1 + clip.drift)), to = min(clip.duration, (reference.end! - start) / (1 + clip.drift))
@@ -844,23 +1074,35 @@ enum CameraSync {
         let count = min(max(Int((to - from) / 8), 2), 24)
         let centres = (0..<count).map { from + window / 2 + 0.2 + Double($0) * (to - from - window - 0.4) / Double(max(count - 1, 1)) }
             .sorted { abs($0 - around) < abs($1 - around) }.prefix(windows)
+        // A clip still on a share (no sound copy: heard in parts, or through its proxy): only the seconds read here fetched
+        // off it, in one go (each piece read there would be ffmpeg reading the whole index over the network again).
+        var clipSound = clipSource, refSound = refSource
+        if let cache = options.cache {
+            let e0 = (1 + clip.drift) / (1 + reference.drift) - 1, c0 = (start - refStart) / (1 + reference.drift)
+            if clipSound == clip.file, let copy = cache.partCopy(clip.file, parts: centres.map {
+                ($0 - window / 2 - 1 + skipClip)...($0 + window / 2 + 1 + skipClip) }) { clipSound = copy }
+            if refSound == reference.file, let copy = cache.partCopy(reference.file, parts: centres.map { centre in
+                let y = c0 + centre * (1 + e0) + skipReference
+                return (y - window - 3)...(y + window + 3) }) { refSound = copy }
+        }
         // The overlap read once from each file (not a read per piece), when it isn't long: the pieces are cut from it.
         // shortcut: over 20 minutes of overlap is read piece by piece (memory); a chunked read would suit hour-long takes.
         var clipSpan: (from: Double, samples: [Float])?, refSpan: (from: Double, samples: [Float])?
         if options.width > 1, to - from <= 1200 {
             let e0 = (1 + clip.drift) / (1 + reference.drift) - 1, c0 = (start - refStart) / (1 + reference.drift)
             let y0 = max(0, c0 + from * (1 + e0) - 1), y1 = min(reference.duration, c0 + to * (1 + e0) + 1)
-            async let a = try? AudioFeatures.samples(of: clipSound, ffmpeg: options.ffmpeg, from: from + skipClip, duration: to - from)
-            async let b = y1 > y0 ? try? AudioFeatures.samples(of: refSound, ffmpeg: options.ffmpeg, from: y0 + skipReference, duration: y1 - y0) : nil
+            async let a = try? AudioFeatures.samples(of: clipSound, ffmpeg: options.ffmpeg, from: from + skipClip, duration: to - from, map: clip.soundMap)
+            async let b = y1 > y0 ? try? AudioFeatures.samples(of: refSound, ffmpeg: options.ffmpeg, from: y0 + skipReference, duration: y1 - y0,
+                                                               map: reference.soundMap) : nil
             if let a = await a { clipSpan = (from + skipClip, a) }
             if let b = await b { refSpan = (y0 + skipReference, b) }
         }
-        func piece(_ file: URL, _ span: (from: Double, samples: [Float])?, from at: Double, duration: Double) async -> [Float]? {
+        func piece(_ file: URL, _ span: (from: Double, samples: [Float])?, from at: Double, duration: Double, map: [String]?) async -> [Float]? {
             if let span {
                 let i0 = Int(((at - span.from) * rate).rounded()), n = Int((duration * rate).rounded())
                 if i0 >= 0, i0 + n <= span.samples.count { return Array(span.samples[i0..<(i0 + n)]) }
             }
-            return try? await AudioFeatures.samples(of: file, ffmpeg: options.ffmpeg, from: at, duration: duration)
+            return try? await AudioFeatures.samples(of: file, ffmpeg: options.ffmpeg, from: at, duration: duration, map: map)
         }
         var points: [(x: Double, y: Double, weight: Double)] = []
         // The reference's own time for a clip time, from the points so far (coarse at first).
@@ -880,8 +1122,8 @@ enum CameraSync {
             // The clip's piece stretched to the reference's clock, so drift doesn't blur the match.
             let x0 = centre - window / 2, span = window * (1 + e), y0 = predicted - span / 2 - margin
             guard y0 >= 0, predicted + span / 2 + margin <= reference.duration,
-                  let a = await piece(refSound, refSpan, from: y0 + skipReference, duration: span + 2 * margin),
-                  let raw = await piece(clipSound, clipSpan, from: x0 + skipClip, duration: window),
+                  let a = await piece(refSound, refSpan, from: y0 + skipReference, duration: span + 2 * margin, map: reference.soundMap),
+                  let raw = await piece(clipSound, clipSpan, from: x0 + skipClip, duration: window, map: clip.soundMap),
                   raw.count > Int(window * rate * 0.9) else { continue }
             let b = abs(e) < 1e-6 ? raw : (0..<Int(Double(raw.count) * (1 + e))).map { j -> Float in
                 let at = Double(j) / (1 + e), i = Int(at), f = Float(at - Double(i))
@@ -944,7 +1186,7 @@ enum CameraSync {
     /// others' timecode when they all agree with each other (jam-synced).
     static func placeByTimecode(_ cameras: inout [SyncCamera]) {
         func offsets(_ camera: SyncCamera) -> [Double] {
-            camera.clips.filter { $0.method == .audio && $0.confidence >= 0.5 }.compactMap { clip in clip.timecode.flatMap { tc in clip.start.map { $0 - tc } } }
+            camera.clips.filter { $0.method == .audio && $0.confidence >= 0.5 }.compactMap { clip in usableTimecode(clip).flatMap { tc in clip.start.map { $0 - tc } } }
         }
         let shared: Double? = {
             let all = cameras.map(offsets).filter { !$0.isEmpty }.map(median)
@@ -960,7 +1202,7 @@ enum CameraSync {
             else if own.isEmpty, let shared { offset = shared; confidence = 0.6 }
             guard let offset else { continue }
             for i in cameras[c].clips.indices where cameras[c].clips[i].start == nil && !cameras[c].clips[i].locked {
-                guard let tc = cameras[c].clips[i].timecode else { continue }
+                guard let tc = usableTimecode(cameras[c].clips[i]) else { continue }
                 cameras[c].clips[i].start = tc + offset
                 cameras[c].clips[i].method = .timecode
                 cameras[c].clips[i].confidence = confidence
@@ -968,11 +1210,20 @@ enum CameraSync {
         }
     }
 
-    /// A clip's timecode if it can be used: there, within a day, at a plausible rate.
+    /// A clip's timecode if it can be used: there, within a day, at a plausible rate. A recorder's 00:00:00 is a recorder
+    /// without timecode (its files all start at 0), not midnight.
+    /// Below this a place found isn't used (see `sync`).
+    static let unsure = 0.4
+
     static func usableTimecode(_ clip: SyncClip) -> Double? {
         guard let tc = clip.timecode, tc >= 0, tc < 86400 * 1.001, !clip.hasVideo || (1...240).contains(clip.fps) else { return nil }
+        if !clip.hasVideo, tc == 0 { return nil }
         return tc
     }
+
+    /// Timecode only tells the time of day: a clip recorded more than 12 h from every clip its camera's timecode was checked
+    /// on (another day) can't be placed by it.
+    static let sameDay: TimeInterval = 12 * 3600
 
     /// The middle of the largest set of values within `tolerance` of one (ties: the earliest in the list), and which they are.
     static func consensus(_ values: [Double], tolerance: Double) -> (value: Double, members: [Int])? {
@@ -982,6 +1233,28 @@ enum CameraSync {
             if members.count > best.count { best = members }
         }
         return best.isEmpty ? nil : (median(best.map { values[$0] }), best)
+    }
+
+    /// A clock that drifts (a camera jammed once, its crystal running a little fast or slow since): its clips' offsets from
+    /// the sound (`y`) against their dates (`x`) on one straight line, within `tolerance`, a few strays (a jumped timecode)
+    /// left out. Nil unless it spans half an hour, with at least four on it and three in four of them, at under 100 ppm (more
+    /// is two clocks, not one drifting). `value`: its offset at `at`, the middle date.
+    static func driftLine(_ points: [(n: Int, x: Double, y: Double)], tolerance: Double) -> (value: Double, slope: Double, at: Double, members: [Int])? {
+        var kept = points
+        while kept.count >= 4, kept.count * 4 >= points.count * 3 {
+            let mx = kept.map(\.x).reduce(0, +) / Double(kept.count), my = kept.map(\.y).reduce(0, +) / Double(kept.count)
+            let sxx = kept.map { ($0.x - mx) * ($0.x - mx) }.reduce(0, +)
+            guard sxx > 0 else { return nil }
+            let slope = kept.map { ($0.x - mx) * ($0.y - my) }.reduce(0, +) / sxx
+            let misses = kept.map { abs($0.y - my - slope * ($0.x - mx)) }
+            let worst = misses.indices.max { misses[$0] < misses[$1] }!
+            guard misses[worst] > tolerance else {
+                let span = kept.map(\.x).max()! - kept.map(\.x).min()!
+                return span >= 1800 && abs(slope) <= 1e-4 ? (my, slope, mx, kept.map(\.n)) : nil
+            }
+            kept.remove(at: worst)
+        }
+        return nil
     }
 
     /// Timecode first: each camera's clips at their timecode (clips without it but showing a slate
@@ -1009,15 +1282,27 @@ enum CameraSync {
         // (A sound recorder, no picture rate: a 25 fps frame.)
         func frame(_ sources: [Source]) -> Double { let fps = cameras[sources[0].c].clips[sources[0].i].fps; return 1 / (fps > 0 ? fps : 25) }
         // Each group's offset from the sound, then the one most groups share: the sound's place in timecode.
-        var own: [Int: (value: Double, members: Set<Int>)] = [:]
+        // (A clock that drifts: its offset grows by `slope` a second of real time from `at`, its clips' dates.)
+        var own: [Int: (value: Double, members: Set<Int>, slope: Double, at: Double)] = [:]
+        func date(_ s: Source) -> Double? { cameras[s.c].clips[s.i].created?.timeIntervalSince1970 }
         for (key, sources) in groups {
             let checks = sources.indices.filter { sources[$0].check != nil }
-            guard let agreed = consensus(checks.map { sources[$0].check! }, tolerance: frame(sources)) else { continue }
-            own[key] = (agreed.value, Set(agreed.members.map { checks[$0] }))
+            var flat = consensus(checks.map { sources[$0].check! }, tolerance: frame(sources))
+            // One check among several that disagree isn't a clock (record-run timecode: each take its own offset).
+            if let agreed = flat, !(agreed.members.count >= 2 || checks.count == 1) || agreed.members.count * 2 < checks.count { flat = nil }
+            // A camera jammed once and running free since: its checks on a line through the day, more than agree flat.
+            let points = checks.compactMap { n in date(sources[n]).map { (n: n, x: $0, y: sources[n].check!) } }
+            if key != -1, let line = driftLine(points, tolerance: frame(sources) / 2), line.members.count > (flat?.members.count ?? 0) {
+                own[key] = (line.value, Set(line.members), line.slope, line.at)
+            } else if let agreed = flat {
+                own[key] = (agreed.value, Set(agreed.members.map { checks[$0] }), 0, 0)
+            }
         }
         let ranked = own.sorted { ($0.value.members.count, -$0.key) > ($1.value.members.count, -$1.key) }
         let shared: Double
-        if let agreed = consensus(ranked.map(\.value.value), tolerance: 1.0 / 25) {
+        // (A drifting clock has no one offset: the steady ones say where the sound sits, when there are any.)
+        let steady = ranked.filter { $0.value.slope == 0 }
+        if let agreed = consensus((steady.isEmpty ? ranked : steady).map(\.value.value), tolerance: 1.0 / 25) {
             shared = agreed.value
         } else if sound.flatMap(\.clips).contains(where: { $0.method == .audio && !$0.locked }) {
             // shortcut: timecode that no sound ties to the sound placed: sound first; a flash check could tie them.
@@ -1028,12 +1313,55 @@ enum CameraSync {
         var cameras = cameras
         var placed = Set<String>()
         for (key, sources) in groups {
+            // A camera with sound whose clock its sound didn't confirm, while other cameras' is: not taken to be theirs (a
+            // camera that isn't jam-synced, an action camera's own clock). Its clips go by their sound below, else their clock
+            // time. (One without sound can't be checked: its timecode is taken as jam-synced, as before.)
+            if key != -1, own[key] == nil, !own.isEmpty, sources.contains(where: { cameras[$0.c].clips[$0.i].hasAudio }) { continue }
+            // (Without sound, nothing confirms it's on the others' clock: placed, but to check, and only when its own clock
+            // (its dates less its timecode) agrees with a confirmed camera's; a timecode another clock wrote isn't used.)
+            let unverified = key != -1 && own[key] == nil && !own.isEmpty
+            if unverified {
+                func relation(_ list: [Source]) -> Double? {
+                    let values = list.compactMap { s -> Double? in
+                        let clip = cameras[s.c].clips[s.i]
+                        return clip.clockFromFile ? nil : clip.created.map { $0.timeIntervalSince1970 - s.value }
+                    }
+                    return values.isEmpty ? nil : median(values)
+                }
+                if let mine = relation(sources) {
+                    let confirmed = own.compactMap { k, agreed -> Double? in
+                        guard k != -1, let list = groups[k] else { return nil }
+                        return relation(agreed.members.map { list[$0] })
+                    }
+                    let slack = 120 + (sources.map { cameras[$0.c].clips[$0.i].duration }.max() ?? 0)
+                    if !confirmed.contains(where: { abs($0 - mine) <= slack }) { continue }
+                }
+            }
             let half = frame(sources) / 2
-            var offset = own[key].map { $0.value - shared } ?? 0
-            if abs(offset) < half { offset = 0 }
-            for (n, source) in sources.enumerated() where !cameras[source.c].clips[source.i].locked {
+            // Its offset from the timeline's timecode, where the source was taken (a drifting clock's, at its date).
+            func expected(_ source: Source) -> Double? {
+                own[key].map { $0.value + $0.slope * ((date(source) ?? $0.at) - $0.at) }
+            }
+            func offset(_ source: Source) -> Double {
+                let offset = (expected(source) ?? shared) - shared
+                return abs(offset) < half && own[key]?.slope ?? 0 == 0 ? 0 : offset
+            }
+            // Each camera's clock against its timecode (its recording date less its timecode), from its confirmed clips: a clip
+            // that doesn't fit is another day, a record-run take or a misread slate, not placed by it. Timecode past midnight
+            // is unwrapped by it. (A clock in another time zone is one offset for the camera: it still fits.)
+            var relations: [Int: [Double]] = [:]
+            for m in own[key]?.members ?? [] {
+                if let created = cameras[sources[m].c].clips[sources[m].i].created { relations[sources[m].c, default: []].append(created.timeIntervalSince1970 - sources[m].value) }
+            }
+            for (n, var source) in sources.enumerated() where !cameras[source.c].clips[source.i].locked {
+                if own[key]?.members.contains(n) != true, let created = cameras[source.c].clips[source.i].created, let known = relations[source.c] {
+                    let expected = median(known), raw = created.timeIntervalSince1970 - source.value
+                    let day = ((raw - expected) / 86400).rounded()
+                    guard abs(raw - day * 86400 - expected) <= 1800 + cameras[source.c].clips[source.i].duration else { continue }
+                    source.value += day * 86400
+                }
                 placed.insert("\(source.c)/\(source.i)")
-                if let check = source.check, let agreed = own[key], !agreed.members.contains(n), abs(check - agreed.value) > half * 2,
+                if let check = source.check, let agreed = own[key], !agreed.members.contains(n), abs(check - (expected(source) ?? agreed.value)) > half * 2,
                    let by = heard(source.c, source.i) {
                     // Its timecode jumped: by its sound.
                     cameras[source.c].clips[source.i].start = by.start! - shared
@@ -1042,17 +1370,26 @@ enum CameraSync {
                     cameras[source.c].clips[source.i].confidence = by.confidence
                     continue
                 }
+                let offset = offset(source)
                 cameras[source.c].clips[source.i].start = source.value + offset
                 cameras[source.c].clips[source.i].method = key == -1 ? .slate : offset == 0 ? .timecode : .timecodeOffset
                 // A slate read once only (no second frame agreeing) and nothing heard to confirm it: to check.
                 // (So is one that may count 23.976 or 24, nothing telling which.)
                 let once = key == -1 && (cameras[source.c].clips[source.i].shown.filter(\.agrees).count < 2 || cameras[source.c].clips[source.i].slateOther != nil)
-                cameras[source.c].clips[source.i].confidence = source.check != nil || offset != 0 ? 0.95 : once ? 0.5 : 0.8
+                // (Checked by its own sound: surest. Not checked itself: as sure as its camera's clock, at most.)
+                cameras[source.c].clips[source.i].confidence = unverified ? 0.6 : source.check != nil ? 0.95 : once ? 0.5 : offset != 0 ? 0.85 : 0.8
             }
+        }
+        // (Days the timeline covers: a clip only its sound put there, unsure and from another day, is left to place by hand.)
+        let days = placed.compactMap { key -> Date? in
+            let parts = key.split(separator: "/").compactMap { Int($0) }
+            return cameras[parts[0]].clips[parts[1]].created
         }
         for c in cameras.indices {
             for i in cameras[c].clips.indices where !placed.contains("\(c)/\(i)") && !cameras[c].clips[i].locked {
                 guard let by = sound[c].clips[i].start else { continue }
+                if sound[c].clips[i].confidence < 0.7, let created = cameras[c].clips[i].created, !days.isEmpty,
+                   !days.contains(where: { abs($0.timeIntervalSince(created)) < sameDay }) { continue }
                 cameras[c].clips[i].start = by - shared
                 cameras[c].clips[i].drift = sound[c].clips[i].drift
                 cameras[c].clips[i].method = sound[c].clips[i].method
@@ -1089,13 +1426,29 @@ enum CameraSync {
         }
     }
 
+    // MARK: Timecode on a sound track
+
+    /// A clip's LTC: its timecode from now on (it is the timecode the shoot was jammed to), and its sound read without that
+    /// channel (a clip whose only sound is LTC has no sound to match by).
+    static func useLTC(_ found: LTC.Found, on clip: inout SyncClip) {
+        clip.timecode = found.reading.seconds
+        clip.dropFrame = found.reading.drop
+        clip.timecodeFromSound = true
+        if let layout = clip.audioLayout, found.stream < layout.count { clip.ltcChannel = layout.prefix(found.stream).reduce(0, +) + found.channel + 1 }
+        if let map = found.soundMap { clip.soundMap = map } else { clip.hasAudio = false; clip.soundMap = nil }
+    }
+
     // MARK: Recorder rollover
 
     /// A sound recorder's next file continues the take (it split at a size limit): it starts where
     /// the one before ends, by timecode (BWF) or, without, by its date and a name in common.
     static func rollsOver(_ a: SyncClip, _ b: SyncClip) -> Bool {
         guard !a.hasVideo, !b.hasVideo, a.duration > 0, a.file.deletingLastPathComponent() == b.file.deletingLastPathComponent() else { return false }
-        if let x = a.timecode, let y = b.timecode { return abs(y - (x + a.duration)) < 0.05 }
+        if let x = a.timecode, let y = b.timecode {
+            // (Record-run timecode carries on across a pause too: the files' own dates must also follow on.)
+            if let p = a.created, let q = b.created, abs(q.timeIntervalSince(p) - a.duration) > 10 { return false }
+            return abs(y - (x + a.duration)) < 0.05
+        }
         guard let x = a.created, let y = b.created, !a.clockFromFile, !b.clockFromFile else { return false }
         return abs(y.timeIntervalSince(x) - a.duration) < 2 && a.name.prefix(4).uppercased() == b.name.prefix(4).uppercased()
     }
@@ -1113,6 +1466,8 @@ enum CameraSync {
                 guard let anchor = run.filter({ cameras[c].clips[$0].start != nil }).max(by: { sure($0) < sure($1) }), let at = run.firstIndex(of: anchor) else { continue }
                 func follow(_ i: Int, from k: Int, after: Bool) {
                     guard !cameras[c].clips[i].locked, let start = cameras[c].clips[k].start else { return }
+                    // (Placed surely by its own sound: that stays.)
+                    if cameras[c].clips[i].method == .audio, cameras[c].clips[i].confidence >= 0.7 { return }
                     let from = cameras[c].clips[k], drift = from.drift
                     cameras[c].clips[i].start = after ? start + from.duration * (1 + drift) : start - cameras[c].clips[i].duration * (1 + drift)
                     cameras[c].clips[i].drift = drift
@@ -1141,6 +1496,9 @@ enum CameraSync {
             }
         }
         let own = offsets(cameras[c])
+        // (A clock that jumped (a battery change) or dates takes unevenly isn't a hint: it would rule the right place out.)
+        let longest = cameras[c].clips.filter { $0.start != nil }.map(\.duration).max() ?? 0
+        if own.count >= 2, own.max()! - own.min()! > 300 + longest { return nil }
         if !own.isEmpty { return created + median(own) }
         let others = cameras.map(offsets).filter { !$0.isEmpty }.map(median)
         return shared && !others.isEmpty ? created + median(others) : nil
@@ -1387,9 +1745,27 @@ enum CameraSync {
             }
             .prefix(2)
         guard !references.isEmpty else { return }
-        // Every picture needed, read at once (several at a time).
-        let waiting = cameras.flatMap(\.clips).filter { $0.start == nil && $0.hasVideo && !$0.locked && decodable($0) }
-        let wanted = references.flatMap { c in known[c].clips.filter { $0.start != nil && decodable($0) } } + waiting
+        // Only what can be afforded: each clip waiting with where its clock puts it (one without can't be looked for), the
+        // reference clips within half an hour of that, and no more than about an hour of picture to decode (a clip on a
+        // share counts four times: it's read over the network). More than that: left to place by hand.
+        var waiting: [SyncClip] = [], windows: [ClosedRange<Double>] = []
+        for c in known.indices {
+            for (i, clip) in known[c].clips.enumerated() where clip.start == nil && clip.hasVideo && !clip.locked && decodable(clip) {
+                guard let hint = clockHint(known, c, i, shared: true) else { continue }
+                waiting.append(clip)
+                windows.append((hint - 1800)...(hint + clip.duration + 1800))
+            }
+        }
+        guard !waiting.isEmpty else { return }
+        let nearby = references.flatMap { c in
+            known[c].clips.filter { clip in
+                guard let start = clip.start, decodable(clip) else { return false }
+                return windows.contains { $0.overlaps(start...(start + clip.duration)) }
+            }
+        }
+        let wanted = nearby + waiting
+        let cost = wanted.reduce(0.0) { $0 + $1.duration * (SoundCopy.isRemote($1.file) ? 4 : 1) }
+        guard !nearby.isEmpty, cost <= 3600 else { return }
         let read = await each(wanted, width: options.width) { clip in Task.isCancelled ? nil : await flashes(clip.file, ffmpeg: options.ffmpeg) }
         let risesOf = Dictionary(zip(wanted.map(\.id), read).compactMap { id, rises in rises.map { (id, $0) } }, uniquingKeysWith: { a, _ in a })
         var events: [Double] = []
@@ -1427,9 +1803,16 @@ enum CameraSync {
                 var own = [Float](repeating: 0, count: Int(clip.duration / step) + 1)
                 for (k, value) in rises.enumerated() where value > 0 { lay(value, from: Double(k) / clip.fps, frame: 1 / clip.fps, into: &own) }
                 let minOverlap = max(own.count / 3, 300)
-                guard let scores = normalizedCorrelation([timeline], [own], minOverlap: minOverlap),
-                      let top = topPeaks(scores.values, count: 1, apart: 1).first, scores.values[top] > 0.2 else { continue }
-                let second = scores.values.indices.filter { abs($0 - top) > 50 }.map { scores.values[$0] }.max() ?? 0
+                guard let scores = normalizedCorrelation([timeline], [own], minOverlap: minOverlap) else { continue }
+                // Only near where its clock puts it, when that's known (a light show repeats all night).
+                let hint = clip.clockFromFile ? nil : clockHint(cameras, c, i, shared: true)
+                let allowed = scores.values.indices.filter { k in
+                    hint.map { abs(origin + Double(k + scores.firstLag) * step - $0) < 600 + clip.duration } ?? true
+                }
+                guard let top = allowed.max(by: { scores.values[$0] < scores.values[$1] }), scores.values[top] > 0.2 else { continue }
+                let second = allowed.filter { abs($0 - top) > 50 }.map { scores.values[$0] }.max() ?? 0
+                // A strobe or a steady light cue matches many places about as well: not placed by flashes.
+                guard second < scores.values[top] * 0.6 else { continue }
                 var start = origin + Double(top + scores.firstLag) * step
                 // Each of its own flashes against the nearest seen by the synced cameras.
                 var gaps: [Double] = []
@@ -1437,7 +1820,9 @@ enum CameraSync {
                     let t = start + Double(k) / clip.fps
                     if let nearest = events.min(by: { abs($0 - t) < abs($1 - t) }), abs(nearest - t) < 0.1 { gaps.append(nearest - t) }
                 }
-                if !gaps.isEmpty { start += median(gaps) }
+                // At least three of its own flashes must land on flashes the others saw.
+                guard gaps.count >= 3 else { continue }
+                start += median(gaps)
                 let clarity = Double(1 - max(second, 0) / scores.values[top])
                 cameras[c].clips[i].start = start
                 cameras[c].clips[i].method = .flashes
@@ -1453,15 +1838,152 @@ final class SyncCache: @unchecked Sendable {
     private var heard: [String: [[Float]]] = [:]
     private var sources: [String: RawSource] = [:]
 
-    func heard(_ path: String) -> [[Float]]? { lock.withLock { heard[path] } }
-    func keep(_ path: String, _ curves: [[Float]]) { lock.withLock { heard[path] = curves } }
+    func heard(_ path: String) -> [[Float]]? {
+        if let known = lock.withLock({ heard[path] }) { return known }
+        guard let known = Self.remembered(path) else { return nil }
+        lock.withLock { heard[path] = known }
+        return known
+    }
+    func keep(_ path: String, _ curves: [[Float]]) {
+        lock.withLock { heard[path] = curves }
+        Self.remember(path, curves)
+    }
 
-    /// A clip's sound as a file ffmpeg reads: RED and Blackmagic RAW sound written by the raw decoder (once, kept while syncing).
+    // MARK: Heard before
+
+    /// What a clip sounded like, kept on disk between syncs and launches (by its path, size and date: a file that changed is
+    /// listened to again), so a sync again, or with clips added, only listens to what's new. Kept to 1 GB, oldest out first.
+    static let rememberedFolder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Pluck/Sync Heard", isDirectory: true)
+
+    static func rememberedFile(_ key: String) -> URL? {
+        // (A key is the clip's path, with "|…" for a variant: its sound without a timecode channel.)
+        let path = String(key.split(separator: "|", maxSplits: 1).first ?? "")
+        guard let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize, let date = values.contentModificationDate else { return nil }
+        let name = Insecure.SHA1.hash(data: Data("\(key)|\(size)|\(date.timeIntervalSince1970)".utf8)).map { String(format: "%02x", $0) }.joined()
+        return rememberedFolder.appendingPathComponent(name + ".heard")
+    }
+
+    /// An exact match worked out before (nil inside: none was found), by both clips' files as they are now.
+    static func rememberedFine(_ key: String, files: [URL]) -> (fine: CameraSync.Fine?, Void)? {
+        guard let file = fineFile(key, files: files), let data = try? Data(contentsOf: file) else { return nil }
+        if data == Data("none".utf8) { return (nil, ()) }
+        guard let fine = try? JSONDecoder().decode(CameraSync.Fine.self, from: data) else { return nil }
+        return (fine, ())
+    }
+
+    static func rememberFine(_ key: String, files: [URL], _ fine: CameraSync.Fine?) {
+        guard let file = fineFile(key, files: files) else { return }
+        try? FileManager.default.createDirectory(at: rememberedFolder, withIntermediateDirectories: true)
+        try? (fine.flatMap { try? JSONEncoder().encode($0) } ?? Data("none".utf8)).write(to: file, options: .atomic)
+    }
+
+    private static func fineFile(_ key: String, files: [URL]) -> URL? {
+        var stamp = key
+        for file in files {
+            guard let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                  let size = values.fileSize, let date = values.contentModificationDate else { return nil }
+            stamp += "|\(size)|\(date.timeIntervalSince1970)"
+        }
+        let name = Insecure.SHA1.hash(data: Data(stamp.utf8)).map { String(format: "%02x", $0) }.joined()
+        return rememberedFolder.appendingPathComponent(name + ".fine")
+    }
+
+    static func remembered(_ key: String) -> [[Float]]? {
+        guard let file = rememberedFile(key), let data = try? Data(contentsOf: file), data.count >= 8 else { return nil }
+        let channels = Int(data.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) })
+        let length = Int(data.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self) })
+        guard channels > 0, channels < 64, data.count == 8 + channels * length * 4 else { return nil }
+        // (Touched: the oldest are the first to go.)
+        try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: file.path)
+        return (0..<channels).map { c in
+            data.withUnsafeBytes { raw in Array(raw.bindMemory(to: Float.self)[(2 + c * length)..<(2 + (c + 1) * length)]) }
+        }
+    }
+
+    static func remember(_ key: String, _ curves: [[Float]]) {
+        guard let file = rememberedFile(key), let length = curves.first?.count, curves.allSatisfy({ $0.count == length }) else { return }
+        var data = Data()
+        withUnsafeBytes(of: UInt32(curves.count)) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt32(length)) { data.append(contentsOf: $0) }
+        for curve in curves { curve.withUnsafeBytes { data.append(contentsOf: $0) } }
+        try? FileManager.default.createDirectory(at: rememberedFolder, withIntermediateDirectories: true)
+        try? data.write(to: file, options: .atomic)
+        // Kept to 1 GB: the ones used longest ago go.
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+        let all = ((try? FileManager.default.contentsOfDirectory(at: rememberedFolder, includingPropertiesForKeys: Array(keys))) ?? [])
+            .compactMap { url -> (URL, Int, Date)? in
+                guard let values = try? url.resourceValues(forKeys: keys) else { return nil }
+                return (url, values.fileSize ?? 0, values.contentModificationDate ?? .distantPast)
+            }
+            .sorted { $0.2 > $1.2 }
+        var total = 0
+        for (url, size, _) in all {
+            total += size
+            if total > 1 << 30 { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+
+    private static let copying = DispatchSemaphore(value: 2)
+    private var copies: [String: URL] = [:]
+    private var gates: [String: NSLock] = [:]
+    private let copyFolder = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-sync-sound-\(UUID().uuidString)", isDirectory: true)
+
+    /// A clip's sound as a file ffmpeg reads: RED and Blackmagic RAW sound written by the raw decoder (once, kept while syncing);
+    /// a clip on a network share, its sound fetched into a local file (once, kept while syncing: see SoundCopy).
     func sound(_ clip: SyncClip) -> URL? {
-        guard RawFormats.isRawVideo(clip.file) else { return clip.file }
+        guard RawFormats.isRawVideo(clip.file) else { return local(clip.file) }
         guard let source = lock.withLock({ sources[clip.path] }) ?? (try? CameraSync.openRaw(clip.file)) else { return nil }
         lock.withLock { sources[clip.path] = source }
         return (try? source.audio()) ?? nil
+    }
+
+    private var partCopies: [String: URL] = [:]
+
+    /// Only some times of a clip's sound, fetched off a share (nil for a clip that isn't on one: read where it is).
+    func partCopy(_ file: URL, parts: [ClosedRange<Double>]) -> URL? {
+        guard SoundCopy.isRemote(file), !RawFormats.isRawVideo(file) else { return nil }
+        // (Keyed by the times too: another step asking for other times of the same clip gets its own copy.)
+        let key = file.path + "|" + parts.map { String(format: "%.1f-%.1f", $0.lowerBound, $0.upperBound) }.joined(separator: ",")
+        if let made = lock.withLock({ partCopies[key] }) { return made }
+        Self.copying.wait()
+        defer { Self.copying.signal() }
+        guard let made = SoundCopy.make(of: file, in: copyFolder, parts: parts) else { return nil }
+        lock.withLock { partCopies[key] = made }
+        return made
+    }
+
+    /// Whether a clip is worth listening to in parts first: on a share, long, its sound in many small pieces there.
+    func worthParts(_ clip: SyncClip) -> Bool {
+        guard clip.duration >= 1200, !RawFormats.isRawVideo(clip.file), SoundCopy.isRemote(clip.file) else { return false }
+        return (SoundCopy.reads(of: clip.file) ?? 0) > 4000
+    }
+
+    /// A clip's sound copy if one was made, else the clip itself (see Options.piece).
+    func piece(_ clip: SyncClip) -> URL? {
+        guard !RawFormats.isRawVideo(clip.file) else { return sound(clip) }
+        return lock.withLock { copies[clip.path] } ?? clip.file
+    }
+
+    func local(_ file: URL) -> URL {
+        let path = file.path
+        if let made = lock.withLock({ copies[path] }) { return made }
+        guard SoundCopy.isRemote(file) else { return file }
+        // One copy per file, made once (two clips asking at once: the second waits for it).
+        let gate = lock.withLock { () -> NSLock in
+            if let gate = gates[path] { return gate }
+            let gate = NSLock(); gates[path] = gate; return gate
+        }
+        gate.lock()
+        defer { gate.unlock() }
+        if let made = lock.withLock({ copies[path] }) { return made }
+        // Two clips fetched at a time: a share's disks reading eight clips in many places at once slow to a crawl.
+        Self.copying.wait()
+        defer { Self.copying.signal() }
+        let made = SoundCopy.make(of: file, in: copyFolder) ?? file
+        lock.withLock { copies[path] = made }
+        return made
     }
 
     func clear() {
@@ -1469,6 +1991,23 @@ final class SyncCache: @unchecked Sendable {
             heard = [:]
             sources.values.forEach { $0.close() }
             sources = [:]
+            copies = [:]
+            partCopies = [:]
+            gates = [:]
+        }
+        // (Only the copies' own folder: never a clip.)
+        try? FileManager.default.removeItem(at: copyFolder)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: copyFolder) }
+
+    init() {
+        // Sound copies a sync left behind (Pluck quit while it ran): gone after half a day.
+        let temporary = FileManager.default.temporaryDirectory
+        let old = (try? FileManager.default.contentsOfDirectory(at: temporary, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for folder in old where folder.lastPathComponent.hasPrefix("pluck-sync-sound-") {
+            let date = (try? folder.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            if date < Date.now.addingTimeInterval(-12 * 3600) { try? FileManager.default.removeItem(at: folder) }
         }
     }
 }

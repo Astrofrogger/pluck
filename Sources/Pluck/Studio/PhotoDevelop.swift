@@ -106,6 +106,15 @@ struct PhotoAdjustments: Codable, Hashable {
     /// Fill Edges (PhotoEdgeFill): straightening, perspective and lens distortion keep the whole frame, what's beyond the photo
     /// filled in by AI Remove, instead of zooming in. Nil when off, so it isn't written.
     var fillEdges: Bool? = nil { didSet { if fillEdges == false { fillEdges = nil } } }
+    /// A border around the photo (PhotoBorder), added on export. Nil when there's none, so it isn't written; it isn't part of
+    /// the developed picture (`rendered`), so changing it never develops the photo again.
+    var border: PhotoBorder?
+    /// These settings without what's added after developing (the border): what a preview is made from.
+    var rendered: PhotoAdjustments {
+        var a = self
+        a.border = nil
+        return a
+    }
     /// Smooth Skin as a slider's number.
     var skinAmount: Double {
         get { skin ?? 0 }
@@ -203,6 +212,7 @@ struct PhotoAdjustments: Codable, Hashable {
         liquify = value(.liquify, nil as [Lossy<LiquifyStroke>]?).map { $0.compactMap(\.value) }.flatMap { $0.isEmpty ? nil : $0 }
         skin = value(.skin, nil as Double?).flatMap { $0 == 0 ? nil : $0 }
         fillEdges = value(.fillEdges, nil as Bool?).flatMap { $0 ? true : nil }
+        border = value(.border, nil as PhotoBorder?)
         calibration = value(.calibration, Calibration())
         lookName = value(.lookName, nil as String?); lookTable = value(.lookTable, nil as String?); lookAmount = value(.lookAmount, 100)
         vignetteMidpoint = value(.vignetteMidpoint, 50); vignetteFeather = value(.vignetteFeather, 50)

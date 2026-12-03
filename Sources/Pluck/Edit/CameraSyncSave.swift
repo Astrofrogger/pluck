@@ -67,7 +67,8 @@ extension CameraSync {
                 save.cameras[c].clips[i].path = full(save.cameras[c].clips[i].path)
                 save.cameras[c].clips[i].proxy = save.cameras[c].clips[i].proxy.map(full).flatMap { fm.fileExists(atPath: $0) ? $0 : nil }
             }
-            save.cameras[c].clips.removeAll { !fm.fileExists(atPath: $0.path) }
+            // (Gone, or replaced since: a replaced file is read and synced again, as new.)
+            save.cameras[c].clips.removeAll { !fm.fileExists(atPath: $0.path) || !$0.unchanged }
         }
         save.cameras.removeAll { $0.clips.isEmpty }
         return save.cameras.isEmpty ? nil : save
