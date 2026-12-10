@@ -308,6 +308,7 @@ extension StudioNavigator.Page {
         case .library: String(localized: "Library")
         case .edit: String(localized: "Edit")
         case .photo: String(localized: "Photo")
+        case .luts: String(localized: "LUTs")
         case .deliver: String(localized: "Deliver")
         case .tools: String(localized: "Tools")
         }

@@ -315,6 +315,10 @@ extension EditSelfTest {
         check("a card without a serial is asked", again != nil && again?.preselected == b,
               "asked, B suggested; got \(again != nil), \(again?.preselected == b)")
         if let again { center.dismiss(again.id) }
+        // One person filming: never asked.
+        var solo = made
+        solo.operators = [made.operators[0]]
+        check("one operator isn't asked", solo.match(CameraCard.read(plain)) == .known(made.operators[0].id))
     }
 
     /// Without a project, an offload goes where it always did.

@@ -160507,60 +160507,60 @@
         }
       }
     },
-    "Left out %lld proxies of clips that are here as originals" : {
+    "Left out %lld proxies" : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld Proxys von Clips weggelassen, die als Originale da sind"
+            "value" : "%lld Proxys weggelassen"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Se omitieron %lld proxies de clips que están aquí como originales"
+            "value" : "Se omitieron %lld proxies"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld proxys de plans présents en original laissés de côté"
+            "value" : "%lld proxys laissés de côté"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esclusi %lld proxy di clip presenti come originali"
+            "value" : "Esclusi %lld proxy"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "オリジナルがあるクリップのプロキシ %lld 件を除外"
+            "value" : "プロキシ %lld 件を除外"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "원본이 있는 클립의 프록시 %lld개 제외됨"
+            "value" : "프록시 %lld개 제외됨"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld proxy's weggelaten van clips die hier als origineel zijn"
+            "value" : "%lld proxy's weggelaten"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld proxies de clipes que estão aqui como originais foram deixados de fora"
+            "value" : "%lld proxies deixados de fora"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已略去 %lld 个已有原片的片段代理"
+            "value" : "已略去 %lld 个代理"
           }
         }
       }

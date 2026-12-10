@@ -382,12 +382,7 @@ private struct OffloadBackupChooser: View {
 
     /// Another drive, kept as one of the project's backups.
     private func addDrive() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.prompt = String(localized: "Choose")
-        guard panel.runModal() == .OK, let url = panel.url, !drives.contains(url.path), !project.drives.contains(url.path) else { return }
+        guard let url = OffloadCenter.shared.chooseDestination(), !drives.contains(url.path), !project.drives.contains(url.path) else { return }
         OffloadProjects.shared.change(project.id) { $0.backups.append(url.path) }
     }
 }

@@ -1638,7 +1638,8 @@ void sf_sim_params_defaults(sf_sim_params_t *p)
   memset(p, 0, sizeof(*p));
   p->exposure_comp_ev = 0.0;
   p->couplers_active = true;
-  p->scan_black_correction = p->scan_white_correction = true;
+  /* off, as spektrafilm's own ScannerParams: the print is scanned as it is, not stretched to the levels */
+  p->scan_black_correction = p->scan_white_correction = false;
   p->scan_black_level = 0.01;
   p->scan_white_level = 0.98;
   p->couplers_amount = 1.0;
@@ -2521,7 +2522,7 @@ static void _sf_build_grain_layers(sf_sim_t *s,
                                    const sf_profile_t *film,
                                    const double density_min[3],
                                    const double uniformity[3],
-                                   const double rms[3],
+                                   const double area_um2[3],
                                    const double particle_scale_in[SF_GRAIN_MAX_SUBLAYERS],
                                    int n_scale)
 {
@@ -2545,7 +2546,6 @@ static void _sf_build_grain_layers(sf_sim_t *s,
   s->grain_n_sublayers = nl;
   const float ref_um = SF_GRAIN_REF_UM;
   const double pix_ref = (double)ref_um * (double)ref_um;
-  const double A48 = 3.14159265358979 * 24.0 * 24.0;
 
   if(nl <= 1)
   {
@@ -2568,11 +2568,8 @@ static void _sf_build_grain_layers(sf_sim_t *s,
       }
       s->grain_layer_dmin[0][c] = density_min[c];
       s->grain_layer_dmax[0][c] = mx + density_min[c];
-      const double d_ref_c = 1.0 + density_min[c];
-      const double sig = rms[c] / 1000.0;
-      const double denom = fmax(d_ref_c * (s->grain_layer_dmax[0][c] - uniformity[c] * d_ref_c), 1e-6);
-      const double a_grain = sig * sig * A48 / denom;
-      s->grain_layer_npart[0][c] = pix_ref / fmax(a_grain, 1e-4);
+      /* spektrafilm's single-layer apply_grain_to_density: pixel area / particle area */
+      s->grain_layer_npart[0][c] = pix_ref / fmax(area_um2[c], 1e-9);
     }
     return;
   }
@@ -2664,39 +2661,12 @@ static void _sf_build_grain_layers(sf_sim_t *s,
     }
   }
 
-  /* _coarsest_area_from_curves: peak (over the exposure grid) of the summed
-     per-sublayer variance shape, weighted by particle_scale/fraction. */
-  double peak[3] = { 0.0, 0.0, 0.0 };
   for(int c = 0; c < 3; c++)
   {
-    for(int i = 0; i < SF_NLE; i++)
-    {
-      double sum_sl = 0.0;
-      for(int l = 0; l < nl; l++)
-      {
-        const double d_abs = layer_curve[i][l][c] + layer_dmin[l][c];
-        /* A sub-layer carrying no density has a zero share, and dividing by it
-           gives an infinity that the multiply turns into a NaN -- which then
-           loses the peak comparison below, so the calibration settles on the
-           1e-9 floor and grain vanishes for the whole channel. Floor the
-           denominator: the layer's own zero d_abs keeps its contribution at
-           zero, which is the answer this loop wants. */
-        const double frac = fmax(density_max_fractions[l][c], 1e-9);
-        const double weight = particle_scale[l] / frac;
-        sum_sl += weight * d_abs * (layer_dmax[l][c] - uniformity[c] * d_abs);
-      }
-      if(sum_sl > peak[c]) peak[c] = sum_sl;
-    }
-    peak[c] = fmax(peak[c], 1e-9);
-  }
-
-  for(int c = 0; c < 3; c++)
-  {
-    const double sigma_in = rms[c] / 1000.0;
-    const double a_coarsest = sigma_in * sigma_in * A48 / peak[c];
     for(int l = 0; l < nl; l++)
     {
-      const double particle_area = a_coarsest * particle_scale[l];
+      /* spektrafilm's apply_grain_to_density_layers: pixel area x the layer's share of dmax / its particle area */
+      const double particle_area = area_um2[c] * particle_scale[l];
       s->grain_layer_npart[l][c] = pix_ref * density_max_fractions[l][c] / fmax(particle_area, 1e-9);
       s->grain_layer_dmax[l][c] = layer_dmax[l][c];
       s->grain_layer_dmin[l][c] = layer_dmin[l][c];
@@ -3601,9 +3571,18 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
        && memcmp(p->gamma_inter_r_gb, generic.gamma_inter_r_gb, sizeof(p->gamma_inter_r_gb)) == 0
        && memcmp(p->gamma_inter_g_rb, generic.gamma_inter_g_rb, sizeof(p->gamma_inter_g_rb)) == 0
        && memcmp(p->gamma_inter_b_rg, generic.gamma_inter_b_rg, sizeof(p->gamma_inter_b_rg)) == 0)
-      sf_pack_film_defaults(pack, film->stock, p->gamma_samelayer, p->gamma_inter_r_gb,
-                            p->gamma_inter_g_rb, p->gamma_inter_b_rg, NULL, NULL, NULL,
-                            NULL, NULL);
+    {
+      /* Pluck: spektrafilm 0.3.3's own gammas ([st] _apply_film_specifics), not the pack's per-film
+         ones: the generic negative set above, or its slide set */
+      if(s->film_positive)
+      {
+        const double ps[3] = { 0.12, 0.08, 0.06 }, pr[2] = { 0.12, 0.06 }, pg[2] = { 0.08, 0.06 }, pb[2] = { 0.06, 0.06 };
+        memcpy(p->gamma_samelayer, ps, sizeof(ps));
+        memcpy(p->gamma_inter_r_gb, pr, sizeof(pr));
+        memcpy(p->gamma_inter_g_rb, pg, sizeof(pg));
+        memcpy(p->gamma_inter_b_rg, pb, sizeof(pb));
+      }
+    }
   }
 
   /* per-film halation preset from the pack's film_render_defaults[stock].halation
@@ -3975,11 +3954,19 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
        this stock, so a film whose curve fit IS multilayer still gets a
        physically reasonable sub-layer split, and does not silently collapse
        to one layer for lack of catalogue data. */
-    double particle_scale[SF_GRAIN_MAX_SUBLAYERS] = { 1.0, 0.5, 0.25, 0, 0, 0, 0, 0 };
-    int n_scale = 3;
-    sf_pack_film_grain(pack, film->stock, s->grain_rms, s->grain_uniformity,
-                       p->grain_density_min, particle_scale, &n_scale);
-    if(n_scale <= 0) n_scale = 3; /* pack had a "grain" entry but no scale array */
+    /* Pluck: spektrafilm 0.3.3's own GrainParams for every stock, not the pack's per-film catalogue:
+       particles of 0.2 um^2 x (1.6, 1.6, 3.2) per channel x (2, 1, 0.5) per sub-layer, uniformity
+       (0.97, 0.99, 0.97), density_min 0.03 */
+    double particle_scale[SF_GRAIN_MAX_SUBLAYERS] = { 2.0, 1.0, 0.5, 0, 0, 0, 0, 0 };
+    const int n_scale = 3;
+    const double sf_unif[3] = { 0.97, 0.99, 0.97 }, sf_agx_scale[3] = { 1.6, 1.6, 3.2 };
+    double area_um2[3];
+    for(int c = 0; c < 3; c++)
+    {
+      s->grain_uniformity[c] = sf_unif[c];
+      p->grain_density_min[c] = 0.03;
+      area_um2[c] = 0.2 * sf_agx_scale[c];
+    }
     /* Caller overrides, applied before the layers are built so they change the
        particle population itself. Scaling rms_granularity is the physical way
        to make grain coarser or finer: particle area goes as its square, so the
@@ -3987,7 +3974,12 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
        every density. Uniformity is clamped below 1 because at 1 the Selwyn term
        in the variance collapses. */
     if(p->grain_rms_scale >= 0.0)
-      for(int c = 0; c < 3; c++) s->grain_rms[c] *= p->grain_rms_scale;
+      for(int c = 0; c < 3; c++)
+      {
+        s->grain_rms[c] *= p->grain_rms_scale;
+        /* RMS goes as the square root of the particle area */
+        area_um2[c] *= p->grain_rms_scale * p->grain_rms_scale;
+      }
     if(p->grain_uniformity_scale >= 0.0)
       for(int c = 0; c < 3; c++)
         s->grain_uniformity[c] = fmin(s->grain_uniformity[c] * p->grain_uniformity_scale, 0.999);
@@ -4012,7 +4004,7 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
     if(p->grain_particle_scale >= 0.0)
       for(int i = 1; i < n_scale; i++) particle_scale[i] *= p->grain_particle_scale;
     _sf_build_grain_layers(s, film, p->grain_density_min, s->grain_uniformity,
-                           s->grain_rms, particle_scale, n_scale);
+                           area_um2, particle_scale, n_scale);
   }
   /* A single-emulsion stock is one panchromatic layer. The reference reaches
      every per-channel constant through match_channels(values, n_ch), which at
@@ -4107,7 +4099,8 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
       s->coupler_tail_w = 0.0;
     }
     double lm_donor[3], lm_recv[3];
-    if(sf_pack_film_langmuir(pack, film->stock, lm_donor, lm_recv))
+    /* Pluck: off, spektrafilm 0.3.3 has no coupler saturation (darktable's pack adds it) */
+    if(0 && sf_pack_film_langmuir(pack, film->stock, lm_donor, lm_recv))
     {
       if(s->film_positive)
       {

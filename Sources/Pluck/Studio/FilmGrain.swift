@@ -107,11 +107,11 @@ enum FilmGrain {
         let pitch = pixel / s                                                                            // µm per render pixel
         let dyeScale = value(settings, "grain_dye_cloud", 1, 0...4)
         let blurSetting = value(settings, "grain_blur", 1, 0.2...4)
-        let usmSigma = value(settings, "grain_usm_sigma", 0.7, 0...3), usmAmount = value(settings, "grain_usm_amount", 1.5, 0...2)
+        let usmSigma = value(settings, "grain_usm_sigma", 0.7, 0...3), usmAmount = value(settings, "grain_usm_amount", 0, 0...2)
 
         // The grain blur and the sharpening, in render pixels (their radii are full-size pixels), each skipped under 0.3 px.
         func skipped(_ sigma: Double) -> Double { sigma < 0.3 ? 0 : sigma }
-        let gbFull = blurSetting >= 0.05 ? skipped(0.8 * blurSetting) : 0, gb = blurSetting >= 0.05 ? skipped(0.8 * blurSetting * s) : 0
+        let gbFull = blurSetting >= 0.05 ? skipped(0.65 * blurSetting) : 0, gb = blurSetting >= 0.05 ? skipped(0.65 * blurSetting * s) : 0
         let sharpening = usmSigma > 0 && usmAmount > 0
         let uFull = sharpening ? skipped(usmSigma) : 0, u = sharpening ? skipped(usmSigma * s) : 0
 
@@ -127,7 +127,7 @@ enum FilmGrain {
                 // literally: its x is 0, not D_l, so a D_l > 0 there would shift the mean density by −amount·D_l.
                 // (No shipped film has one.)
                 if particles > 0 && top > 0 { count[c] = particles; inverse[c] = 1 / top; cloudDensity[c] = top / particles }
-                let cloud = m > 0 && top > 0 ? 20 * dyeScale * (top / m).squareRoot() : 0     // µm on film (§4.4)
+                let cloud = m > 0 && top > 0 ? 10 * dyeScale * (top / m).squareRoot() : 0     // µm on film (§4.4; spektrafilm blur_dye_clouds_um 1)
                 sigma[c] = cloud / pitch
                 if s < 1 {
                     gain[c] = previewGain(dyeFull: cloudSigma(cloud / pixel), dye: cloudSigma(sigma[c]), blurFull: gbFull, blur: gb, sharpenFull: uFull, sharpen: u,

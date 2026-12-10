@@ -12,8 +12,35 @@ extension EditSelfTest {
         await alreadyThereIsRead(base)
         await unreadableFolderRefuses(base)
         await cascadeWithFailureKeepsCard(base)
+        await failedFlushIsAProblem(base)
         for job in OffloadCenter.shared.jobs where !before.contains(job.id) { OffloadCenter.shared.remove(job.id) }
         try? FileManager.default.removeItem(at: base)
+    }
+
+    /// Two drives, and the second says a file didn't reach its disk: that file is a problem (never counted as copied
+    /// there, so the card isn't safe to format), the other file is on both, and trying again copies it.
+    private static func failedFlushIsAProblem(_ base: URL) async {
+        let card = base.appendingPathComponent("Card Flush", isDirectory: true)
+        let one = base.appendingPathComponent("Flush One", isDirectory: true), two = base.appendingPathComponent("Flush Two", isDirectory: true)
+        for folder in [one, two] { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        safetyFile(Data("flushed everywhere".utf8), "CLIP/GOOD.MOV", in: card)
+        safetyFile(Data("not on the second drive".utf8), "CLIP/BAD.MOV", in: card)
+        OffloadRunner.failFlush = { $0.hasPrefix(two.path) && $0.hasSuffix("BAD.MOV") ? EIO : nil }
+        let problem = await OffloadCenter.shared.add(source: card, roots: [one, two], name: "Flush")
+        let job = await settledJob(OffloadCenter.shared.jobs.first?.id)
+        OffloadRunner.failFlush = nil
+        let bad = job?.files.first { $0.path.hasSuffix("BAD.MOV") }, good = job?.files.first { $0.path.hasSuffix("GOOD.MOV") }
+        let named = FileManager.default.fileExists(atPath: two.appendingPathComponent("Flush/CLIP/BAD.MOV").path)
+        check("offload: a failed flush on one drive is a problem, not a copy",
+              problem == nil && bad?.problem != nil && bad?.done == [false, false] && good?.done == [true, true] && good?.problem == nil
+              && job?.problems.count == 1 && !named,
+              "BAD a problem on neither drive, GOOD on both; got \(problem ?? "") bad \(String(describing: bad?.problem)) \(String(describing: bad?.done)) good \(String(describing: good?.done)) named \(named)")
+        // Once more, the drive flushing as it should: on both, nothing wrong.
+        if let id = job?.id { OffloadCenter.shared.retryProblems(id) }
+        let again = await settledJob(job?.id)
+        check("offload: the file that failed to flush copies when tried again",
+              again?.problems.isEmpty == true && again?.isComplete == true && again?.files.allSatisfy { $0.done == [true, true] } == true,
+              "\(String(describing: again?.problems.map(\.problem)))")
     }
 
     private static func safetyFile(_ data: Data, _ path: String, in folder: URL) {

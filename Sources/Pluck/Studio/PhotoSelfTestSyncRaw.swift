@@ -118,6 +118,25 @@ extension PhotoSelfTest {
         let probed = CameraSync.probe(base.appendingPathComponent("A001_C001.R3D"), root: base, ffprobe: ffprobe)?.clip
         check("sync raw: a RED clip's recording time from its metadata, not the file's", probed?.created == utc && probed?.clockFromFile == false,
               "\(String(describing: probed?.created)) \(probed?.clockFromFile ?? true)")
+        // A RED clip's two timecodes (time of day, and edge code that runs on from take to take), and a take's proxy named after its first file.
+        func red(_ shows: String) -> SyncClip? {
+            CameraSync.openRaw = { _ in try StandInRaw(picture, info: { var i = $0; i.format = "r3d"; i.timecode = "01:00:00:00"; i.absoluteTimecode = "22:24:41:16"
+                                                                        i.meta = ["user_timecode_preference": shows]; return i }) }
+            return CameraSync.probe(base.appendingPathComponent("Z004.RDM/Z004_Z001.RDC/Z004_Z001_001.R3D"), root: base, ffprobe: ffprobe)?.clip
+        }
+        let day = red("1"), edge = red("0")
+        check("sync raw: a RED clip set to show the time of day is placed by it, one set to edge code by that",
+              day?.timecode != nil && day?.timecode == CameraSync.seconds(timecode: "22:24:41:16", fps: day?.fps ?? 0) && edge?.timecode == CameraSync.seconds(timecode: "01:00:00:00", fps: edge?.fps ?? 0),
+              "\(day?.timecode ?? -1) \(edge?.timecode ?? -1)")
+        if let day {
+            var small = SyncClip(path: base.appendingPathComponent("Z004.RDM/Proxy/Z004_Z001_001.mov").path)
+            (small.hasVideo, small.fps, small.duration, small.timecode, small.width, small.height) = (true, day.fps, day.duration, day.timecode, max(day.width / 2, 2), max(day.height / 2, 2))
+            var other = small
+            other.id = UUID()
+            other.path = base.appendingPathComponent("Z004.RDM/Proxy/Z004_Z002_001.mov").path
+            let pairs = CameraSync.proxies([day, small, other])
+            check("sync raw: a RED take's proxy (\"…_001.mov\" beside the take's folder) is its proxy, another take's isn't", pairs[small.id] == day.id && pairs[other.id] == nil, "\(pairs.count)")
+        }
 
         // 4. Slates and 5. flashes through the raw decoder.
         let font = "fontfile=/System/Library/Fonts/Supplemental/Arial.ttf"

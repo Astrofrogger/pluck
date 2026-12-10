@@ -8,7 +8,7 @@ final class StudioNavigator {
     static let shared = StudioNavigator()
 
     enum Page: String, CaseIterable, Identifiable {
-        case home, library, edit, photo, deliver, tools
+        case home, library, edit, photo, luts, deliver, tools
         var id: String { rawValue }
 
         var title: LocalizedStringKey {
@@ -17,6 +17,7 @@ final class StudioNavigator {
             case .library: "Library"
             case .edit: "Edit"
             case .photo: "Photo"
+            case .luts: "LUTs"
             case .deliver: "Deliver"
             case .tools: "Tools"
             }
@@ -28,6 +29,7 @@ final class StudioNavigator {
             case .library: "books.vertical"
             case .edit: "film"
             case .photo: "camera.aperture"
+            case .luts: "cube"
             case .deliver: "paperplane"
             case .tools: "square.grid.2x2"
             }

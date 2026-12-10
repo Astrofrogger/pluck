@@ -55,6 +55,8 @@ struct SyncClip: Identifiable, Hashable, Sendable, Codable {
     var proxy: String?
     /// A proxy whose original isn't here: the only copy of that angle.
     var isProxy = false
+    /// In a proxy folder under what was dropped (noted when read; nil: not, or read before this was noted).
+    var proxyFolder: Bool?
 
     /// Its sound streams' channel counts (ffprobe), and whether its sound was listened to for timecode (LTC), and how to read
     /// its sound without that channel (nil: as it is).
@@ -144,6 +146,9 @@ enum CameraSync {
     /// A clip's length, rate, sound, timecode and camera (ffprobe; RED and Blackmagic RAW through the raw decoder).
     static func probe(_ file: URL, root: URL, ffprobe: String) -> Probe? {
         var clip = SyncClip(path: file.path)
+        // (Any folder from the dropped one down: Pluck's own proxies keep the footage's folders, a card's are deep.)
+        let below = file.deletingLastPathComponent().standardizedFileURL.pathComponents.dropFirst(max(root.standardizedFileURL.pathComponents.count - 1, 0))
+        if below.contains(where: proxyFolderName) { clip.proxyFolder = true }
         let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         clip.fileSize = values?.fileSize.map(Int64.init)
         clip.fileDate = values?.contentModificationDate
@@ -158,8 +163,11 @@ enum CameraSync {
             clip.duration = Double(info.frames) / max(info.fps, 1)
             clip.hasVideo = true
             clip.hasAudio = info.audioChannels > 0 || ((try? source.audio()) ?? nil) != nil
-            clip.timecode = info.timecode.flatMap { seconds(timecode: $0, fps: info.fps) }
-            clip.dropFrame = info.timecode.map(isDropFrame) ?? false
+            // RED keeps two timecodes: the time of day when the camera was set to show that one (it's what Resolve and its
+            // proxies then carry); its other, "edge" code runs on from take to take and says nothing of the gaps between them.
+            let timecode = info.meta["user_timecode_preference"] == "1" ? info.absoluteTimecode.flatMap { $0.isEmpty ? nil : $0 } ?? info.timecode : info.timecode
+            clip.timecode = timecode.flatMap { seconds(timecode: $0, fps: info.fps) }
+            clip.dropFrame = timecode.map(isDropFrame) ?? false
             clip.created = rawDate(info.meta)
             if clip.created == nil { fileClock(&clip) }
             let serial = ["camera_id", "serial_number", "camera_serial_number", "Camera Serial #"].lazy.compactMap { info.meta[$0] }.first { !$0.isEmpty }
@@ -217,13 +225,16 @@ enum CameraSync {
     // MARK: - Proxies
 
     /// Folders proxies are kept in: Resolve's ProxyMedia and OptimizedMedia, a camera's Proxy or Sub (Sony XAVC),
-    /// Pluck's "… – Proxies (H.265)".
+    /// Pluck's "… – Proxies (H.265)" (named in the app's language: "Proxy’s", "Proxys", "プロキシ"…).
+    static func proxyFolderName(_ part: String) -> Bool {
+        let name = part.lowercased()
+        return ["sub", "optimizedmedia", "optimised media", "optimized media"].contains(name)
+            || ["proxy", "proxies", "プロキシ", "프록시", "代理"].contains { name.contains($0) }
+    }
+
     static func inProxyFolder(_ clip: SyncClip) -> Bool {
-        // (The nearest three folders: a drive or a folder far above named "Proxies" doesn't make everything a proxy.)
-        clip.file.deletingLastPathComponent().pathComponents.suffix(3).contains { part in
-            let name = part.lowercased()
-            return ["sub", "proxymedia", "optimizedmedia", "optimised media", "optimized media"].contains(name) || name.hasPrefix("proxy") || name.contains("proxies")
-        }
+        // (Else the nearest three folders: a drive or a folder far above named "Proxies" doesn't make everything a proxy.)
+        clip.proxyFolder == true || clip.file.deletingLastPathComponent().pathComponents.suffix(3).contains(where: proxyFolderName)
     }
 
     /// A clip's name without its extension(s) and a proxy's mark: "A001_Proxy.mov", "A001.MXF.mov" (Pluck),
@@ -255,7 +266,8 @@ enum CameraSync {
     }
 
     /// Proxies whose original is among the clips (proxy → original): the same name (or, in a proxy folder,
-    /// the same timecode) and length within a frame, and smaller or more proxy-like than the original.
+    /// the same timecode) and length within a frame (half a second for one that looks like a proxy: theirs
+    /// often run a few frames over or short), and smaller or more proxy-like than the original.
     /// shortcut: Pluck's proxy manifest isn't read; its proxies match by name and folder like any other.
     static func proxies(_ clips: [SyncClip]) -> [UUID: UUID] {
         var pairs: [UUID: UUID] = [:]
@@ -264,13 +276,23 @@ enum CameraSync {
         for proxy in videos {
             let look = proxyLook(proxy)
             let frame = 1.5 / max(proxy.fps, 24)
-            let named = bases[baseName(proxy).name] ?? []
+            let base = baseName(proxy).name
+            var named = bases[base] ?? []
+            // (A RED take's proxy keeps the "_001" of the take's first file.)
+            if let mark = base.range(of: "_[0-9]{3}$", options: .regularExpression) {
+                named += (bases[String(base[..<mark.lowerBound])] ?? []).filter { $0.file.pathExtension.lowercased() == "r3d" }
+            }
             // (Resolve's OptimizedMedia has names of its own: there, the timecode has to match.)
             var timed = inProxyFolder(proxy) && proxy.timecode != nil ? videos.filter { $0.id != proxy.id && ($0.timecode.map { abs($0 - proxy.timecode!) < frame } ?? false) } : []
             // (Jam-synced cameras share timecode: only a timecode no other clip has tells which original it is.)
             if timed.count > 1 { timed = [] }
+            // (Two cameras both write C0001.MP4, each with its proxy: the original filed the same way is its own.)
+            func near(_ o: SyncClip) -> Int {
+                if sameTree(o.file, proxy.file) { return .max }
+                return zip(o.file.pathComponents.dropLast().reversed(), proxy.file.pathComponents.dropLast().reversed()).prefix { $0 == $1 }.count
+            }
             let original = (named + timed).filter { o in
-                guard o.id != proxy.id, abs(o.duration - proxy.duration) < frame else { return false }
+                guard o.id != proxy.id, abs(o.duration - proxy.duration) < (look > 0 ? max(frame, 0.5) : frame) else { return false }
                 if let a = o.timecode, let b = proxy.timecode, abs(a - b) >= frame { return false }
                 if !named.contains(where: { $0.id == o.id }) && proxy.width >= o.width { return false }
                 // (Same name, no proxy sign: only in the same folder tree. Two cameras both write C0001.MP4.)
@@ -279,12 +301,25 @@ enum CameraSync {
                 let area = proxy.width * proxy.height, full = o.width * o.height
                 let smaller = area > 0 && full > 0 && (area * 2 <= full || (look > 0 && area < full))
                 return (smaller || look > proxyLook(o)) && !(o.width > 0 && proxy.width > o.width)
-            }.max { $0.width * $0.height < $1.width * $1.height }
+            }.max { (near($0), $0.width * $0.height) < (near($1), $1.width * $1.height) }
             if let original { pairs[proxy.id] = original.id }
         }
         // A chain (a proxy of a proxy) points at the real original.
         for (proxy, original) in pairs { if let further = pairs[original] { pairs[proxy] = further } }
         return pairs
+    }
+
+    /// Which clips are set aside as proxies (proxy → original, and all that go): a proxy whose original is among them, and,
+    /// with originals there, a new clip that is surely a proxy (in a proxy folder, or two signs of one) though its original
+    /// isn't. `reopened`: so is one already here (a save from before proxies were left out; its folder is all that's known).
+    static func setAside(here: [SyncClip], new: [SyncClip], reopened: Bool = false) -> (pairs: [UUID: UUID], out: Set<UUID>) {
+        let all = here + new
+        let pairs = proxies(all)
+        let originals = all.contains { $0.hasVideo && pairs[$0.id] == nil && !inProxyFolder($0) && !baseName($0).marked }
+        func sure(_ clip: SyncClip, folder: Bool) -> Bool { originals && clip.hasVideo && (folder || proxyLook(clip) >= 2) }
+        let out = new.filter { pairs[$0.id] != nil || sure($0, folder: $0.proxyFolder == true) }
+            + here.filter { pairs[$0.id] != nil || reopened && sure($0, folder: inProxyFolder($0)) }
+        return (pairs, Set(out.map(\.id)))
     }
 
     /// One file's folder holds the other (or they share one).
@@ -1077,13 +1112,21 @@ enum CameraSync {
         // A clip still on a share (no sound copy: heard in parts, or through its proxy): only the seconds read here fetched
         // off it, in one go (each piece read there would be ffmpeg reading the whole index over the network again).
         var clipSound = clipSource, refSound = refSource
+        /// The reference's times fetched into `refSound` (nil: all of its sound is there).
+        var refFetched: [ClosedRange<Double>]?
         if let cache = options.cache {
             let e0 = (1 + clip.drift) / (1 + reference.drift) - 1, c0 = (start - refStart) / (1 + reference.drift)
             if clipSound == clip.file, let copy = cache.partCopy(clip.file, parts: centres.map {
                 ($0 - window / 2 - 1 + skipClip)...($0 + window / 2 + 1 + skipClip) }) { clipSound = copy }
-            if refSound == reference.file, let copy = cache.partCopy(reference.file, parts: centres.map { centre in
-                let y = c0 + centre * (1 + e0) + skipReference
-                return (y - window - 3)...(y + window + 3) }) { refSound = copy }
+            // (Each piece is looked for within hundredths of a second of where the ones before put it: two seconds either
+            // side of that are fetched, not seven; a piece that lands outside them after all is fetched on its own, below.
+            // On a share's disks every chunk is a seek: this is half of them.)
+            if refSound == reference.file {
+                let parts = centres.map { centre in
+                    let y = c0 + centre * (1 + e0) + skipReference
+                    return (y - window / 2 - 2)...(y + window / 2 + 2) }
+                if let copy = cache.partCopy(reference.file, parts: parts) { refSound = copy; refFetched = parts }
+            }
         }
         // The overlap read once from each file (not a read per piece), when it isn't long: the pieces are cut from it.
         // shortcut: over 20 minutes of overlap is read piece by piece (memory); a chunked read would suit hour-long takes.
@@ -1121,8 +1164,14 @@ enum CameraSync {
             let predicted = c + centre * (1 + e)
             // The clip's piece stretched to the reference's clock, so drift doesn't blur the match.
             let x0 = centre - window / 2, span = window * (1 + e), y0 = predicted - span / 2 - margin
-            guard y0 >= 0, predicted + span / 2 + margin <= reference.duration,
-                  let a = await piece(refSound, refSpan, from: y0 + skipReference, duration: span + 2 * margin, map: reference.soundMap),
+            guard y0 >= 0, predicted + span / 2 + margin <= reference.duration else { continue }
+            let refFrom = y0 + skipReference, refLength = span + 2 * margin
+            var refFile = refSound, refCut = refSpan
+            if let refFetched, !refFetched.contains(where: { $0.lowerBound + 0.5 <= refFrom && refFrom + refLength <= $0.upperBound - 0.5 }) {
+                refFile = options.cache?.partCopy(reference.file, parts: [(refFrom - 3)...(refFrom + refLength + 3)]) ?? reference.file
+                refCut = nil
+            }
+            guard let a = await piece(refFile, refCut, from: refFrom, duration: refLength, map: reference.soundMap),
                   let raw = await piece(clipSound, clipSpan, from: x0 + skipClip, duration: window, map: clip.soundMap),
                   raw.count > Int(window * rate * 0.9) else { continue }
             let b = abs(e) < 1e-6 ? raw : (0..<Int(Double(raw.count) * (1 + e))).map { j -> Float in

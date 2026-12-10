@@ -635,6 +635,37 @@ enum ScreenshotMode {
             case "resolvetest":
                 // A round trip through DaVinci Resolve (see ResolveSelfTest).
                 Task { @MainActor in await ResolveSelfTest.run(defaults: defaults) }
+            case "luts":
+                // The LUTs page: -PluckScreenshotLUTStills <a|b|…> (ordinary pictures, put into the LUT's input as test
+                // frames), -PluckScreenshotLUTFilm YES (a Vision3 500T grade), -PluckScreenshotLUTRight curves|hue|film.
+                Task { @MainActor in
+                    let library = LUTLibrary.shared
+                    var project = library.current
+                    project.grade.adjust.exposure = 0.35; project.grade.adjust.contrast = 12; project.grade.adjust.temperature = 8
+                    project.grade.adjust.vibrance = 10; project.grade.adjust.whites = -6
+                    project.grade.adjust.wheels.primaries.lift.x = -0.03; project.grade.adjust.wheels.primaries.gain.x = 0.05
+                    project.grade.adjust.curves.master = [CurvePoint(x: 0, y: 0.03), CurvePoint(x: 0.25, y: 0.2), CurvePoint(x: 0.55, y: 0.58), CurvePoint(x: 0.82, y: 0.86), CurvePoint(x: 1, y: 0.97)]
+                    if defaults.bool(forKey: "PluckScreenshotLUTFilm") {
+                        project.grade.filmOn = true
+                        project.grade.film.film = "kodak_vision3_500t"
+                        project.grade.film.paper = "kodak_2383"
+                        project.grade.film.changed["print_exposure_ev"] = .number(0.2)
+                        project.grade.name = "Vision3 500T · 2383"
+                    }
+                    // -PluckScreenshotLUTLook YES: a DWG to DWG look; -PluckScreenshotLUTShotIn C-Log2: the frames shot in a camera log.
+                    if defaults.bool(forKey: "PluckScreenshotLUTLook") { project.grade.to = .davinci; project.grade.filmOn = false; project.grade.name = "Warm look" }
+                    library.current = project
+                    let shotIn = LUTSpace.inputs.first { $0.short == defaults.string(forKey: "PluckScreenshotLUTShotIn") } ?? project.grade.from
+                    if library.current.frames.isEmpty, let files = defaults.string(forKey: "PluckScreenshotLUTStills") {
+                        for path in files.split(separator: "|").map(String.init) {
+                            guard let codes = Self.scene(URL(fileURLWithPath: path), in: shotIn) else { continue }
+                            try? library.addFrame(codes, name: URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent, shotIn: shotIn)
+                        }
+                    }
+                    if let first = library.current.frames.first { LUTBench.shared.frame = first.id }
+                    if let right = defaults.string(forKey: "PluckScreenshotLUTRight") { defaults.set(right, forKey: "lutsRight") }
+                    StudioNavigator.shared.show(.luts)
+                }
             case "phototest":
                 // The Photo page's checks: -PluckScreenshotCatalog <file>, -PluckScreenshotPhotos <folder>, -PluckScreenshotLog <file>.
                 Task { @MainActor in await PhotoSelfTest.run(defaults: defaults) }
@@ -927,6 +958,25 @@ enum ScreenshotMode {
         }
     }
     #endif
+}
+
+extension ScreenshotMode {
+    /// An ordinary picture as if a camera had recorded it in a LUT's input: its light, encoded (test frames only).
+    @MainActor static func scene(_ url: URL, in space: LUTSpace) -> CIImage? {
+        guard let image = CIImage(contentsOf: url) else { return nil }
+        let scale = min(1, 1600 / image.extent.width)
+        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let w = Int(small.extent.width), h = Int(small.extent.height)
+        var px = [Float](repeating: 0, count: w * h * 4)
+        px.withUnsafeMutableBytes { PhotoEngine.context.render(small, toBitmap: $0.baseAddress!, rowBytes: w * 16, bounds: small.extent,
+                                                               format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)) }
+        for i in stride(from: 0, to: px.count, by: 4) {
+            let code = space.fromLinear(SIMD3(Double(px[i]), Double(px[i + 1]), Double(px[i + 2])) * 1.4, clip: false)
+            px[i] = Float(code.x); px[i + 1] = Float(code.y); px[i + 2] = Float(code.z); px[i + 3] = 1
+        }
+        return CIImage(bitmapData: px.withUnsafeBufferPointer { Data(buffer: $0) }, bytesPerRow: w * 16,
+                       size: CGSize(width: w, height: h), format: .RGBAf, colorSpace: nil)
+    }
 }
 
 /// Screenshot mode's off-screen drawing (-PluckScreenshotOffscreen).

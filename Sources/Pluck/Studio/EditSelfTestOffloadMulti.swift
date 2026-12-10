@@ -10,6 +10,7 @@ extension EditSelfTest {
             try? FileManager.default.removeItem(at: base)
         }
         whichStartsNext()
+        destinationPanelStart()
         cameraFolderNames()
         cardFolderNumbers(base)
         roomForEveryCard()
@@ -25,6 +26,21 @@ extension EditSelfTest {
         var job = OffloadJob(name: name, source: source, sourceVolume: source, roots: ["/tmp/x"], rootVolumes: ["x"], files: [])
         if backup { job.backup = UUID() }
         return job
+    }
+
+    /// The panel for a place to copy to opens at the last one chosen, the nearest folder above it when it's gone, the list of
+    /// drives when its drive isn't connected or it's on a card being copied from.
+    private static func destinationPanelStart() {
+        let there: Set<String> = ["/", "/Volumes", "/Volumes/NAS", "/Volumes/NAS/Footage", "/Volumes/CARD", "/Volumes/CARD/DCIM", "/Users", "/Users/me"]
+        func start(_ remembered: String?, sources: [String] = []) -> String {
+            OffloadCenter.destinationStart(remembered: remembered, sources: sources, exists: there.contains)
+        }
+        let got = [start("/Volumes/NAS/Footage"), start("/Volumes/NAS/Footage/Old/Gone"), start("/Volumes/SSD/Shoot"), start(nil),
+                   start("/Volumes/CARD/DCIM", sources: ["/Volumes/CARD"]), start("/Volumes/CARD", sources: ["/Volumes/CARD/"]),
+                   start("/Users/me/Gone"), start("/Volumes/NAS/Footage", sources: ["/Volumes/CARD"]), start("/Gone/Away")]
+        check("offload: the drive panel opens at the last place copies went",
+              got == ["/Volumes/NAS/Footage", "/Volumes/NAS/Footage", "/Volumes", "/Volumes", "/Volumes", "/Volumes", "/Users/me", "/Volumes/NAS/Footage", "/Volumes"],
+              "\(got)")
     }
 
     /// Cards on different readers copy together; two from one reader wait; a backup only runs alone; at most four.

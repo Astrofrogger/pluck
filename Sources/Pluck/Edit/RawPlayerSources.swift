@@ -101,6 +101,11 @@ final class MovieSource: RawSource, @unchecked Sendable {
 
     /// The movie's own timecode (its timecode track's first frame), as "HH:MM:SS:FF".
     private static func startTimecode(_ asset: AVURLAsset) -> String? {
+        startFrame(asset).map { RawPlayer.timecode($0.frame, rate: $0.rate, dropFrame: $0.dropFrame) }
+    }
+
+    /// The timecode track's first frame as a count, with its rate (also for the LUTs page's frames).
+    static func startFrame(_ asset: AVURLAsset) -> (frame: Int, rate: Int, dropFrame: Bool)? {
         guard let track = asset.tracks(withMediaType: .timecode).first, let reader = try? AVAssetReader(asset: asset),
               let description = track.formatDescriptions.first else { return nil }
         let format = description as! CMTimeCodeFormatDescription
@@ -121,7 +126,7 @@ final class MovieSource: RawSource, @unchecked Sendable {
         guard found else { return nil }
         let rate = Int(CMTimeCodeFormatDescriptionGetFrameQuanta(format))
         let dropFrame = CMTimeCodeFormatDescriptionGetTimeCodeFlags(format) & kCMTimeCodeFlag_DropFrame != 0
-        return RawPlayer.timecode(Int(Int32(bigEndian: frame)), rate: max(rate, 1), dropFrame: dropFrame)
+        return (Int(Int32(bigEndian: frame)), max(rate, 1), dropFrame)
     }
 
     func frame(_ index: Int, scale: Int, settings: RawSettings) throws -> CGImage {

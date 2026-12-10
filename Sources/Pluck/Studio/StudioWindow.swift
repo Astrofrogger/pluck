@@ -24,7 +24,7 @@ struct StudioWindow: View {
                 // The page floats as a rounded panel on the backdrop (brandbook v1); on Home the glow shows through.
                 // A background, not a clip: pages that reach under the title bar keep their top.
                 // Library draws its own panels (sidebar, grid, details) on the backdrop.
-                .background(Design.Studio.panel.opacity([.library, .photo, .edit, .deliver, .tools].contains(nav.page) ? 0 : 1),
+                .background(Design.Studio.panel.opacity([.library, .photo, .luts, .edit, .deliver, .tools].contains(nav.page) ? 0 : 1),
                             in: RoundedRectangle(cornerRadius: Design.Studio.panelRadius, style: .continuous))
                 .padding(.horizontal, Design.Studio.panelGap)
                 // An update installing, over every page (Home shows it at its top).
@@ -52,12 +52,12 @@ struct StudioWindow: View {
         .preferredColorScheme(.dark)
         // What's chosen is plum, never the Mac's blue (segmented controls, tabs, toggles).
         .tint(Design.Brand.pink)
-        .modifier(ClearToolbar(clear: nav.page == .photo))
+        .modifier(ClearToolbar(clear: [.photo, .luts].contains(nav.page)))
         .frame(minWidth: 1120, minHeight: 680)
         .toolbar {
             // (Not on the Photo page: the room goes to the photo. ⌘, still opens Settings.)
             // (Library puts its own last, after its panel buttons, as in the reference.)
-            if ![.photo, .library, .home, .edit].contains(nav.page) {
+            if ![.photo, .luts, .library, .home, .edit].contains(nav.page) {
                 ToolbarItem(placement: .primaryAction) {
                     Button { openSettings() } label: { Label("Settings", systemImage: "slider.horizontal.3") }
                         .help("Settings (⌘,)")
@@ -109,6 +109,7 @@ struct StudioWindow: View {
         case .library: LibraryView()
         case .edit: EditPage(nav: nav)
         case .photo: PhotoPage()
+        case .luts: LUTsPage()
         case .deliver: DeliverPage(nav: nav)
         case .tools: ToolsPage(nav: nav)
         }
@@ -133,7 +134,7 @@ private struct ClearToolbar: ViewModifier {
 
 // MARK: - Page bar
 
-/// The pages along the bottom of the window (⌘1 to ⌘6).
+/// The pages along the bottom of the window (⌘1 to ⌘7).
 private struct PageBar: View {
     @Bindable var nav: StudioNavigator
 

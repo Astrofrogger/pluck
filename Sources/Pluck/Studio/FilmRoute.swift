@@ -41,7 +41,8 @@ enum FilmRoute: Equatable {
         // A negative looked at without a print needs its film's scan, which only the slides ship with.
         let ownScan = scanned && profile.type != "positive"
         guard !changed.isEmpty || ownScan else { return .instant }
-        var key = "\(film.film)|\(scanned ? "" : film.paper)|scan \(scanned ? 1 : 0)"
+        // "2": the helper's tables changed (scanner levels off, as spektrafilm); bump it whenever they change again.
+        var key = "2|\(film.film)|\(scanned ? "" : film.paper)|scan \(scanned ? 1 : 0)"
         for name in changed.sorted() { key += "|\(name) \(film.number(name) ?? .nan)" }
         // With auto print exposure the exposures are made into the tables too (format document §6).
         if !scanned, film.differs("print_auto_exposure") {

@@ -164,12 +164,7 @@ struct OffloadProjectSheet: View {
                 .frame(minHeight: 28)
             }
             StudioDashedButton(title: title, height: 32) {
-                let panel = NSOpenPanel()
-                panel.canChooseDirectories = true
-                panel.canChooseFiles = false
-                panel.canCreateDirectories = true
-                panel.prompt = String(localized: "Choose")
-                if panel.runModal() == .OK, let url = panel.url, !paths.wrappedValue.contains(url.path) { paths.wrappedValue.append(url.path) }
+                if let url = OffloadCenter.shared.chooseDestination(), !paths.wrappedValue.contains(url.path) { paths.wrappedValue.append(url.path) }
             }
         }
     }

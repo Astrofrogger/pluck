@@ -45,7 +45,7 @@
 #define SF_GLARE_ROUGHNESS 0.7f
 #define SF_GLARE_BLUR_PX 0.5f
 #define SF_GRAIN_BLUR_MIN 0.05f
-#define SF_GRAIN_DYE_BLUR_UM 2.0f
+#define SF_GRAIN_DYE_BLUR_UM 1.0f /* spektrafilm blur_dye_clouds_um */
 #define SF_PUSH_PULL_GAMMA_PER_STOP 1.15f
 #define SF_LUT_STEPS 33
 
@@ -59,7 +59,7 @@ static const setting_t SETTINGS[] = {
   { "print_auto_exposure", 0, 0, 1, 1 },     { "print_contrast", 1, 0.5f, 2, 0 },
   { "filter_m", 0, -60, 60, 0 },             { "filter_y", 0, -60, 60, 0 },
   { "couplers_amount", 1, 0, 1, 0 },         { "couplers_diffusion_um", 20, 0, 60, 0 },
-  { "couplers_tail_um", 200, 0, 400, 0 },    { "couplers_tail_weight", 0.03f, 0, 1, 0 },
+  { "couplers_tail_um", 200, 0, 400, 0 },    { "couplers_tail_weight", 0.06f, 0, 1, 0 },
   { "couplers_inhibition_same", 1, 0, 3, 0 },{ "couplers_inhibition_inter", 1, 0, 3, 0 },
   { "preflash_exposure", 0, 0, 2, 0 },       { "preflash_m_shift", 0, -60, 60, 0 },
   { "preflash_y_shift", 0, -60, 60, 0 },     { "scan_film", 0, 0, 1, 1 },
@@ -78,7 +78,7 @@ static const setting_t SETTINGS[] = {
   { "grain_density_min", 1, 0, 4, 0 },       { "grain_dye_cloud", 1, 0, 4, 0 },
   { "film_format_mm", 36, 5, 250, 0 },       { "output_luminance_boost", 1, 0.5f, 4, 0 },
   { "output_scale", 1, 0.5f, 4, 0 },         { "grain_usm_sigma", 0.7f, 0, 3, 0 },
-  { "grain_usm_amount", 1.5f, 0, 2, 0 },     { "film_gamma_factor", 1, 0.25f, 4, 0 },
+  { "grain_usm_amount", 0, 0, 2, 0 },     { "film_gamma_factor", 1, 0.25f, 4, 0 },
   { "film_gamma_factor_fast", 1, 0.25f, 4, 0 }, { "film_gamma_factor_slow", 1, 0.25f, 4, 0 },
   { "film_developer_exhaustion", 0, 0, 1, 0 }, { "push_pull_stops", 0, -4, 4, 0 },
   { "scan_blur", 0, 0, 4, 0 },               { "scan_usm_sigma", 0.7f, 0, 3, 0 },
@@ -379,8 +379,8 @@ static char *render(const float *in, float *out, int w, int h, const params_t *p
     }
     for(int sl = 0; sl < nsub; sl++) free(raw[sl]);
     for(size_t k = 0; k < npix * 3; k++) plane[k] += gbuf[k];
-    sf_blur_plane3(plane, w, h, P(pr, "grain_blur") > SF_GRAIN_BLUR_MIN ? 0.8f * P(pr, "grain_blur") * preview_scale
-                                                                          : 0.8f * SF_GRAIN_BLUR_MIN * preview_scale, scratch);
+    sf_blur_plane3(plane, w, h, P(pr, "grain_blur") > SF_GRAIN_BLUR_MIN ? 0.65f * P(pr, "grain_blur") * preview_scale
+                                                                          : 0.65f * SF_GRAIN_BLUR_MIN * preview_scale, scratch);
     if(P(pr, "grain_usm_sigma") > 0.0f && P(pr, "grain_usm_amount") > 0.0f)
       sf_multiplicative_unsharp_mask3(plane, w, h, P(pr, "grain_usm_sigma") * preview_scale, P(pr, "grain_usm_amount"), gdmin, corr, scratch);
   }
@@ -916,6 +916,7 @@ static void ft_ref_fit(const sf_sim_t *s, const char *paper_type, const float lo
   if(paper_type && !strcmp(paper_type, "positive")) return;
   sf_sim_params_t dp;
   sf_sim_params_defaults(&dp);
+  if(!dp.scan_black_correction && !dp.scan_white_correction) return;
   float ends[6], xyz[6];
   for(int c = 0; c < 3; c++) { ends[c] = lo[c]; ends[3 + c] = hi[c]; }
   sf_sim_scan_xyz(s, ends, xyz, 2);

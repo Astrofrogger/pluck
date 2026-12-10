@@ -33,8 +33,14 @@ struct OffloadView: View {
     /// Each ticked card's camera folder (suggested from its clips, changeable) and the camera its clips are from.
     @State private var cameraNames: [URL: String] = [:]
     @State private var cameraCards: [URL: CameraCard] = [:]
+    /// Each ticked card's files, read once: where they go (the drives, the names typed) is worked out from this, not by
+    /// reading the card again. Read again when it's ticked again; an offload that starts reads the card itself.
+    @State private var listings: [String: [(path: String, size: Int64, modified: Date)]] = [:]
+    private func listingKey(_ url: URL) -> String { "\(onlyVideo)|" + url.path }
+    private var scanKey: String { picked.map(listingKey).joined(separator: ",") }
     private var planKey: String {
         [picked.map(\.path).joined(separator: ","), "\(onlyVideo)", rootsText, "\(newFolder)", "\(cameraFolders)", shoot, name,
+         "\(picked.filter { listings[listingKey($0)] != nil }.count)",
          picked.map { cameraNames[$0] ?? "" }.joined(separator: ","), project?.id.uuidString ?? ""].joined(separator: "|")
     }
     /// The one card's folder name, without camera folders.
@@ -76,11 +82,14 @@ struct OffloadView: View {
             if let start = Self.startSource { Self.startSource = nil; choose(start) }
             refreshCards()
         }
+        .task(id: scanKey) { await scan() }
         .task(id: planKey) {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
             await plan()
         }
+        // (A card that started by itself as it went in isn't left ticked.)
+        .onChange(of: center.jobs.first?.id) { picked.removeAll(where: isCopying) }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in refreshCards() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in refreshCards() }
         .onDrop(of: [.fileURL], isTargeted: $dropping) { providers in
@@ -325,7 +334,7 @@ struct OffloadView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(isCard ? OffloadCenter.volumeName(url) : url.lastPathComponent)
                             .font(Design.Studio.body.weight(.medium)).foregroundStyle(Design.Studio.text).lineLimit(1).truncationMode(.middle)
-                        Text(on ? planText(url) : isCard ? Self.usedText(url) : "")
+                        Text(on ? planText(url) : isCopying(url) ? String(localized: "Copying…") : isCard ? Self.usedText(url) : "")
                             .font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet).lineLimit(1)
                     }
                     Spacer(minLength: 0)
@@ -385,6 +394,7 @@ struct OffloadView: View {
 
     /// The button says what it'll do.
     private var actionTitle: String {
+        if starting { return String(localized: "Starting…") }
         if picked.isEmpty { return String(localized: "Choose a Card") }
         if roots.isEmpty { return String(localized: "Choose a Drive") }
         if remaining == 0 { return String(localized: "Nothing New to Copy") }
@@ -414,7 +424,19 @@ struct OffloadView: View {
         folders.removeAll { !FileManager.default.fileExists(atPath: $0.path) }
         picked.removeAll { !sources.contains($0) }
         // A card that goes in is ticked: Start copies every card in.
-        for card in cards where !before.contains(card) && !picked.contains(card) { pick(card) }
+        for card in cards where !before.contains(card) && !picked.contains(card) && !isCopying(card) { pick(card) }
+    }
+
+    /// An offload of this card is under way (started by itself, or a moment ago): offered again it would go into a second folder.
+    private func isCopying(_ url: URL) -> Bool {
+        center.jobs.contains { job in
+            guard job.finished == nil, job.backup == nil, job.source == url.path else { return false }
+            // (Not one paused or stopped long ago: that card is offered as any other.)
+            switch center.state(job) {
+            case .copying, .queued, .waiting: return true
+            default: return false
+            }
+        }
     }
 
     /// A folder chosen (a drop, the Folder… button, the Library): shown and ticked.
@@ -449,26 +471,37 @@ struct OffloadView: View {
         return root.appendingPathComponent(picked.count == 1 ? name : OffloadCenter.suggestedName(for: url)).path
     }
 
-    /// What the ticked cards would copy, worked out again when anything it depends on changes.
+    /// The ticked cards not read yet: their files, and what that comes to.
+    private func scan() async {
+        let onlyVideo = onlyVideo, keys = Set(picked.map(listingKey))
+        listings = listings.filter { keys.contains($0.key) }
+        found = found.filter { picked.contains($0.key) && listings[listingKey($0.key)] != nil }
+        let unread = picked.filter { listings[listingKey($0)] == nil }
+        guard !unread.isEmpty else { return }
+        let results = await Task.detached(priority: .userInitiated) { unread.map { ($0, OffloadCenter.files(in: $0, onlyVideo: onlyVideo)) } }.value
+        guard !Task.isCancelled else { return }
+        for (url, list) in results {
+            listings["\(onlyVideo)|" + url.path] = list
+            found[url] = (list.count, list.reduce(0) { $0 + $1.size })
+        }
+    }
+
+    /// How much of the ticked cards is already where it would go, worked out again when the drives or a name change
+    /// (from the files read before: only the drives are looked at).
     private func plan() async {
         // (In a project, what's already there is worked out once the card's operator is known.)
-        let onlyVideo = onlyVideo, inProject = project != nil
-        let work = picked.map { url in (url, inProject ? [] : roots.map { plannedFolder(url, in: $0) }) }
+        let inProject = project != nil
+        let work = picked.compactMap { url in listings[listingKey(url)].map { (url, $0, inProject ? [] : roots.map { plannedFolder(url, in: $0) }) } }
         let results = await Task.detached(priority: .userInitiated) {
-            work.map { url, targets in
-                let list = OffloadCenter.files(in: url, onlyVideo: onlyVideo)
+            work.map { url, list, targets in
                 let there = targets.isEmpty ? [] : OffloadCenter.alreadyThere(list, in: targets)
                 let skipped = list.indices.filter { there.indices.contains($0) && !there[$0].contains(false) }
-                return (url, (list.count, list.reduce(0) { $0 + $1.size }), (skipped.count, skipped.reduce(0) { $0 + list[$1].size }))
+                return (url, (skipped.count, skipped.reduce(0) { $0 + list[$1].size }))
             }
         }.value
         guard !Task.isCancelled else { return }
-        found = [:]
         already = [:]
-        for (url, total, there) in results {
-            found[url] = total
-            already[url] = there
-        }
+        for (url, there) in results { already[url] = there }
     }
 
     private func pickCheck() {
@@ -482,6 +515,8 @@ struct OffloadView: View {
 
     private func pickSource() {
         let panel = NSOpenPanel()
+        // (Its own memory of where it was: not where the copies go.)
+        panel.identifier = NSUserInterfaceItemIdentifier("PluckOffloadSource")
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.prompt = String(localized: "Choose")
@@ -489,12 +524,7 @@ struct OffloadView: View {
     }
 
     private func addRoot() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.prompt = String(localized: "Choose")
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = center.chooseDestination(sources: picked) else { return }
         add(root: url)
     }
 
@@ -569,7 +599,8 @@ private struct OffloadRow: View {
 
     var body: some View {
         let state = center.state(job)
-        let live = center.live[job.id]
+        // (Only the copying row follows the progress: the others would all be drawn again ten times a second.)
+        let live = state == .copying ? center.live[job.id] : nil
         let share = Double(live?.bytes ?? job.workDone) / Double(max(job.work, 1))
         VStack(alignment: .leading, spacing: 12) {
             OffloadBoxHeader(symbol: job.quick == true ? "doc.on.doc" : job.backup != nil ? "externaldrive.badge.timemachine" : "externaldrive",
@@ -806,10 +837,12 @@ private struct DriveTile: View {
     let needed: Int64?
     let remove: () -> Void
     @State private var hovering = false
+    /// The room on the drive, read off the main thread (asking macOS takes ~10 ms a drive, and the page is drawn again at
+    /// every key typed and every file copied) and again every few seconds.
+    @State private var space: (free: Int64?, total: Int64?, there: Bool) = (nil, nil, true)
 
     var body: some View {
-        let free = OffloadCenter.freeSpace(root)
-        let total = (try? root.resourceValues(forKeys: [.volumeTotalCapacityKey]).volumeTotalCapacity).flatMap { $0 }.map(Int64.init)
+        let free = space.free, total = space.total
         let tight = (needed ?? 0) > 0 && free.map { $0 < needed! } == true
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
@@ -829,7 +862,7 @@ private struct DriveTile: View {
                         .labelStyle(.iconOnly).buttonStyle(.plain)
                         .font(.system(size: 10, weight: .semibold)).foregroundStyle(Design.Studio.textQuiet)
                 } else {
-                    Text(tight ? String(localized: "Not enough room") : free.map { String(localized: "\(ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)) free") } ?? "")
+                    Text(!space.there ? String(localized: "Not connected") : tight ? String(localized: "Not enough room") : free.map { String(localized: "\(ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)) free") } ?? "")
                         .font(Design.Studio.hint).foregroundStyle(tight ? Design.Studio.warn : Design.Studio.textQuiet)
                 }
             }
@@ -849,6 +882,16 @@ private struct DriveTile: View {
         .studioBox(outline: tight ? Design.Studio.warn : nil)
         .onHover { hovering = $0 }
         .help(root.path)
+        .task(id: root) {
+            while !Task.isCancelled {
+                let root = root
+                space = await Task.detached {
+                    (OffloadCenter.freeSpace(root), (try? root.resourceValues(forKeys: [.volumeTotalCapacityKey]).volumeTotalCapacity).flatMap { $0 }.map(Int64.init),
+                     FileManager.default.fileExists(atPath: root.path))
+                }.value
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
     }
 }
 

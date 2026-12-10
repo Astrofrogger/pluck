@@ -70,6 +70,8 @@ struct OffloadProject: Codable, Identifiable, Hashable {
     /// doesn't say which camera it's from is asked every time, never guessed.
     func match(_ card: CameraCard) -> Match {
         if let key = card.key, let id = cameras[key], person(id) != nil { return .known(id) }
+        // One person filming: there's no one else it could be.
+        if operators.count == 1 { return .known(operators[0].id) }
         // A camera letter on the card suggests who it is (still asked).
         if let letter = card.letter, let named = operators.first(where: { $0.letter.caseInsensitiveCompare(letter) == .orderedSame }) {
             return .ask(preselected: named.id)

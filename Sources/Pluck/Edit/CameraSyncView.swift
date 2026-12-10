@@ -90,23 +90,31 @@ final class CameraSyncModel {
             stage = .reading
             let found = await Task.detached { items ?? CameraSync.files(in: urls) }.value
             // A sync saved beside this media, when nothing's here yet: reopened, the new clips added to it.
-            var known = known
-            if self.cameras.isEmpty, let saved = await Task.detached(operation: { CameraSync.savedSync(dropped: urls, found: found.map(\.file)) }).value {
+            var known = known, reopened = false
+            if self.cameras.isEmpty, let saved = await Task.detached(operation: {
+                CameraSync.savedSync(dropped: urls, found: found.map(\.file)).map { CameraSync.refreshed($0, ffprobe: ffprobe) }
+            }).value {
+                reopened = true
                 audioFirst = saved.audioFirst ?? false
                 shownTimecode = saved.shownTimecode ?? false
                 self.cameras = saved.cameras
                 known += saved.cameras.flatMap(\.clips)
                 done = String(localized: "Reopened the saved sync")
             }
-            var probes: [CameraSync.Probe] = []
-            for (number, item) in found.enumerated() where !known.contains(where: { $0.path == item.file.path }) {
-                if Task.isCancelled { break }
-                share = Double(number) / Double(max(found.count, 1))
-                if let probe = await Task.detached(operation: { CameraSync.probe(item.file, root: item.root, ffprobe: ffprobe) }).value { probes.append(probe) }
-            }
+            let here = Set(known.map(\.path)), new = found.filter { !here.contains($0.file.path) }
+            // Several read at once (fewer on a share: its disks seek for each), in the order found.
+            let width = new.first.map { SoundCopy.isRemote($0.file) } == true ? min(4, CameraSync.width) : CameraSync.width
+            let read = CameraSync.Counter()
+            var probes = await CameraSync.each(new, width: width) { item -> CameraSync.Probe? in
+                if Task.isCancelled { return nil }
+                let probe = CameraSync.probe(item.file, root: item.root, ffprobe: ffprobe)
+                let number = read.next() + 1
+                await MainActor.run { self.share = Double(number) / Double(new.count) }
+                return probe
+            }.compactMap { $0 }
             guard !Task.isCancelled else { return }
             let before = self.cameras, wasSynced = synced
-            probes = leaveOutProxies(probes)
+            probes = leaveOutProxies(probes, reopened: reopened)
             // New clips join the camera they belong to; the rest make new cameras.
             var cameras = self.cameras
             var grouped = CameraSync.group(probes)
@@ -130,24 +138,26 @@ final class CameraSyncModel {
         add([], items: items, cards: cards)
     }
 
-    /// Proxies whose original is here too are left out (kept aside, played instead of the original); a proxy
-    /// alone stays, marked. Clips already here that turn out to be proxies of new ones move aside too.
-    private func leaveOutProxies(_ probes: [CameraSync.Probe]) -> [CameraSync.Probe] {
+    /// Proxies whose original is here too are left out (kept aside, played instead of the original), and with
+    /// originals here so is a new clip that is surely a proxy (in a proxy folder, or two signs of one) though its
+    /// original isn't; proxies alone stay, marked. Clips already here that turn out to be proxies of new ones move aside too
+    /// (`reopened`: and those of a saved sync that are surely proxies).
+    private func leaveOutProxies(_ probes: [CameraSync.Probe], reopened: Bool = false) -> [CameraSync.Probe] {
         let all = clips + probes.map(\.clip)
-        let pairs = CameraSync.proxies(all)
+        let (pairs, out) = CameraSync.setAside(here: clips, new: probes.map(\.clip), reopened: reopened)
         let paths = Dictionary(all.map { ($0.id, $0.path) }, uniquingKeysWith: { a, _ in a })
         var proxyOf: [UUID: String] = [:]
         for (proxy, original) in pairs where proxyOf[original] == nil { proxyOf[original] = paths[proxy] }
         for c in cameras.indices {
-            for clip in cameras[c].clips where pairs[clip.id] != nil {
+            for clip in cameras[c].clips where out.contains(clip.id) {
                 proxiesLeftOut.append(CameraSync.Probe(clip: clip, root: clip.file.deletingLastPathComponent()))
             }
-            cameras[c].clips.removeAll { pairs[$0.id] != nil }
+            cameras[c].clips.removeAll { out.contains($0.id) }
             for i in cameras[c].clips.indices { if let proxy = proxyOf[cameras[c].clips[i].id] { cameras[c].clips[i].proxy = proxy } }
         }
         cameras.removeAll { $0.clips.isEmpty }
-        proxiesLeftOut += probes.filter { pairs[$0.clip.id] != nil }
-        return probes.filter { pairs[$0.clip.id] == nil }.map { probe in
+        proxiesLeftOut += probes.filter { out.contains($0.clip.id) }
+        return probes.filter { !out.contains($0.clip.id) }.map { probe in
             var probe = probe
             probe.clip.proxy = proxyOf[probe.clip.id]
             probe.clip.isProxy = CameraSync.proxyLook(probe.clip) > 0
@@ -616,7 +626,7 @@ struct CameraSyncView: View {
     private var proxiesLine: some View {
         HStack(spacing: 8) {
             Image(systemName: "square.stack.3d.down.right").foregroundStyle(Design.Studio.textQuiet)
-            Text("Left out \(model.proxiesLeftOut.count) proxies of clips that are here as originals")
+            Text("Left out \(model.proxiesLeftOut.count) proxies")
                 .font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
             Button("Show") { showingProxies.toggle() }
                 .buttonStyle(.link).font(Design.Studio.hint)

@@ -5,7 +5,8 @@ import Foundation
 /// Paths are kept relative to that folder: the same drive or share mounted elsewhere still opens.
 /// (Fields added to SyncClip/SyncCamera later must be optional, or saves made before them won't open.)
 struct SyncSave: Codable {
-    var version = 1
+    /// 2: RED clips' timecode is their time of day (see CameraSync.probe).
+    var version = 2
     var cameras: [SyncCamera]
     var audioFirst: Bool?
     var shownTimecode: Bool?
@@ -72,6 +73,25 @@ extension CameraSync {
         }
         save.cameras.removeAll { $0.clips.isEmpty }
         return save.cameras.isEmpty ? nil : save
+    }
+
+    /// An older save brought up to date (its places stay as saved): RED clips' timecode read again, now their time of day, and
+    /// the clips in a proxy folder anywhere below the save's folder marked, as a drop marks them.
+    static func refreshed(_ save: SyncSave, ffprobe: String) -> SyncSave {
+        guard save.version < 2 else { return save }
+        var save = save
+        let root = saveFolder(save.cameras)?.standardizedFileURL.pathComponents.count ?? .max
+        for c in save.cameras.indices {
+            for i in save.cameras[c].clips.indices {
+                let file = save.cameras[c].clips[i].file
+                if file.deletingLastPathComponent().standardizedFileURL.pathComponents.dropFirst(root).contains(where: proxyFolderName) { save.cameras[c].clips[i].proxyFolder = true }
+                guard file.pathExtension.lowercased() == "r3d", let now = probe(file, root: file.deletingLastPathComponent(), ffprobe: ffprobe)?.clip else { continue }
+                save.cameras[c].clips[i].timecode = now.timecode
+                save.cameras[c].clips[i].dropFrame = now.dropFrame
+            }
+        }
+        save.version = 2
+        return save
     }
 
     /// A sync saved with what was dropped: in a dropped folder, or a folder of the found clips up to the one they share

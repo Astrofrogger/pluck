@@ -204,9 +204,13 @@ struct CurvesEditor: View {
     enum Part { case tone, colour, warper }
     let part: Part?
 
+    /// The graph square (the inspector), or wide (the LUTs page's palette).
+    let square: Bool
+
     init(curves: PhotoCurves, colour: Bool = false, start: Channel = .master, warper: Bool = false, part: Part? = nil,
-         change: @escaping (PhotoCurves) -> Void) {
+         square: Bool = true, change: @escaping (PhotoCurves) -> Void) {
         self.curves = curves
+        self.square = square
         self.colour = colour
         self.part = part
         self.change = change
@@ -370,7 +374,7 @@ struct CurvesEditor: View {
                 .gesture(drag(size, c))
                 .simultaneousGesture(SpatialTapGesture(count: 2).onEnded { tap in remove(near: tap.location, size, c) })
             }
-            .aspectRatio(1, contentMode: .fit)
+            .aspectRatio(square ? 1 : 2.4, contentMode: .fit)
             }
         }
         .padding(.horizontal, 8)
@@ -644,9 +648,11 @@ struct ColorWheelsEditor: View {
     }
 
     /// One wheel. The dot's position is the push (the full rim is a strong push).
-    private struct Wheel: View {
+    struct Wheel: View {
         let x: Double
         let y: Double
+        /// A colour ring round a dark face (the LUTs page, as grading apps draw them), not the full colour disc.
+        var ring = false
         let change: (Double, Double) -> Void
         static let reach = 0.4
 
@@ -657,9 +663,19 @@ struct ColorWheelsEditor: View {
                 ZStack {
                     // Full colour round the rim (red, magenta, blue, cyan, green, yellow), as in other editors.
                     Circle().fill(AngularGradient(colors: stride(from: 360.0, through: 0, by: -30).map {
-                        Color(hue: $0.truncatingRemainder(dividingBy: 360) / 360, saturation: 0.95, brightness: 1)
+                        Color(hue: $0.truncatingRemainder(dividingBy: 360) / 360, saturation: ring ? 0.5 : 0.95, brightness: ring ? 0.62 : 1)
                     }, center: .center))
+                    if ring {
+                        Circle().fill(RadialGradient(colors: [Design.rgb(0x232326), Design.rgb(0x17171A)], center: .center, startRadius: 0, endRadius: r))
+                            .padding(6)
+                        Path { p in
+                            p.move(to: CGPoint(x: center.x, y: 14)); p.addLine(to: CGPoint(x: center.x, y: geo.size.height - 14))
+                            p.move(to: CGPoint(x: 14, y: center.y)); p.addLine(to: CGPoint(x: geo.size.width - 14, y: center.y))
+                        }
+                        .stroke(Design.rgb(0x2C2C31), lineWidth: 1)
+                    } else {
                     Circle().fill(RadialGradient(colors: [.gray, .gray.opacity(0)], center: .center, startRadius: 0, endRadius: r))
+                    }
                     Circle().strokeBorder(.black.opacity(0.3), lineWidth: 1)
                     Path { p in
                         p.move(to: CGPoint(x: center.x - 4, y: center.y)); p.addLine(to: CGPoint(x: center.x + 4, y: center.y))
@@ -886,6 +902,8 @@ struct FoldSection<Content: View>: View {
 struct ColorMixerEditor: View {
     let mixer: ColorMixer
     var points = false
+    /// Dragging on the picture to pick a colour (the LUTs page has no picking).
+    var targeting = true
     let change: (ColorMixer) -> Void
     @State private var editing = PhotoEditing.shared
 
@@ -913,6 +931,7 @@ struct ColorMixerEditor: View {
                     .accessibilityLabel(Text(item.title))
                     .accessibilityAddTraits(on ? .isSelected : [])
                 }
+                if targeting {
                 Toggle(isOn: Binding(get: { editing.mixerTargeting }, set: { editing.mixerTargeting = $0; if $0 { editing.pointPicking = false } })) {
                     Image(systemName: "scope")
                 }
@@ -920,6 +939,7 @@ struct ColorMixerEditor: View {
                     .controlSize(.small)
                     .help("Drag on the photo: up and down changes the colour under the pointer (saturation; with ⌥ luminance, with ⇧ hue)")
                     .accessibilityLabel(Text("Change a colour by dragging on the photo"))
+                }
             }
             .padding(.horizontal, 8)
             if points { pointRow(list, chosen) }
