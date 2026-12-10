@@ -960,6 +960,7 @@ enum ScreenshotMode {
     #endif
 }
 
+#if STUDIO
 extension ScreenshotMode {
     /// An ordinary picture as if a camera had recorded it in a LUT's input: its light, encoded (test frames only).
     @MainActor static func scene(_ url: URL, in space: LUTSpace) -> CIImage? {
@@ -978,6 +979,7 @@ extension ScreenshotMode {
                        size: CGSize(width: w, height: h), format: .RGBAf, colorSpace: nil)
     }
 }
+#endif
 
 /// Screenshot mode's off-screen drawing (-PluckScreenshotOffscreen).
 @MainActor
