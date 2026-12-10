@@ -23,8 +23,12 @@ struct SyncAngleViewer: View {
     private var shownClip: SyncClip? { current.flatMap { Self.clip(of: $0, at: model.playhead) } }
     private var soundCamera: SyncCamera? { model.shown.first { $0.id == model.soundFrom } }
 
+    /// (A clip that isn't synced shows too, where it's drawn: at its clock's rough place, to look at while it's nudged into place.)
     static func clip(of camera: SyncCamera, at time: Double) -> SyncClip? {
-        camera.clips.first { clip in clip.start.map { time >= $0 && time < clip.end! } ?? false }
+        if let placed = camera.clips.first(where: { clip in clip.start.map { time >= $0 && time < clip.end! } ?? false }) { return placed }
+        guard var rough = camera.clips.first(where: { clip in clip.start == nil && (clip.rough.map { time >= $0 && time < $0 + clip.duration } ?? false) }) else { return nil }
+        rough.start = rough.rough
+        return rough
     }
 
     /// Clips whose timecode was read off the picture.
@@ -102,6 +106,7 @@ struct SyncAngleViewer: View {
                     if let clip = shownClip {
                         Text(verbatim: clip.file.deletingPathExtension().lastPathComponent).foregroundStyle(Design.Studio.textQuiet)
                         if clip.proxy != nil { Text("Proxy").foregroundStyle(Design.Studio.textQuiet).help("Playing its proxy; the original is synced and sent") }
+                        if clip.method == nil { Text("Not synced").foregroundStyle(Design.Studio.warn) }
                     }
                 }
                 .font(Design.Studio.hint).foregroundStyle(Design.Studio.text)
@@ -256,7 +261,8 @@ final class SyncTransport {
 
     /// What plays: the proxy if there is one, else the file (a RAW file without one doesn't).
     static func playable(_ clip: SyncClip) -> URL? {
-        if let proxy = clip.proxy { return URL(fileURLWithPath: proxy) }
+        // (A proxy that's gone since: the clip itself.)
+        if let proxy = clip.proxy, FileManager.default.fileExists(atPath: proxy) { return URL(fileURLWithPath: proxy) }
         return RawFormats.isRawVideo(clip.file) || !clip.hasVideo ? nil : clip.file
     }
 

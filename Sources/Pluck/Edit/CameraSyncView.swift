@@ -105,16 +105,20 @@ final class CameraSyncModel {
             // Several read at once (fewer on a share: its disks seek for each), in the order found.
             let width = new.first.map { SoundCopy.isRemote($0.file) } == true ? min(4, CameraSync.width) : CameraSync.width
             let read = CameraSync.Counter()
-            var probes = await CameraSync.each(new, width: width) { item -> CameraSync.Probe? in
+            let reads = await CameraSync.each(new, width: width) { item -> CameraSync.Probe? in
                 if Task.isCancelled { return nil }
                 let probe = CameraSync.probe(item.file, root: item.root, ffprobe: ffprobe)
                 let number = read.next() + 1
                 await MainActor.run { self.share = Double(number) / Double(new.count) }
                 return probe
-            }.compactMap { $0 }
+            }
             guard !Task.isCancelled else { return }
+            var probes = reads.compactMap { $0 }
+            // A clip that can't be read (damaged, or a raw format this Mac's decoder doesn't open) is said, not skipped in silence;
+            // its proxy then stays as the clip.
+            let unreadable = zip(new, reads).filter { $0.1 == nil }.map(\.0.file)
             let before = self.cameras, wasSynced = synced
-            probes = leaveOutProxies(probes, reopened: reopened)
+            probes = leaveOutProxies(probes, reopened: reopened, unreadable: Set(unreadable.map { CameraSync.baseName(SyncClip(path: $0.path)).name }))
             // New clips join the camera they belong to; the rest make new cameras.
             var cameras = self.cameras
             var grouped = CameraSync.group(probes)
@@ -127,6 +131,10 @@ final class CameraSyncModel {
             if wasSynced { fresh.formUnion(probes.map(\.clip.id)) }
             self.cameras = cameras
             if found.isEmpty { problem = String(localized: "No clips in what was dropped.") }
+            else if !unreadable.isEmpty {
+                let names = unreadable.prefix(5).map(\.lastPathComponent).joined(separator: ", ") + (unreadable.count > 5 ? "…" : "")
+                problem = String(localized: "Couldn’t read: \(names)")
+            }
             finish()
         }
     }
@@ -142,9 +150,9 @@ final class CameraSyncModel {
     /// originals here so is a new clip that is surely a proxy (in a proxy folder, or two signs of one) though its
     /// original isn't; proxies alone stay, marked. Clips already here that turn out to be proxies of new ones move aside too
     /// (`reopened`: and those of a saved sync that are surely proxies).
-    private func leaveOutProxies(_ probes: [CameraSync.Probe], reopened: Bool = false) -> [CameraSync.Probe] {
+    private func leaveOutProxies(_ probes: [CameraSync.Probe], reopened: Bool = false, unreadable: Set<String> = []) -> [CameraSync.Probe] {
         let all = clips + probes.map(\.clip)
-        let (pairs, out) = CameraSync.setAside(here: clips, new: probes.map(\.clip), reopened: reopened)
+        let (pairs, out) = CameraSync.setAside(here: clips, new: probes.map(\.clip), reopened: reopened, unreadable: unreadable)
         let paths = Dictionary(all.map { ($0.id, $0.path) }, uniquingKeysWith: { a, _ in a })
         var proxyOf: [UUID: String] = [:]
         for (proxy, original) in pairs where proxyOf[original] == nil { proxyOf[original] = paths[proxy] }
@@ -215,6 +223,8 @@ final class CameraSyncModel {
             let missed = result.flatMap(\.clips).filter { $0.start == nil }.count
             var problems: [String] = []
             if missed > 0 { problems.append(String(localized: "Not synced: \(missed). Nudge them into place, or check they’re from this event.")) }
+            // (Why, for the first few.)
+            for clip in result.flatMap(\.clips).filter({ $0.missed != nil }).prefix(6) { problems.append("\(clip.name): " + CameraSyncView.reason(clip.missed!)) }
             let unsure = result.flatMap(\.clips).filter { $0.start != nil && $0.quality != .good }.count
             if unsure > 0 { problems.append(String(localized: "To check: \(unsure). Pluck isn’t sure of their place.")) }
             for clip in result.flatMap(\.clips) { if let off = clip.slateOff { problems.append("\(clip.name): " + String(localized: "Slate doesn't match: \(off) frames")) } }
@@ -793,6 +803,15 @@ struct CameraSyncView: View {
         }
     }
 
+    /// Why a clip with sound wasn't placed, in words.
+    static func reason(_ missed: SyncClip.Missed) -> String {
+        switch missed {
+        case .silent: String(localized: "No sound in it to match")
+        case .unread: String(localized: "Couldn’t read its sound")
+        case .unmatched: String(localized: "Its sound matches nothing here")
+        }
+    }
+
     static func symbol(_ clip: SyncClip) -> String? {
         switch clip.method {
         case .audio: "waveform"
@@ -891,6 +910,9 @@ private struct SyncClipInspector: View {
             HStack(spacing: 10) {
                 Text(clip.name).font(.system(size: 13)).foregroundStyle(Design.Studio.text).lineLimit(1).truncationMode(.middle)
                 if clip.method != nil || clip.rough != nil { StudioChip(text: CameraSyncView.method(clip)) }
+                if let missed = clip.missed {
+                    StudioChip(text: Text(verbatim: CameraSyncView.reason(missed)), symbol: "exclamationmark.triangle", colour: Design.Studio.warn, tinted: true)
+                }
                 if clip.method == .timecodeOffset, let start = clip.start, let tc = clip.timecode {
                     StudioChip(text: Text("Timecode \(start - tc, format: .number.precision(.fractionLength(2)).sign(strategy: .always())) s"), symbol: "clock",
                                colour: Design.Studio.warn, tinted: true)

@@ -140,5 +140,6 @@ extension PhotoSelfTest {
               "\(reopened.proxiesLeftOut.count) left out, \(reopened.clips.count) clips in \(reopened.cameras.count) cameras")
         reopened.includeProxies()
         check("sync proxies: Include brings a reopened sync's proxies back", reopened.proxiesLeftOut.isEmpty && reopened.clips.count == 19)
+        await syncRobustTest(ffmpeg: ffmpeg)
     }
 }
