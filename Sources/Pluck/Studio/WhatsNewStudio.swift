@@ -7,6 +7,16 @@ import SwiftUI
 extension WhatsNew {
     static var studioReleases: [Release] {
         [
+            Release(version: "4.1.0", items: [
+                Item(symbol: "cube", title: String(localized: "LUTs"),
+                     detail: String(localized: "A new page to build LUTs from your grade and film looks, for DaVinci Wide Gamut or Rec.709, from log footage.")),
+                Item(symbol: "film", title: String(localized: "Closer to real film"),
+                     detail: String(localized: "Film colour, tone and grain now follow spektrafilm closely.")),
+                Item(symbol: "waveform.path", title: String(localized: "Sync that holds up"),
+                     detail: String(localized: "Proxies stay out, RED timecode is read right, every sound track is heard, and a clip that doesn't sync says why.")),
+                Item(symbol: "externaldrive", title: String(localized: "Smoother offloads"),
+                     detail: String(localized: "Picking drives is quicker, the last folder for copies is remembered, and missing drives are shown.")),
+            ]),
             Release(version: "4.0.8", items: [
                 Item(symbol: "photo.artframe", title: String(localized: "Photo borders"),
                      detail: String(localized: "A border, keyline, film edge or 35mm frame around your photos, added when you export.")),
