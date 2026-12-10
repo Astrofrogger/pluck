@@ -343,7 +343,7 @@ enum PhotoRemoveDetail {
 }
 
 /// A Float as binary16 bits (Float16 isn't available on Intel Macs, which the app is also built for).
-private func halfBits(_ f: Float) -> UInt16 {
+func halfBits(_ f: Float) -> UInt16 {
     let sign: UInt16 = f.sign == .minus ? 0x8000 : 0
     let v = min(abs(f.isNaN ? 0 : f), 65504)
     let bits = v.bitPattern, exponent = Int(bits >> 23) - 112, mantissa = bits & 0x7FFFFF

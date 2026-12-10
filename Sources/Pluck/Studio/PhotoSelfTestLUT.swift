@@ -115,10 +115,10 @@ extension PhotoSelfTest {
             guard let buffer else { throw CocoaError(.fileWriteUnknown) }
             CVPixelBufferLockBaseAddress(buffer, [])
             let row = CVPixelBufferGetBytesPerRow(buffer) / 2
-            let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: Float16.self)
+            let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt16.self)
             for y in 0..<size { for x in 0..<size {
                 let i = y * row + x * 4
-                base[i] = Float16(colour.x); base[i + 1] = Float16(colour.y); base[i + 2] = Float16(colour.z); base[i + 3] = 1
+                base[i] = halfBits(Float(colour.x)); base[i + 1] = halfBits(Float(colour.y)); base[i + 2] = halfBits(Float(colour.z)); base[i + 3] = 0x3C00  // 1.0
             } }
             CVPixelBufferUnlockBaseAddress(buffer, [])
             adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 25))
