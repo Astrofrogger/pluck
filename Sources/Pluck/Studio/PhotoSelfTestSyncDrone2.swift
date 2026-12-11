@@ -203,7 +203,8 @@ extension PhotoSelfTest {
     /// turns, 0.10–0.22 s apart (no flash on its own: the flashes don't place these, the changes of light have to). Drones see
     /// it with their own framing (a stage half, a crowd half), drift as they fly, other rates, and lights of their own as they
     /// turn (changes the camera on the ground never saw).
-    @MainActor private static func lightShow(ffmpeg: String, ffprobe: String) async {
+    /// `same`: only the first sync, then twice more in other orders (see syncSameTest).
+    @MainActor static func lightShow(ffmpeg: String, ffprobe: String, same: Bool = false) async {
         let fm = FileManager.default
         let base = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("SyncDrone2-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: base) }
@@ -311,12 +312,14 @@ extension PhotoSelfTest {
         }
         func at(_ name: String, _ start: Double, in cameras: [SyncCamera], within: Double = 0.04) -> Bool { clip(cameras, name)?.start.map { abs($0 - start) <= within } ?? false }
         let began = Date()
+        let given = cameras
         cameras = await CameraSync.sync(cameras, options: .init(ffmpeg: ffmpeg))
+        if same { return await checkSame("light show", first: cameras, cameras: given) { await CameraSync.sync($0, options: .init(ffmpeg: ffmpeg)) } }
         for line in lines.take() { note("sync drone 2: light \(line)") }
         note("sync drone 2: first sync \(String(format: "%.1f", Date().timeIntervalSince(began))) s: \(said(cameras))")
         check("sync drone 2: the camera placed by its sound", clip(cameras, "A001.mov")?.start == 0, said(cameras))
         check("sync drone 2: by its changes of light, with only a clock to the second: in place to a frame, to check (a repeat may lie where nothing was filmed)",
-              at("DJI_0101.MOV", 75.53, in: cameras) && clip(cameras, "DJI_0101.MOV")?.quality == .fair && clip(cameras, "DJI_0101.MOV")?.method == .flashes, said(cameras))
+              at("DJI_0101.MOV", 75.53, in: cameras) && clip(cameras, "DJI_0101.MOV")?.quality == .fair && clip(cameras, "DJI_0101.MOV")?.method == .light, said(cameras))
         check("sync drone 2: …a clip of 21 s (two pieces only): in place, to check", at("DJI_0107.MOV", 100.46, in: cameras) && clip(cameras, "DJI_0107.MOV")?.quality == .fair, said(cameras))
         check("sync drone 2: …and with no clock at all, looked for along everything: in place, to check",
               at("DJI_0201.MP4", 80.71, in: cameras) && clip(cameras, "DJI_0201.MP4")?.quality == .fair, said(cameras))

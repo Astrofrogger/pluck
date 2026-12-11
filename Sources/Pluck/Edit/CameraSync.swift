@@ -10,7 +10,7 @@ import Vision
 
 /// One clip: what it is, and where it sits once synced (timeline time = start + t · (1 + drift)).
 struct SyncClip: Identifiable, Hashable, Sendable, Codable {
-    enum Method: String, Sendable, Codable { case audio, timecode, timecodeOffset, slate, flashes, manual, clock }
+    enum Method: String, Sendable, Codable { case audio, timecode, timecodeOffset, slate, flashes, light, manual, clock }
     enum Quality { case good, fair, poor, rough, none }
     /// Why a clip with sound wasn't placed: nothing to hear in it, its sound couldn't be read, or it matches nothing here.
     enum Missed: String, Sendable, Codable { case silent, unread, unmatched }
@@ -722,6 +722,29 @@ enum CameraSync {
     nonisolated(unsafe) static var trace: (@Sendable (String) -> Void)?
 
     static func sync(_ cameras: [SyncCamera], options: Options, progress: @escaping @Sendable (Double, String) -> Void = { _, _ in }) async -> [SyncCamera] {
+        // The same clips give the same places whatever order they come in (ties, the anchor, which of two clashing clips is
+        // flagged all go by order): synced in one fixed order, handed back in the order given.
+        let synced = await syncInOrder(canonical(cameras), options: options, progress: progress)
+        options.cache?.forgetReads()
+        return cameras.map { camera in
+            guard var done = synced.first(where: { $0.id == camera.id }) else { return camera }
+            let at = Dictionary(done.clips.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+            done.clips = camera.clips.map { clip in at[clip.id].map { done.clips[$0] } ?? clip }
+            return done
+        }
+    }
+
+    /// Cameras by what they are (their key, name, first clip), each one's clips by timecode, date and path: nothing random
+    /// (no ids) and nothing that depends on the order files were dropped in.
+    static func canonical(_ cameras: [SyncCamera]) -> [SyncCamera] {
+        func clipOrder(_ a: SyncClip, _ b: SyncClip) -> Bool {
+            (a.timecode ?? 0, a.created?.timeIntervalSince1970 ?? 0, a.path, a.duration) < (b.timecode ?? 0, b.created?.timeIntervalSince1970 ?? 0, b.path, b.duration)
+        }
+        let sorted = cameras.map { camera in var camera = camera; camera.clips.sort(by: clipOrder); return camera }
+        return sorted.sorted { ($0.key, $0.name, $0.clips.first?.path ?? "") < ($1.key, $1.name, $1.clips.first?.path ?? "") }
+    }
+
+    private static func syncInOrder(_ cameras: [SyncCamera], options: Options, progress: @escaping @Sendable (Double, String) -> Void) async -> [SyncCamera] {
         var options = options
         if let forced = forceParts { options.inParts = { _ in true }; options.partEvery = forced.every; options.partLength = forced.length }
         var cameras = cameras
@@ -799,7 +822,7 @@ enum CameraSync {
             progress(0.8, String(localized: "Matching what's left"))
             var known = cameras
             for (c, i) in all where open(c, i) { known[c].clips[i].start = nil }
-            let again = await bySound(known, options: options, last: true, progress: progress)
+            let again = await bySound(known, options: options, last: true, only: Set(all.filter { open($0.0, $0.1) }.map { cameras[$0.0].clips[$0.1].id }), progress: progress)
             if Task.isCancelled { return cameras }
             for (c, i) in all where open(c, i) && again[c].clips[i].start != nil && again[c].clips[i].confidence > cameras[c].clips[i].confidence {
                 cameras[c].clips[i] = again[c].clips[i]
@@ -837,7 +860,8 @@ enum CameraSync {
 
     /// Every clip with sound placed by its sound alone (the master's frame, or the locked clips').
     /// `last`: the last round of matching (what's left): clips heard in parts that still aren't placed are heard in full.
-    private static func bySound(_ cameras: [SyncCamera], options: Options, last: Bool = false, progress: @escaping @Sendable (Double, String) -> Void) async -> [SyncCamera] {
+    /// `only`: the clips whose result is used (the rest are only matched against): the last check below is left out for the others.
+    private static func bySound(_ cameras: [SyncCamera], options: Options, last: Bool = false, only: Set<UUID>? = nil, progress: @escaping @Sendable (Double, String) -> Void) async -> [SyncCamera] {
         var cameras = cameras
         let all = cameras.indices.flatMap { c in cameras[c].clips.indices.map { (c, $0) } }
         // Matching by sound works in each clip's sound time (its sound can start a moment after its picture).
@@ -1219,7 +1243,7 @@ enum CameraSync {
             let others = placedNow.map { known[$0.0].clips[$0.1] }
             let sure = placedNow.filter { c, i in
                 let clip = known[c].clips[i]
-                return clip.method == .audio && !clip.locked && clip.confidence >= 0.7
+                return clip.method == .audio && !clip.locked && clip.confidence >= 0.7 && (only?.contains(clip.id) ?? true)
             }
             // (A few at once: each works on a copy of everything placed.)
             let competing = await each(sure, width: min(options.width, 3)) { (c, i) -> Bool in
@@ -1342,6 +1366,8 @@ enum CameraSync {
         /// Before averaging: what each place adds up to, and how many clips are heard there.
         private var sums: [[Float]] = []
         private var counts: [Float] = []
+        /// Its channels at 25 a second and their spectra, worked out once for every clip matched against it.
+        var prepared = Prepared()
 
         /// Everything but one of the clips it was made of (to ask what else that clip's sound fits).
         func without(_ clip: SyncClip, _ curves: [[Float]], _ parts: [Range<Int>]?) -> Composite {
@@ -1350,6 +1376,7 @@ enum CameraSync {
             var rest = self
             rest.sums = []
             rest.counts = []
+            rest.prepared = Prepared()
             let step = AudioFeatures.step
             func index(_ k: Int) -> Int { Int(((start + Double(k) * step * (1 + clip.drift) - origin) / step).rounded()) }
             // What the clip itself added, over its own stretch only.
@@ -1428,20 +1455,21 @@ enum CameraSync {
             let picked = room.count <= 8 ? room : (0..<8).map { room[$0 * (room.count - 1) / 7] }
             starts = picked.map { $0.lowerBound + ($0.count - piece) / 2 }
         }
-        let wide = composite.channels.map { decimated($0, 4) }
+        let wide = composite.prepared.decimated(composite.channels)
         var best: (lag: Int, from: Int, peak: Float, second: Float, others: [(lag: Int, value: Float)], value: Float)?
         var clear: [(lag: Int, from: Int, peak: Float, value: Float)] = []
         for from in Set(starts).sorted() {
             let part = curves.map { Array($0[from..<(from + piece)]) }
             let small = part.map { decimated($0, 4) }
             let minOverlap = max(Int(Double(small[0].count) * 0.5), 50)
-            guard let scores = normalizedCorrelation(wide, small, minOverlap: minOverlap) else { continue }
+            guard let scores = normalizedCorrelation(wide, small, minOverlap: minOverlap, prepared: composite.prepared) else { continue }
             // (Five that may lie within one peak's width: the exact place is often beside the top. Then three more that are
             // other places, not the same one again.)
             let peaks = topPeaks(scores.values, count: 5, apart: 3, more: 3, further: 8)
             guard let top = peaks.first else { continue }
             // The best other place (more than 0.3 s away): close to the peak, the match isn't sure (a loop, a steady beat).
-            let second = scores.values.indices.filter { abs($0 - top) > 8 }.map { scores.values[$0] }.max() ?? 0
+            var second: Float = 0, any = false
+            for k in scores.values.indices where abs(k - top) > 8 && (!any || scores.values[k] > second) { second = scores.values[k]; any = true }
             // Each candidate at 100 a second, ±6 values around it.
             let refined = peaks.map { candidate -> (lag: Int, value: Float) in
                 let centre = (candidate + scores.firstLag) * 4
@@ -1516,31 +1544,60 @@ enum CameraSync {
 
     /// The highest local peaks, at least `apart` values from each other.
     static func topPeaks(_ values: [Float], count: Int, apart: Int, more: Int = 0, further: Int = 0) -> [Int] {
-        var chosen: [Int] = []
-        for index in values.indices.sorted(by: { values[$0] > values[$1] }) {
-            if chosen.count == count + more { break }
-            if chosen.allSatisfy({ abs($0 - index) > (chosen.count < count ? apart : further) }) { chosen.append(index) }
+        // (Highest first, the earlier of two alike. Only the highest few hundred are sorted, which nearly always holds every
+        // pick; when it doesn't, all of them: the same picks either way.)
+        func picks(_ order: [Int]) -> [Int]? {
+            var chosen: [Int] = []
+            for index in order {
+                if chosen.count == count + more { return chosen }
+                if chosen.allSatisfy({ abs($0 - index) > (chosen.count < count ? apart : further) }) { chosen.append(index) }
+            }
+            return chosen.count == count + more || order.count == values.count ? chosen : nil
         }
-        return chosen
+        func ordered(_ indices: [Int]) -> [Int] { indices.sorted { (values[$0], -$0) > (values[$1], -$1) } }
+        let keep = 512
+        if values.count > keep * 4, let cut = largest(values, keep), let found = picks(ordered(values.indices.filter { values[$0] >= cut })) { return found }
+        return picks(ordered(Array(values.indices))) ?? []
+    }
+
+    /// The `k`-th largest of the values (nil for fewer, or any not a number).
+    static func largest(_ values: [Float], _ k: Int) -> Float? {
+        guard k > 0, values.count >= k, !values.contains(where: \.isNaN) else { return nil }
+        var list = values, lo = 0, hi = list.count - 1, want = k - 1
+        // Quickselect, largest first: list[want] ends as it would in a sort from the largest down.
+        while lo < hi {
+            let pivot = list[(lo + hi) / 2]
+            var i = lo, j = hi
+            while i <= j {
+                while list[i] > pivot { i += 1 }
+                while list[j] < pivot { j -= 1 }
+                if i <= j { list.swapAt(i, j); i += 1; j -= 1 }
+            }
+            if want <= j { hi = j } else if want >= i { lo = i } else { break }
+        }
+        return list[want]
     }
 
     /// b laid at each place along a (b[0] at a[lag]), summed over channels, divided by both
     /// sides' energy where they overlap (1 is a perfect match). Places with less than `minOverlap`
     /// values in common are left out: `values[0]` is lag `firstLag`.
-    static func normalizedCorrelation(_ a: [[Float]], _ b: [[Float]], minOverlap: Int) -> (firstLag: Int, values: [Float])? {
+    /// `prepared`: a's spectra and energy kept from before (many pieces against one timeline: worked out once).
+    static func normalizedCorrelation(_ a: [[Float]], _ b: [[Float]], minOverlap: Int, prepared: Prepared? = nil) -> (firstLag: Int, values: [Float])? {
         let na = a.first?.count ?? 0, nb = b.first?.count ?? 0
         let firstLag = minOverlap - nb, lastLag = na - minOverlap
         guard na > 0, nb > 0, firstLag <= lastLag else { return nil }
+        let channels = min(a.count, b.count)
+        let log2n = fftSize(na + nb)
+        let (spectraA, energyA) = prepared?.spectra(of: a, channels: channels, log2n: log2n) ?? Prepared.measure(a, channels: channels, log2n: log2n)
         var sum = [Float](repeating: 0, count: lastLag - firstLag + 1)
-        var energyA = [Double](repeating: 0, count: na + 1), energyB = [Double](repeating: 0, count: nb + 1)
-        for channel in 0..<min(a.count, b.count) {
-            let raw = crossCorrelation(a[channel], b[channel])
-            let n = raw.count
-            for (index, lag) in (firstLag...lastLag).enumerated() { sum[index] += raw[(lag % n + n) % n] }
-            for k in 0..<na { energyA[k + 1] += Double(a[channel][k] * a[channel][k]) }
+        var energyB = [Double](repeating: 0, count: nb + 1)
+        // (The channels' products summed before going back: one inverse transform, not one per channel.)
+        let raw = crossCorrelation(zip(spectraA.prefix(channels), (0..<channels).map { spectrum(b[$0], log2n: log2n) }).map { ($0, $1) })
+        let n = raw.count
+        if n > 0 { for (index, lag) in (firstLag...lastLag).enumerated() { sum[index] = raw[(lag % n + n) % n] } }
+        for channel in 0..<channels {
             for k in 0..<nb { energyB[k + 1] += Double(b[channel][k] * b[channel][k]) }
         }
-        for k in 0..<na { energyA[k + 1] += energyA[k] }
         for k in 0..<nb { energyB[k + 1] += energyB[k] }
         for (index, lag) in (firstLag...lastLag).enumerated() {
             let i0 = max(0, -lag), i1 = min(nb, na - lag)
@@ -1548,6 +1605,39 @@ enum CameraSync {
             sum[index] = ea > 0 && eb > 0 ? sum[index] / Float(sqrt(ea * eb)) : 0
         }
         return (firstLag, sum)
+    }
+
+    /// One side of `normalizedCorrelation` worked out once for many: each channel's spectrum at an FFT size, and the running
+    /// sum of its energy (shared by the tasks matching against it).
+    final class Prepared: @unchecked Sendable {
+        private let lock = NSLock()
+        private var kept: [Int: (spectra: [Spectrum], energy: [Double])] = [:]
+        private var wide: [[Float]]?
+
+        func spectra(of a: [[Float]], channels: Int, log2n: Int) -> (spectra: [Spectrum], energy: [Double]) {
+            lock.withLock {
+                if let known = kept[log2n * 64 + channels] { return known }
+                let made = Self.measure(a, channels: channels, log2n: log2n)
+                kept[log2n * 64 + channels] = made
+                return made
+            }
+        }
+        /// The channels at a quarter of the rate (each four values' largest).
+        func decimated(_ channels: [[Float]]) -> [[Float]] {
+            lock.withLock {
+                if let wide { return wide }
+                let made = channels.map { CameraSync.decimated($0, 4) }
+                wide = made
+                return made
+            }
+        }
+        static func measure(_ a: [[Float]], channels: Int, log2n: Int) -> (spectra: [Spectrum], energy: [Double]) {
+            let na = a.first?.count ?? 0
+            var energy = [Double](repeating: 0, count: na + 1)
+            for channel in 0..<channels { for k in 0..<na { energy[k + 1] += Double(a[channel][k] * a[channel][k]) } }
+            for k in 0..<na { energy[k + 1] += energy[k] }
+            return ((0..<channels).map { spectrum(a[$0], log2n: log2n) }, energy)
+        }
     }
 
     /// The same at one lag, worked out directly.
@@ -1571,30 +1661,60 @@ enum CameraSync {
         return ea > 0 && eb > 0 ? dot / sqrt(ea * eb) : 0
     }
 
+    /// The smallest power of two (as its log) at least `need`.
+    static func fftSize(_ need: Int) -> Int {
+        var log2n = 1
+        while (1 << log2n) < need { log2n += 1 }
+        return log2n
+    }
+
+    /// FFT setups by size, made once (a setup is only read while it's used: shared by every task).
+    private static let setupLock = NSLock()
+    nonisolated(unsafe) private static var setups: [Int: FFTSetup] = [:]
+    static func fftSetup(_ log2n: Int) -> FFTSetup? {
+        setupLock.withLock {
+            if let known = setups[log2n] { return known }
+            guard let made = vDSP_create_fftsetup(vDSP_Length(log2n), FFTRadix(kFFTRadix2)) else { return nil }
+            setups[log2n] = made
+            return made
+        }
+    }
+
+    /// A signal's spectrum, zero-padded to 2^log2n (packed: bin 0 holds DC in the real part and Nyquist in the imaginary one).
+    struct Spectrum: Sendable {
+        var log2n: Int
+        var real: [Float]
+        var imaginary: [Float]
+    }
+
+    static func spectrum(_ x: [Float], log2n: Int) -> Spectrum {
+        let n = 1 << log2n, half = n / 2
+        var padded = x + [Float](repeating: 0, count: max(0, n - x.count))
+        var real = [Float](repeating: 0, count: half), imaginary = [Float](repeating: 0, count: half)
+        guard let setup = fftSetup(log2n) else { return Spectrum(log2n: log2n, real: real, imaginary: imaginary) }
+        real.withUnsafeMutableBufferPointer { r in
+            imaginary.withUnsafeMutableBufferPointer { i in
+                var split = DSPSplitComplex(realp: r.baseAddress!, imagp: i.baseAddress!)
+                padded.withUnsafeMutableBufferPointer { p in
+                    p.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: half) { vDSP_ctoz($0, 2, &split, 1, vDSP_Length(half)) }
+                }
+                vDSP_fft_zrip(setup, &split, 1, vDSP_Length(log2n), FFTDirection(FFT_FORWARD))
+            }
+        }
+        return Spectrum(log2n: log2n, real: real, imaginary: imaginary)
+    }
+
     /// r[k] = Σ a[k + i] · b[i], circular over a power-of-two length ≥ both (negative k at the end).
     /// `whiten`: each frequency weighed the same (GCC-PHAT), for a sharp peak at the exact delay.
     static func crossCorrelation(_ a: [Float], _ b: [Float], whiten: ClosedRange<Double>? = nil) -> [Float] {
-        let need = a.count + b.count
-        var log2n = 1
-        while (1 << log2n) < need { log2n += 1 }
-        let n = 1 << log2n, half = n / 2
-        guard let setup = vDSP_create_fftsetup(vDSP_Length(log2n), FFTRadix(kFFTRadix2)) else { return [] }
-        defer { vDSP_destroy_fftsetup(setup) }
-        func forward(_ x: [Float]) -> ([Float], [Float]) {
-            var padded = x + [Float](repeating: 0, count: n - x.count)
-            var real = [Float](repeating: 0, count: half), imaginary = [Float](repeating: 0, count: half)
-            real.withUnsafeMutableBufferPointer { r in
-                imaginary.withUnsafeMutableBufferPointer { i in
-                    var split = DSPSplitComplex(realp: r.baseAddress!, imagp: i.baseAddress!)
-                    padded.withUnsafeMutableBufferPointer { p in
-                        p.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: half) { vDSP_ctoz($0, 2, &split, 1, vDSP_Length(half)) }
-                    }
-                    vDSP_fft_zrip(setup, &split, 1, vDSP_Length(log2n), FFTDirection(FFT_FORWARD))
-                }
-            }
-            return (real, imaginary)
-        }
-        let (ar, ai) = forward(a), (br, bi) = forward(b)
+        let log2n = fftSize(a.count + b.count)
+        return crossCorrelation(spectrum(a, log2n: log2n), spectrum(b, log2n: log2n), whiten: whiten)
+    }
+
+    static func crossCorrelation(_ a: Spectrum, _ b: Spectrum, whiten: ClosedRange<Double>? = nil) -> [Float] {
+        let log2n = a.log2n, n = 1 << log2n, half = n / 2
+        guard b.log2n == log2n else { return [] }
+        let (ar, ai, br, bi) = (a.real, a.imaginary, b.real, b.imaginary)
         var real = [Float](repeating: 0, count: half), imaginary = [Float](repeating: 0, count: half)
         // (Packed: bin 0 holds DC in the real part and Nyquist in the imaginary one.)
         real[0] = whiten == nil ? ar[0] * br[0] : 0
@@ -1609,6 +1729,31 @@ enum CameraSync {
             real[k] = r
             imaginary[k] = i
         }
+        return inverse(real, imaginary, log2n: log2n)
+    }
+
+    /// Σ over the pairs of a[k + i] · b[i] (as above, unwhitened), the products summed first: one inverse transform.
+    static func crossCorrelation(_ pairs: [(Spectrum, Spectrum)]) -> [Float] {
+        guard let log2n = pairs.first?.0.log2n, pairs.allSatisfy({ $0.0.log2n == log2n && $0.1.log2n == log2n }) else { return [] }
+        let half = (1 << log2n) / 2
+        var real = [Float](repeating: 0, count: half), imaginary = [Float](repeating: 0, count: half)
+        for (a, b) in pairs {
+            let (ar, ai, br, bi) = (a.real, a.imaginary, b.real, b.imaginary)
+            real[0] += ar[0] * br[0]
+            imaginary[0] += ai[0] * bi[0]
+            for k in 1..<half {
+                real[k] += ar[k] * br[k] + ai[k] * bi[k]
+                imaginary[k] += ai[k] * br[k] - ar[k] * bi[k]
+            }
+        }
+        return inverse(real, imaginary, log2n: log2n)
+    }
+
+    /// Back from a packed spectrum, scaled as `crossCorrelation` gives it.
+    private static func inverse(_ real: [Float], _ imaginary: [Float], log2n: Int) -> [Float] {
+        let n = 1 << log2n, half = n / 2
+        guard let setup = fftSetup(log2n) else { return [] }
+        var real = real, imaginary = imaginary
         var out = [Float](repeating: 0, count: n)
         real.withUnsafeMutableBufferPointer { r in
             imaginary.withUnsafeMutableBufferPointer { i in
@@ -1652,10 +1797,17 @@ enum CameraSync {
             return await measuredFine(clip, reference: reference, around: around, options: options, windows: windows)
         }
         let key = [clip.path, (soundMap(clip) ?? []).joined(separator: " "), reference.path, (soundMap(reference) ?? []).joined(separator: " "),
-                   String(format: "%.5f %.5f %.5f %.4f %.4f %d", start, refStart, around, clip.audioOffset, reference.audioOffset, windows)].joined(separator: "|")
+                   String(format: "%.5f %.5f %.5f %.4f %.4f %d", start, refStart, around, clip.audioOffset, reference.audioOffset, windows),
+                   // (Both drifts too: measured under another drift it comes out otherwise. And whether the overlap is read whole.)
+                   String(format: "%.9f %.9f %d", clip.drift, reference.drift, options.width > 1 ? 1 : 0)].joined(separator: "|")
         if let known = SyncCache.rememberedFine(key, files: [clip.file, reference.file]) { return known.fine }
-        let fine = await measuredFine(clip, reference: reference, around: around, options: options, windows: windows)
-        if !Task.isCancelled { SyncCache.rememberFine(key, files: [clip.file, reference.file], fine) }
+        // (Not kept when ffmpeg couldn't be started for a piece, the Mac busy: the next sync measures it again, it doesn't
+        // inherit a miss this one had by chance.)
+        let failures = SyncCache.ReadFailures()
+        let fine = await SyncCache.$failures.withValue(failures) {
+            await measuredFine(clip, reference: reference, around: around, options: options, windows: windows)
+        }
+        if !Task.isCancelled, !failures.any { SyncCache.rememberFine(key, files: [clip.file, reference.file], fine) }
         return fine
     }
 
@@ -1695,9 +1847,9 @@ enum CameraSync {
         if options.width > 1, to - from <= 1200 {
             let e0 = (1 + clip.drift) / (1 + reference.drift) - 1, c0 = (start - refStart) / (1 + reference.drift)
             let y0 = max(0, c0 + from * (1 + e0) - 1), y1 = min(reference.duration, c0 + to * (1 + e0) + 1)
-            async let a = try? AudioFeatures.samples(of: clipSound, ffmpeg: options.ffmpeg, from: from + skipClip, duration: to - from, map: soundMap(clip))
-            async let b = y1 > y0 ? try? AudioFeatures.samples(of: refSound, ffmpeg: options.ffmpeg, from: y0 + skipReference, duration: y1 - y0,
-                                                               map: soundMap(reference)) : nil
+            async let a = try? SyncCache.samples(of: clipSound, options: options, from: from + skipClip, duration: to - from, map: soundMap(clip))
+            async let b = y1 > y0 ? try? SyncCache.samples(of: refSound, options: options, from: y0 + skipReference, duration: y1 - y0,
+                                                           map: soundMap(reference)) : nil
             if let a = await a { clipSpan = (from + skipClip, a) }
             if let b = await b { refSpan = (y0 + skipReference, b) }
         }
@@ -1706,7 +1858,7 @@ enum CameraSync {
                 let i0 = Int(((at - span.from) * rate).rounded()), n = Int((duration * rate).rounded())
                 if i0 >= 0, i0 + n <= span.samples.count { return Array(span.samples[i0..<(i0 + n)]) }
             }
-            return try? await AudioFeatures.samples(of: file, ffmpeg: options.ffmpeg, from: at, duration: duration, map: map)
+            return try? await SyncCache.samples(of: file, options: options, from: at, duration: duration, map: map)
         }
         var points: [(x: Double, y: Double, weight: Double)] = []
         /// Every piece read from both clips, and how loud each side was there; how sharp each match was.
@@ -2698,7 +2850,7 @@ enum CameraSync {
         let decodable = { (clip: SyncClip) in clip.hasVideo }
         let known = cameras
         let references = known.indices
-            .filter { c in known[c].clips.contains { $0.start != nil && $0.method != .flashes && decodable($0) } }
+            .filter { c in known[c].clips.contains { $0.start != nil && $0.method != .flashes && $0.method != .light && decodable($0) } }
             .sorted { a, b in
                 let length = { (c: Int) in known[c].clips.filter { $0.start != nil }.map(\.duration).reduce(0, +) }
                 return length(a) > length(b)
@@ -2919,14 +3071,15 @@ enum CameraSync {
             for i in cameras[c].clips.indices where cameras[c].clips[i].start == nil && cameras[c].clips[i].hasVideo && !cameras[c].clips[i].locked {
                 let clip = cameras[c].clips[i]
                 guard decodable(clip), let found = lightOf[clip.id] else { continue }
-                var result = byFlashes(c, i, clip, rises(found.luma[0]))
+                var result = byFlashes(c, i, clip, rises(found.luma[0])).map { (start: $0.start, confidence: $0.confidence, method: SyncClip.Method.flashes) }
                 if (result?.confidence ?? 0) < 0.7, let light = byLight(c, i, clip, changes(found.luma)) {
                     // (Its flashes and its changes of light are the same light: two places, neither.)
-                    if let flash = result, abs(flash.start - light.start) > 1.5 / clip.fps { result = nil } else if light.confidence > result?.confidence ?? 0 { result = light }
+                    if let flash = result, abs(flash.start - light.start) > 1.5 / clip.fps { result = nil }
+                    else if light.confidence > result?.confidence ?? 0 { result = (light.start, light.confidence, .light) }
                 }
                 guard let result else { continue }
                 cameras[c].clips[i].start = result.start
-                cameras[c].clips[i].method = .flashes
+                cameras[c].clips[i].method = result.method
                 cameras[c].clips[i].confidence = result.confidence
             }
         }
@@ -2938,6 +3091,59 @@ final class SyncCache: @unchecked Sendable {
     private let lock = NSLock()
     private var heard: [String: [[Float]]] = [:]
     private var sources: [String: RawSource] = [:]
+    /// Stretches of sound read for exact matching, by exactly what was asked of ffmpeg (the same file, from, length and
+    /// tracks: the same samples), the latest kept up to `readBudget` bytes. The same stretch is asked for again and again
+    /// (a clip against each place it may be, round after round): read once.
+    private var read: [String: (samples: [Float], used: Int)] = [:]
+    private var readBytes = 0, readUse = 0
+    static let readBudget = 128 << 20
+    /// Whether a read failed for another reason than the file itself (ffmpeg couldn't be started): what was measured then
+    /// isn't what the files give, and isn't kept.
+    final class ReadFailures: @unchecked Sendable {
+        private let lock = NSLock()
+        private var failed = false
+        var any: Bool { lock.withLock { failed } }
+        func mark() { lock.withLock { failed = true } }
+    }
+    @TaskLocal static var failures: ReadFailures?
+
+    /// The sound of a stretch of a file as `AudioFeatures.samples` reads it, kept for the next ask in this sync (or read
+    /// as before, without a cache).
+    static func samples(of file: URL, options: CameraSync.Options, from: Double, duration: Double, map: [String]?) async throws -> [Float] {
+        guard let cache = options.cache,
+              let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize, let date = values.contentModificationDate else {
+            do { return try await AudioFeatures.samples(of: file, ffmpeg: options.ffmpeg, from: from, duration: duration, map: map) } catch {
+                if !(error is AudioFeatures.Failure) { failures?.mark() }
+                throw error
+            }
+        }
+        let key = [file.path, String(from), String(duration), (map ?? []).joined(separator: " "), options.ffmpeg, "\(size)", "\(date.timeIntervalSince1970)"].joined(separator: "|")
+        if let known = cache.lock.withLock({ () -> [Float]? in
+            guard let entry = cache.read[key] else { return nil }
+            cache.readUse += 1
+            cache.read[key]?.used = cache.readUse
+            return entry.samples
+        }) { return known }
+        let samples: [Float]
+        do { samples = try await AudioFeatures.samples(of: file, ffmpeg: options.ffmpeg, from: from, duration: duration, map: map) } catch {
+            if !(error is AudioFeatures.Failure) { failures?.mark() }
+            throw error
+        }
+        let bytes = samples.count * MemoryLayout<Float>.size
+        guard bytes <= readBudget / 4 else { return samples }
+        cache.lock.withLock {
+            if cache.read[key] == nil { cache.readBytes += bytes }
+            cache.readUse += 1
+            cache.read[key] = (samples, cache.readUse)
+            // (The longest unused out first, until it fits.)
+            while cache.readBytes > readBudget, let oldest = cache.read.min(by: { $0.value.used < $1.value.used }) {
+                cache.readBytes -= oldest.value.samples.count * MemoryLayout<Float>.size
+                cache.read[oldest.key] = nil
+            }
+        }
+        return samples
+    }
 
     func heard(_ path: String) -> [[Float]]? {
         if let known = lock.withLock({ heard[path] }) { return known }
@@ -3087,7 +3293,11 @@ final class SyncCache: @unchecked Sendable {
         return made
     }
 
+    /// Lets go of the stretches read for exact matching (a sync's end: they only help within one).
+    func forgetReads() { lock.withLock { read = [:]; readBytes = 0 } }
+
     func clear() {
+        forgetReads()
         lock.withLock {
             heard = [:]
             sources.values.forEach { $0.close() }

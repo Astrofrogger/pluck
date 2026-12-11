@@ -817,6 +817,7 @@ struct CameraSyncView: View {
         case .timecodeOffset: Text("Timecode + sound offset")
         case .slate: Text("By timecode slate")
         case .flashes: Text("By light flashes")
+        case .light: Text("By light changes")
         case .manual: Text("Set by hand")
         case .clock: clip.clockFrom.map { Text("By its clock, from \($0)") } ?? Text("By its clock")
         case nil: clip.rough != nil ? Text("Rough: from clock time") : Text("Not synced")
@@ -845,6 +846,7 @@ struct CameraSyncView: View {
         case .timecode, .timecodeOffset: "clock"
         case .slate: "textformat.123"
         case .flashes: "bolt"
+        case .light: "lightbulb"
         case .manual: "hand.point.up"
         case .clock: "stopwatch"
         case nil: clip.rough != nil ? "clock.badge.questionmark" : nil

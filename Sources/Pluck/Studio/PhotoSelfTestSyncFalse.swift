@@ -10,7 +10,8 @@ extension PhotoSelfTest {
     /// Everywhere: no two clips shown as sure that aren't in sync; and what can be synced is.
     /// `hard`: the harder set instead (-PluckScreenshotOnly syncHard): a crowd camera that hears the stage twice, one short take
     /// inside a long clip, flashes without a clock, a drone that saw three flashes; each with one that must not be placed.
-    static func syncAdversarialTest(hard: Bool = false) async {
+    /// `same`: a few of both sets, each synced three times in other orders (see syncSameTest).
+    static func syncAdversarialTest(hard: Bool = false, same: Bool = false) async {
         let fm = FileManager.default
         guard let ffmpeg = AppDelegate.shared?.manager.tool("ffmpeg"), let ffprobe = AppDelegate.shared?.manager.tool("ffprobe") else {
             return check("false: ffmpeg", false, "no ffmpeg")
@@ -158,7 +159,9 @@ extension PhotoSelfTest {
         func judge(_ name: String, truth: [String: Double], together: [[String]] = [], tolerance: Double = 0.04, sure mustBeSure: [String] = [],
                    nowhere: [String] = []) async {
             let root = base.appendingPathComponent(name, isDirectory: true)
-            defer { try? fm.removeItem(at: root) }
+            // (The next scenario's recordings get their noise afresh: each one's files are the same whichever others run before
+            // it, so one run on its own with PluckSyncFalseOnly is the run the whole set makes.)
+            defer { try? fm.removeItem(at: root); heardSeed = 900 }
             guard failed.isEmpty else { check("false: \(name): clips made", false, failed.joined(separator: ", ")); failed = []; return }
             let probes = CameraSync.files(in: [root]).compactMap { CameraSync.probe($0.file, root: $0.root, ffprobe: ffprobe) }
             let cache = SyncCache()
@@ -168,12 +171,18 @@ extension PhotoSelfTest {
             if UserDefaults.standard.bool(forKey: "PluckSyncTrace") { CameraSync.trace = { line in traced.withLock { $0.append(line) } } }
             defer { CameraSync.trace = nil; for line in traced.withLock({ $0 }) { note("false: \(name): trace: \(line)") } }
             let started = Date()
-            let clips = await CameraSync.sync(CameraSync.group(probes), options: .init(ffmpeg: ffmpeg, cache: cache, ffprobe: ffprobe)).flatMap(\.clips)
+            let input = CameraSync.group(probes)
+            let synced = await CameraSync.sync(input, options: .init(ffmpeg: ffmpeg, cache: cache, ffprobe: ffprobe))
+            let clips = synced.flatMap(\.clips)
             note("false: \(name): synced \(clips.count) clips in \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
             for clip in clips.sorted(by: { $0.name < $1.name }) {
                 let place = clip.start.map { String(format: "%.3f", $0) } ?? (clip.rough.map { String(format: "not synced (rough %.1f)", $0) } ?? "not synced")
                 note("false: \(name): \(clip.name): \(place), true \(truth[clip.name].map { String(format: "%.3f", $0) } ?? "nowhere"), "
                      + "\(clip.method?.rawValue ?? "-") \(String(format: "%.2f", clip.confidence)) \(clip.quality)")
+            }
+            if same {
+                // (Each run with a sync cache of its own: what the first remembered on disk is read again, as a sync again does.)
+                return await checkSame(name, first: synced, cameras: input) { await CameraSync.sync($0, options: .init(ffmpeg: ffmpeg, cache: SyncCache(), ffprobe: ffprobe)) }
             }
             let sure = clips.filter { $0.quality == .good }
             var wrong: [String] = []
@@ -206,7 +215,8 @@ extension PhotoSelfTest {
             }
         }
         let hardOnes: Set = ["Crowd", "LongShort", "LongShortSting", "FlashesNoClock", "StrobeThree"]
-        func wanted(_ name: String) -> Bool { only.map { $0 == name } ?? (hardOnes.contains(name) == hard) }
+        let sameOnes: Set = ["Twice", "Soundcheck", "TimecodeRight", "Crowd", "LongShort", "FlashesNoClock", "StrobeThree"]
+        func wanted(_ name: String) -> Bool { only.map { $0 == name } ?? (same ? sameOnes.contains(name) : hardOnes.contains(name) == hard) }
 
         // 1. The same minute of music under two recordings that have nothing else in common (with dates three hours apart,
         // and without dates).
