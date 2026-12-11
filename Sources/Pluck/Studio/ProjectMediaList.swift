@@ -58,6 +58,7 @@ struct ProjectMediaList: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if !audioOnly { SyncLateBanner(model: model) }
             PaneSearchField(prompt: audioOnly ? "Search music" : "Search media", text: $search)
                 .padding(.horizontal, Design.Sidebar.inset)
                 .padding(.vertical, Design.Spacing.controls)

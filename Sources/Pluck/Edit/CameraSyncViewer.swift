@@ -3,7 +3,8 @@ import SwiftUI
 
 /// The angle viewer: the synced timeline at the playhead through one camera, large, with every camera
 /// small under it (a frame each, fresh whenever it stops), to check the sync by switching angles.
-/// Keys: Space, J K L, ← →, 1–9 for the angle, , . a frame and < > ten frames for the chosen clip, ⌘Z ⇧⌘Z.
+/// Keys: Space, J K L, ← →, 1–9 for the angle, , . a frame and < > ten frames for the chosen clip, N next to check (⇧N back),
+/// Return confirms, S what is heard, ⌘Z ⇧⌘Z.
 /// "Shown timecode": the frames each timecode on camera was read from, side by side, to confirm at a glance.
 struct SyncAngleViewer: View {
     let model: CameraSyncModel
@@ -47,9 +48,17 @@ struct SyncAngleViewer: View {
                 ShownTimecodeCheck(model: model, clips: readClips)
             } else {
                 picture
-                HStack(spacing: 8) {
-                    ForEach(Array(angles.enumerated()), id: \.element.id) { number, camera in thumbnail(camera, number: number + 1) }
-                    Spacer(minLength: 0)
+                ScrollViewReader { reader in
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(angles.enumerated()), id: \.element.id) { number, camera in thumbnail(camera, number: number + 1).id(camera.id) }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    .scrollIndicators(.never)
+                    // (The angle chosen stays in view when there are more than fit.)
+                    .onChange(of: model.angle) { if let angle = current?.id { withAnimation { reader.scrollTo(angle, anchor: .center) } } }
+                    .onAppear { if let angle = current?.id { reader.scrollTo(angle, anchor: .center) } }
                 }
             }
             transportBar
@@ -68,7 +77,8 @@ struct SyncAngleViewer: View {
         }
         .onDisappear { transport.stop() }
         .onChange(of: model.angle) { cue() }
-        .onChange(of: model.soundFrom) { if transport.playing { transport.play(rate: transport.rate) } }
+        .onChange(of: model.soundFrom) { if transport.playing { transport.play(rate: transport.rate) }; cue() }
+        .onChange(of: model.hear) { cue() }
         .onChange(of: shownClip?.start) { cue() }
         .onChange(of: model.playhead) { if !transport.playing { cue() } }
         .onChange(of: model.live.count) { onPicture(); freshPosters() }
@@ -96,8 +106,7 @@ struct SyncAngleViewer: View {
                 Text("No picture here").font(Design.Studio.hint).foregroundStyle(Design.Studio.textFaint)
             }
         }
-        .aspectRatio(16 / 9, contentMode: .fit)
-        .frame(maxWidth: 380 * 16 / 9, maxHeight: 380)
+        .frame(maxWidth: .infinity).frame(height: 236)
         .clipShape(.rect(cornerRadius: 8))
         .overlay(alignment: .topLeading) {
             if let current {
@@ -128,7 +137,7 @@ struct SyncAngleViewer: View {
                 if here != nil, let poster = posters[camera.id] { Image(decorative: poster, scale: 1).resizable().aspectRatio(contentMode: .fit) }
             }
             .aspectRatio(16 / 9, contentMode: .fit)
-            .frame(width: 112)
+            .frame(width: 106)
             .clipShape(.rect(cornerRadius: 5))
             .overlay {
                 RoundedRectangle(cornerRadius: 5).strokeBorder(chosen ? AnyShapeStyle(Design.Brand.pink) : AnyShapeStyle(Design.Studio.line), lineWidth: chosen ? 2 : 1)
@@ -164,14 +173,6 @@ struct SyncAngleViewer: View {
                 .labelStyle(.iconOnly)
                 .buttonStyle(StudioFlatButtonStyle()).keyboardShortcut("z", modifiers: [.command, .shift]).disabled(!model.canRedo)
                 .help(model.running ? Text("Syncing…") : Text("Redo"))
-            Menu {
-                Button("The Angle Shown") { model.soundFrom = nil }
-                ForEach(model.shown.filter(\.hasAudio)) { camera in Button(camera.name) { model.soundFrom = camera.id } }
-            } label: {
-                Label { soundCamera.map { Text(verbatim: $0.name) } ?? Text("Sound: Angle") } icon: { Image(systemName: "speaker.wave.2") }.font(Design.Studio.body)
-            }
-            .menuStyle(.button).buttonStyle(StudioFlatButtonStyle()).fixedSize()
-            .help("The sound heard while playing")
         }
     }
 
@@ -183,6 +184,7 @@ struct SyncAngleViewer: View {
     private func key(_ press: KeyPress) -> KeyPress.Result {
         let text = press.characters
         switch press.key {
+        case .return: model.confirmSelected(); return .handled
         case .space: transport.playing ? transport.pause() : transport.play(rate: 1); return .handled
         case .leftArrow: step(-1); return .handled
         case .rightArrow: step(1); return .handled
@@ -195,16 +197,15 @@ struct SyncAngleViewer: View {
         switch text.lowercased() {
         case "j": transport.play(rate: transport.playing && transport.rate < 0 ? max(transport.rate * 2, -4) : -1); return .handled
         case "k": transport.pause(); return .handled
+        case "n": model.goToNext(forward: text == "n"); return .handled
+        case "s": model.cycleHear(); return .handled
         case "l": transport.play(rate: transport.playing && transport.rate > 0 ? min(transport.rate * 2, 4) : 1); return .handled
         default: break
         }
-        // Nudging the clip shown (nothing changes while syncing).
+        // Nudging the clip chosen, never the one under the playhead (nothing changes while syncing).
         let frames = [",": -1, ".": 1, "<": -10, ">": 10][text]
         guard let frames else { return .ignored }
-        if let clip = shownClip ?? model.selected.flatMap({ id in model.clips.first { $0.id == id } }) {
-            model.selected = clip.id
-            model.nudge(clip.id, frames: frames)
-        }
+        model.nudgeSelected(frames)
         return .handled
     }
 
@@ -221,7 +222,7 @@ struct SyncAngleViewer: View {
 
     private func cue() {
         still = nil
-        transport.show(shownClip, at: model.playhead, sound: soundCamera.flatMap { Self.clip(of: $0, at: model.playhead) }, soundCamera: model.soundFrom)
+        transport.show(shownClip, at: model.playhead, sound: soundCamera.flatMap { Self.clip(of: $0, at: model.playhead) }, soundCamera: model.soundFrom, mixed: model.hear == .both)
         freshPosters()
     }
 
@@ -271,14 +272,15 @@ final class SyncTransport {
     }
 
     /// The clip at a timeline moment (and the sound, if from another camera), paused there.
-    func show(_ clip: SyncClip?, at time: Double, sound soundClip: SyncClip?, soundCamera: UUID?) {
+    func show(_ clip: SyncClip?, at time: Double, sound soundClip: SyncClip?, soundCamera: UUID?, mixed: Bool = false) {
         let changed = self.clip?.id != clip?.id
         if changed { video.replaceCurrentItem(with: clip.flatMap(Self.playable).map { AVPlayerItem(url: $0) }) }
         self.clip = clip
         loaded = clip.flatMap { Self.playable($0) != nil ? $0.id : nil }
         if self.soundClip?.id != soundClip?.id { sound.replaceCurrentItem(with: soundClip.map { AVPlayerItem(url: $0.proxy.map { URL(fileURLWithPath: $0) } ?? $0.file) }) }
         self.soundClip = soundClip
-        video.isMuted = soundCamera != nil
+        // (Both: the clip's own sound and the reference's together, to hear a sync that is off.)
+        video.isMuted = soundCamera != nil && !mixed
         // Switched while playing: on from the same moment.
         if playing { if changed || soundClip != nil && sound.rate == 0 { play(rate: rate) }; return }
         if let clip { video.seek(to: Self.local(clip, at: time), toleranceBefore: .zero, toleranceAfter: .zero) }
@@ -415,7 +417,7 @@ private struct ShownFrame: View {
             if let image { Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fit) }
         }
         .aspectRatio(16 / 9, contentMode: .fit)
-        .frame(width: 300)
+        .frame(maxWidth: 300)
         .clipShape(.rect(cornerRadius: 6))
         .overlay(alignment: .topLeading) {
             HStack(spacing: 6) {

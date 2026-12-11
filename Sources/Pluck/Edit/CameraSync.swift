@@ -61,6 +61,12 @@ struct SyncClip: Identifiable, Hashable, Sendable, Codable {
     var method: Method?
     var confidence = 0.0
     var locked = false
+    /// Checked by eye and confirmed (Return in the review): counts as sure, keeps how it was placed. Kept optional so older saves open.
+    var confirmedMark: Bool?
+    var confirmed: Bool { get { confirmedMark == true } set { confirmedMark = newValue ? true : nil } }
+    /// How far its place was moved for its camera's sound delay (see `SyncCamera.soundDelay`): its sound's own place is
+    /// `start - soundShift`. Nil: not moved.
+    var soundShift: Double?
     /// The picture's size and codec ("prores Proxy", "h264"), to tell a proxy from its original.
     var width = 0
     var height = 0
@@ -98,7 +104,7 @@ struct SyncClip: Identifiable, Hashable, Sendable, Codable {
     var end: Double? { time(duration) }
     var quality: Quality {
         guard start != nil else { return rough != nil ? .rough : .none }
-        if method == .manual { return .good }
+        if method == .manual || confirmed || locked { return .good }
         return confidence >= 0.7 ? .good : confidence >= 0.4 ? .fair : .poor
     }
 }
@@ -117,6 +123,11 @@ struct SyncCamera: Identifiable, Hashable, Sendable, Codable {
     /// What it was grouped by (a serial, a camera letter, a folder).
     var key: String
     var clips: [SyncClip]
+    /// How late the sound reached it (seconds; sound travels 343 m a second), measured on the light it and the reference
+    /// camera both saw, and how sure (the share of pieces that agree); its clips placed by sound moved by it so the pictures
+    /// line up (see `correctSoundDelay`). Nil: not measured surely, nothing moved.
+    var soundDelay: Double?
+    var soundDelaySure: Double?
 
     var hasAudio: Bool { clips.contains { $0.hasAudio } }
     var isSoundRecorder: Bool { !clips.isEmpty && clips.allSatisfy { !$0.hasVideo } }
@@ -757,8 +768,18 @@ enum CameraSync {
             cameras[c].clips[i].drift = 0
             cameras[c].clips[i].rough = nil
             cameras[c].clips[i].clockFrom = nil
+            cameras[c].clips[i].soundShift = nil
         }
         for (c, i) in all { cameras[c].clips[i].slateOff = nil }
+        for c in cameras.indices { (cameras[c].soundDelay, cameras[c].soundDelaySure) = (nil, nil) }
+        // Held clips moved for their camera's sound delay: on their sound's place while matching (as the others are), put back
+        // as they were by `correctSoundDelay`.
+        var held: [UUID: Double] = [:]
+        for (c, i) in all where cameras[c].clips[i].locked && bySoundPlace(cameras[c].clips[i], audioFirst: options.audioFirst) {
+            guard let start = cameras[c].clips[i].start, let shift = cameras[c].clips[i].soundShift else { continue }
+            held[cameras[c].clips[i].id] = start
+            cameras[c].clips[i].start = start - shift
+        }
         // Timecode slates shown to the cameras (read once).
         let unread = all.filter { !cameras[$0.0].clips[$0.1].slateChecked && cameras[$0.0].clips[$0.1].hasVideo }
         if !unread.isEmpty { progress(0, String(localized: "Looking for timecode slates")) }
@@ -829,6 +850,8 @@ enum CameraSync {
             }
         }
         placeByOwnTimecode(&cameras)
+        await correctSoundDelay(&cameras, options: options, held: held)
+        if Task.isCancelled { return cameras }
         // Cameras without sound (or whose sound didn't match): light flashes.
         if all.contains(where: { cameras[$0.0].clips[$0.1].start == nil && cameras[$0.0].clips[$0.1].hasVideo }) {
             progress(0.85, String(localized: "Looking for flashes"))
@@ -2720,6 +2743,139 @@ enum CameraSync {
         }
     }
 
+    // MARK: Sound delay
+
+    /// Placed by its own sound (or by a place its sound gave its camera): where its sound lines up, not its picture.
+    static func bySoundPlace(_ clip: SyncClip, audioFirst: Bool) -> Bool {
+        clip.method == .audio || clip.method == .timecodeOffset || (audioFirst && clip.method == .timecode)
+    }
+
+    /// For the self-tests: how each sound-delay piece came out.
+    nonisolated(unsafe) static var delayTrace: (@Sendable (String) -> Void)?
+
+    /// Sound travel delay: a camera far from the stage hears it late (343 m a second: 34 m, 0.1 s), so placed by its sound its
+    /// picture is that much early. Each camera placed by sound has its picture matched with the reference camera's (the one
+    /// with the most sure picture) on the light changes both saw, in up to six pieces of 20 s where they overlap (the
+    /// reference's pieces read first: no changes there, nothing more read). Sure pieces only, by byLight's sure rules: the best
+    /// place 0.45 or more within 0.6 s, nothing else there half as good, its own light not repeating (a strobe, a loop), six of
+    /// its changes or more landing on the reference's, half of them; the gaps' mean the last fraction of a frame. A camera's
+    /// delay: three sure pieces or more agreeing to half a frame (two of three of its sure pieces), twelve changes in all, their
+    /// median, 0 to 0.3 s (100 m); else nothing moves. Its clips placed by sound move by it (`soundShift`), held clips stay.
+    /// Light compares pictures with pictures only, so a delay is relative: the zero is the reference camera when its place
+    /// isn't by sound (timecode: true to its picture already), else the nearest camera measured, taken as at the stage (the
+    /// reference itself moves when another is nearer). A recorder's sound (the desk's: no delay) stays the sound.
+    /// shortcut: only against the reference camera; chain through the other cameras if shows need it.
+    static func correctSoundDelay(_ cameras: inout [SyncCamera], options: Options, held: [UUID: Double]) async {
+        defer {
+            for c in cameras.indices { for i in cameras[c].clips.indices { if let start = held[cameras[c].clips[i].id] { cameras[c].clips[i].start = start } } }
+        }
+        let step = AudioFeatures.step, length = 20.0, margin = 0.7, reach = 60
+        func sure(_ clip: SyncClip) -> Bool { clip.start != nil && clip.hasVideo && clip.fps > 0 && clip.confidence >= 0.7 && clip.method != .light && clip.method != .flashes }
+        func sound(_ clip: SyncClip) -> Bool { bySoundPlace(clip, audioFirst: options.audioFirst) }
+        let known = cameras
+        func footage(_ c: Int) -> Double { known[c].clips.filter(sure).map(\.duration).reduce(0, +) }
+        guard let r = known.indices.filter({ footage($0) > 0 }).max(by: { footage($0) < footage($1) }) else { return }
+        let measured = known.indices.filter { $0 != r && known[$0].clips.contains { sure($0) && sound($0) } }
+        guard !measured.isEmpty else { return }
+        struct Piece { var c: Int; var x: SyncClip; var r: SyncClip; var at: Double }
+        var chosen: [Piece] = []
+        for c in measured {
+            var all: [Piece] = []
+            for x in known[c].clips where sure(x) && sound(x) {
+                for o in known[r].clips where sure(o) {
+                    let lo = max(x.start!, o.start!) + 1, hi = min(x.end!, o.end!) - 1
+                    for at in stride(from: lo, through: hi - length, by: length) { all.append(Piece(c: c, x: x, r: o, at: at)) }
+                }
+            }
+            let n = min(all.count, 6)
+            chosen += (0..<n).map { all[$0 * all.count / n] }
+        }
+        let pieces = chosen
+        guard !pieces.isEmpty else { return }
+        @Sendable func reference(_ k: Int) async -> (first: Double, luma: [[Float]])? {
+            let p = pieces[k]
+            return Task.isCancelled ? nil : await light(p.r.file, from: max(0, (p.at - margin - p.r.start!) / (1 + p.r.drift)), length: length + 2 * margin, fps: p.r.fps,
+                                                        ffmpeg: options.ffmpeg, cache: options.cache)
+        }
+        func lit(_ found: (first: Double, luma: [[Float]])?) -> Bool { found.map { lightEvents(changes($0.luma).first ?? []).count >= 3 } ?? false }
+        // Three of the reference's pieces first (its first, middle and last): no light changes in any, a shoot without them,
+        // nothing more read.
+        let byTime = pieces.indices.sorted { (pieces[$0].at, $0) < (pieces[$1].at, $1) }
+        let probe = Array(Set([byTime[0], byTime[byTime.count / 2], byTime[byTime.count - 1]])).sorted()
+        var theirs = [(first: Double, luma: [[Float]])?](repeating: nil, count: pieces.count)
+        for (k, found) in zip(probe, await each(probe, width: options.width, reference)) { theirs[k] = found }
+        guard probe.contains(where: { lit(theirs[$0]) }), !Task.isCancelled else { return }
+        let rest = pieces.indices.filter { !probe.contains($0) }
+        for (k, found) in zip(rest, await each(rest, width: options.width, reference)) { theirs[k] = found }
+        let lit = pieces.indices.filter { lit(theirs[$0]) }
+        guard !lit.isEmpty, !Task.isCancelled else { return }
+        let mine = await each(lit, width: options.width) { k in
+            Task.isCancelled ? nil : await light(pieces[k].x.file, from: max(0, (pieces[k].at - pieces[k].x.start!) / (1 + pieces[k].x.drift)), length: length,
+                                                 fps: pieces[k].x.fps, ffmpeg: options.ffmpeg, cache: options.cache)
+        }
+        /// A clip's light changes laid on the timeline from `origin` (`count` values), and those that stand out.
+        func laid(_ clip: SyncClip, _ found: (first: Double, luma: [[Float]]), origin: Double, count: Int) -> (values: [[Float]], events: [(t: Double, up: Bool)])? {
+            let change = changes(found.luma), frame = 1 / clip.fps
+            guard change.count == 2 else { return nil }
+            var values = [[Float]](repeating: [Float](repeating: 0, count: count), count: 2)
+            for channel in 0..<2 {
+                for (k, value) in change[channel].enumerated() where value != 0 { lay(value, from: clip.time(found.first + Double(k) * frame)! - origin, frame: frame, into: &values[channel]) }
+            }
+            return (values, lightEvents(change[0]).map { (clip.time(found.first + Double($0.frame) * frame)!, $0.up) })
+        }
+        // Each sure piece: how much later its picture lies on the reference's than its sound put it, and how many changes agree.
+        var found: [Int: [(delay: Double, changes: Int)]] = [:]
+        for (k, read) in zip(lit, mine) {
+            let p = pieces[k], zero = Int((margin / step).rounded()), count = Int((length / step).rounded())
+            guard let read, let their = theirs[k], let a = laid(p.r, their, origin: p.at - margin, count: Int(((length + 2 * margin) / step).rounded())),
+                  let b = laid(p.x, read, origin: p.at, count: count), let scores = normalizedCorrelation(a.values, b.values, minOverlap: count) else { continue }
+            let allowed = scores.values.indices.filter { abs($0 + scores.firstLag - zero) <= reach }
+            guard let top = allowed.max(by: { scores.values[$0] < scores.values[$1] }) else { continue }
+            let best = scores.values[top]
+            let rival = allowed.filter { abs($0 - top) > 10 }.map { scores.values[$0] }.max() ?? 0
+            let echo = normalizedCorrelation(b.values, b.values, minOverlap: count / 2).map { own in
+                own.values.indices.filter { abs($0 + own.firstLag) > 10 }.map { own.values[$0] }.max() ?? 0
+            } ?? 1
+            let coarse = Double(top + scores.firstLag - zero) * step
+            var gaps: [Double] = []
+            for event in b.events {
+                let t = event.t + coarse
+                if let nearest = a.events.filter({ abs($0.t - t) < 0.1 && $0.up == event.up }).min(by: { abs($0.t - t) < abs($1.t - t) }) { gaps.append(nearest.t - t) }
+            }
+            let middle = gaps.isEmpty ? 0 : median(gaps)
+            // (Each camera sees a change at its next frame, half a frame late on average: the gaps' mean less half the frames'
+            // difference is the true one, whatever the two rates.)
+            let agreeing = gaps.filter { abs($0 - middle) <= 0.5 * (1 / p.x.fps + 1 / p.r.fps) }
+            let delay = coarse + (agreeing.isEmpty ? 0 : agreeing.reduce(0, +) / Double(agreeing.count)) - 0.5 * (1 / p.r.fps - 1 / p.x.fps)
+            let strong = best >= 0.45 && rival < best * 0.5 && echo < 0.5 && agreeing.count >= 6 && agreeing.count * 2 >= b.events.count
+            delayTrace?(String(format: "%@ at %.1f: best %.3f rival %.3f echo %.3f changes %d agreeing %d, delay %.4f%@", p.x.name, p.at, best, rival, echo, b.events.count,
+                               agreeing.count, delay, strong ? " sure" : ""))
+            if strong { found[p.c, default: []].append((delay, agreeing.count)) }
+        }
+        var relative: [Int: (delay: Double, sure: Double)] = [:]
+        for (c, list) in found where list.count >= 3 {
+            let middle = median(list.map(\.delay)), fps = known[c].clips.first(where: sure)?.fps ?? 25
+            let agree = list.filter { abs($0.delay - middle) <= 0.5 / fps }
+            guard agree.count >= 3, agree.count * 3 >= list.count * 2, agree.map(\.changes).reduce(0, +) >= 12 else { continue }
+            let delay = median(agree.map(\.delay))
+            if abs(delay) <= 0.3 { relative[c] = (delay, Double(agree.count) / Double(list.count)) }
+        }
+        let nearest = relative.min { ($0.value.delay, $0.key) < ($1.value.delay, $1.key) }
+        let reference = known[r].clips.filter(sure).allSatisfy(sound)
+        let base = reference ? min(0, nearest?.value.delay ?? 0) : 0
+        var delays = relative.mapValues { (delay: $0.delay - base, sure: $0.sure) }.filter { (0...0.3).contains($0.value.delay) }
+        if base < 0, let nearest { delays[r] = (-base, nearest.value.sure) }
+        // (Under a hundredth of a second is no delay: nothing moves.)
+        for (c, delay) in delays where delay.delay >= 0.01 {
+            cameras[c].soundDelay = delay.delay
+            cameras[c].soundDelaySure = delay.sure
+            for i in cameras[c].clips.indices where !cameras[c].clips[i].locked && cameras[c].clips[i].start != nil && sound(cameras[c].clips[i]) {
+                cameras[c].clips[i].start! += delay.delay
+                cameras[c].clips[i].soundShift = delay.delay
+            }
+        }
+    }
+
     // MARK: Flashes and light changes
 
     /// Each frame's brightness, small and grey (32×18): the whole picture's, then 12 regions' (4 across, 3 down), from about
@@ -2829,6 +2985,15 @@ enum CameraSync {
         }.map { ($0, change[$0] > 0) }
     }
 
+    /// Each frame over the time it shows (cameras' frames fall at different moments), at 100 values a second from `t`; signed:
+    /// the larger change.
+    static func lay(_ value: Float, from t: Double, frame: Double, into values: inout [Float]) {
+        let step = AudioFeatures.step
+        let a = Int((t / step).rounded()), b = max(Int(((t + frame) / step).rounded()), a + 1)
+        guard a < values.count, b > 0 else { return }
+        for index in max(a, 0)..<min(b, values.count) where abs(value) > abs(values[index]) { values[index] = max(-30, min(value, 30)) }
+    }
+
     /// For the self-tests: how each light-change match came out.
     nonisolated(unsafe) static var lightTrace: (@Sendable (String) -> Void)?
 
@@ -2915,12 +3080,6 @@ enum CameraSync {
         var timeline = [Float](repeating: 0, count: length)
         var lights = [[Float]](repeating: [Float](repeating: 0, count: length), count: 2)
         var covered = [Int32](repeating: 0, count: length + 1)
-        // Each frame over the time it shows (cameras' frames fall at different moments); signed: the larger change.
-        func lay(_ value: Float, from t: Double, frame: Double, into values: inout [Float]) {
-            let a = Int((t / step).rounded()), b = max(Int(((t + frame) / step).rounded()), a + 1)
-            guard a < values.count, b > 0 else { return }
-            for index in max(a, 0)..<min(b, values.count) where abs(value) > abs(values[index]) { values[index] = max(-30, min(value, 30)) }
-        }
         for item in placed {
             for (k, value) in item.rises.enumerated() where value > 0 {
                 guard let t = item.clip.time(item.first + Double(k) / item.clip.fps) else { continue }

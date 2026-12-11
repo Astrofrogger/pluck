@@ -555,6 +555,9 @@ enum ScreenshotMode {
                 if let item = defaults.string(forKey: "PluckScreenshotItem") {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 14) { CameraSyncModel.shared.selected = CameraSyncModel.shared.clips.first { $0.name == item }?.id }
                 }
+            case "syncreview", "syncsend", "syncing", "syncedit":
+                // The review, the Send panel, a sync under way, the Edit media panel after it: set up by hand over -PluckScreenshotFile <folder>.
+                CameraSyncScene.show(scene, folder: defaults.string(forKey: "PluckScreenshotFile"))
             case "cutdowns": SocialCutdownsView.openFile = defaults.string(forKey: "PluckScreenshotFile").map { URL(fileURLWithPath: $0) }; StudioNavigator.shared.open(windowID: "cutdowns")
                 // -PluckScreenshotJobs YES: a finished render in the list (its Check button).
                 SocialCutdownsView.showCaptionsOnOpen = defaults.bool(forKey: "PluckScreenshotCaptions")

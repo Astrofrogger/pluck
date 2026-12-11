@@ -14,8 +14,26 @@ final class CameraSyncModel {
     var share = 0.0
     var status: String?
     var problem: String?
-    var done: String?
+    var done: String? { didSet { if done == nil { resolveSent = false } } }
+    /// What `done` says was sent to Resolve: the notice then offers to show it.
+    var resolveSent = false
     var selected: UUID?
+    /// What a sync said of its places in words (the same as `problem` right after it): drawn as chips in the review row, not as a notice.
+    var summaryText: String?
+    /// What is heard while playing a clip: its own sound, the recorder's (or master camera's), or both together.
+    var hear: Hear = .this
+    enum Hear: String, CaseIterable { case this, sound, both }
+    /// A sync is running (not only reading): the one bar over the whole run, which only grows (see `grown`).
+    var syncing = false
+    var progress = 0.0
+    var runStart: Date?
+    /// The Edit project opened while syncing ("Edit Sure Clips"): its media panel offers the clips placed since.
+    var editLink: EditLink?
+    struct EditLink: Equatable { var project: UUID; var first: Double }
+    /// The Send to DaVinci Resolve panel, its remembered choices, and what Resolve said when it opened.
+    var sendOpen = false
+    var resolveOptions = ResolveSendOptions.load()
+    var resolveInfo: ResolveInfo?
     /// Sound before timecode, for a shoot whose timecode can't be trusted.
     var audioFirst = false
     /// Sent to Resolve with a sound recorder's sound as the main sound, the cameras' sound on tracks below, turned off.
@@ -47,7 +65,7 @@ final class CameraSyncModel {
     /// How the cameras were before each nudge or move, for Undo, and after each undone, for Redo (none recorded while syncing).
     private(set) var history: [[SyncCamera]] = []
     private(set) var future: [[SyncCamera]] = []
-    private(set) var task: Task<Void, Never>?
+    var task: Task<Void, Never>?
     /// Dropped while clips were still being read: read right after (a second drop used to report ffmpeg missing).
     @ObservationIgnored private var pending: [(urls: [URL], items: [(file: URL, root: URL)]?, cards: [String: String])] = []
     @ObservationIgnored let cache = SyncCache()
@@ -73,7 +91,7 @@ final class CameraSyncModel {
     var synced: Bool { cameras.contains { $0.clips.contains { $0.start != nil } } }
     var clips: [SyncClip] { cameras.flatMap(\.clips) }
 
-    private var ffmpeg: String? { AppDelegate.shared?.manager.tool("ffmpeg") }
+    var ffmpeg: String? { AppDelegate.shared?.manager.tool("ffmpeg") }
     private var ffprobe: String? { AppDelegate.shared?.manager.tool("ffprobe") }
 
     /// Reads what was dropped and groups it into cameras (with what's here already: it's grouped again together).
@@ -186,10 +204,14 @@ final class CameraSyncModel {
     func sync(only: UUID? = nil) {
         guard task == nil, proxyTask == nil, let ffmpeg else { if ffmpeg == nil { problem = Converting.Failure.noFFmpeg.localizedDescription }; return }
         problem = nil
+        summaryText = nil
         done = nil
         live = [:]
         listening = []
         stage = .listening
+        syncing = true
+        progress = 0
+        runStart = .now
         var input = cameras
         // One clip, or the clips added since: the others held where they are for this run.
         let held = Self.held(clips, only: only, fresh: fresh)
@@ -231,6 +253,7 @@ final class CameraSyncModel {
             if unsure > 0 { problems.append(String(localized: "To check: \(unsure). Pluck isn’t sure of their place.")) }
             for clip in result.flatMap(\.clips) { if let off = clip.slateOff { problems.append("\(clip.name): " + String(localized: "Slate doesn't match: \(off) frames")) } }
             problem = problems.isEmpty ? nil : problems.joined(separator: "\n")
+            summaryText = problem
             // Cameras whose timecode the sound moved.
             let moved = result.compactMap { camera -> String? in
                 guard let clip = camera.clips.first(where: { $0.method == .timecodeOffset }), let start = clip.start, let tc = clip.timecode else { return nil }
@@ -268,11 +291,14 @@ final class CameraSyncModel {
         finish()
     }
 
-    private func finish() {
+    func finish() {
         task = nil
         currentBuffer = nil
         status = nil
         share = 0
+        syncing = false
+        progress = 0
+        runStart = nil
         live = [:]
         listening = []
         liveLine = nil
@@ -291,15 +317,19 @@ final class CameraSyncModel {
             switch item {
             case .progress(let value, let stage, let text):
                 share = value
+                progress = Self.grown(progress, value)
                 self.stage = stage
                 if !text.isEmpty { status = text }
-            case .event(.listening(let id)): listening.insert(id)
+            case .event(.listening(let id)):
+                listening.insert(id)
+                if let camera = cameras.first(where: { $0.clips.contains { $0.id == id } }), let clip = camera.clips.first(where: { $0.id == id }) {
+                    liveLine = Self.stageWord(stage) + " \(camera.name) · " + clip.file.deletingPathExtension().lastPathComponent
+                }
             case .event(.heard(let id)): listening.remove(id)
             case .event(.placed(let clip)):
                 live[clip.id] = clip
-                if let camera = cameras.first(where: { $0.clips.contains { $0.id == clip.id } }),
-                   let number = camera.clips.firstIndex(where: { $0.id == clip.id }) {
-                    liveLine = "\(camera.name) · " + String(localized: "clip \(number + 1) of \(camera.clips.count) · matched by sound")
+                if let camera = cameras.first(where: { $0.clips.contains { $0.id == clip.id } }) {
+                    liveLine = Self.stageWord(stage) + " \(camera.name) · " + clip.file.deletingPathExtension().lastPathComponent
                 }
             }
         }
@@ -324,12 +354,12 @@ final class CameraSyncModel {
         cache.clear()
     }
 
-    private func edit(_ id: UUID, _ change: (inout SyncClip) -> Void) {
+    func edit(_ id: UUID, _ change: (inout SyncClip) -> Void) {
         for c in cameras.indices { for i in cameras[c].clips.indices where cameras[c].clips[i].id == id { change(&cameras[c].clips[i]) } }
     }
 
     /// Keeps how things are for Undo. Nothing can be changed while syncing: false then.
-    private func record() -> Bool {
+    func record() -> Bool {
         guard task == nil else { return false }
         history.append(cameras)
         if history.count > 100 { history.removeFirst() }
@@ -360,6 +390,8 @@ final class CameraSyncModel {
         let camera = cameras.first { $0.clips.contains { $0.id == id } }
         var from = camera?.clips.compactMap(\.end).max().map { $0 + 2 } ?? clips.compactMap(\.start).min() ?? 0
         for clip in camera?.clips ?? [] where clip.start == nil { if clip.id == id { break }; from += clip.duration + 2 }
+        // (A clip drawn at its clock's rough place starts from there, not from after the others.)
+        if let rough = camera?.clips.first(where: { $0.id == id })?.rough { from = rough }
         edit(id) { clip in
             clip.start = (clip.start ?? from) + Double(frames) / rate
             clip.method = .manual
@@ -385,7 +417,7 @@ final class CameraSyncModel {
     /// Moves a placed clip along the timeline (dragged), to a whole frame, and holds it there.
     func shift(_ id: UUID, by seconds: Double) {
         let frames = Int((seconds * rate).rounded())
-        guard frames != 0, clips.contains(where: { $0.id == id && $0.start != nil }) else { return }
+        guard frames != 0, clips.contains(where: { $0.id == id && ($0.start != nil || $0.rough != nil) }) else { return }
         nudge(id, frames: frames)
     }
 
@@ -417,27 +449,6 @@ final class CameraSyncModel {
 
     private var name: String { String(localized: "Synced Cameras") }
 
-    func sendToResolve() {
-        guard task == nil else { return }
-        problem = nil
-        let cameras = cameras, name = name
-        task = Task {
-            status = String(localized: "Sending to DaVinci Resolve")
-            do {
-                let result = try await CameraSyncExport.sendToResolve(cameras, name: name, recorderFirst: recorderFirst)
-                done = String(localized: "In DaVinci Resolve: \(result.timelines.formatted(.list(type: .and))), \(result.placed) of \(result.asked) placed")
-                // The report beside the media (where the sync is saved).
-                if let folder = CameraSync.saveFolder(cameras) { writeReport(cameras, beside: folder.appendingPathComponent(name)) }
-                else if cameras.flatMap(\.clips).contains(where: { CameraSync.onCard($0.file.deletingLastPathComponent()) }) {
-                    done = [done, String(localized: "On a camera card: nothing is saved there. Offload it first to keep the sync and its report.")].compactMap { $0 }.joined(separator: "\n")
-                }
-            } catch {
-                problem = error.localizedDescription
-            }
-            finish()
-        }
-    }
-
     func saveFCPXML() {
         guard task == nil else { return }
         let panel = NSSavePanel()
@@ -454,7 +465,7 @@ final class CameraSyncModel {
     }
 
     /// "<name> – Sync Report.html" next to `base` (an export's path without its extension).
-    private func writeReport(_ cameras: [SyncCamera], beside base: URL) {
+    func writeReport(_ cameras: [SyncCamera], beside base: URL) {
         let url = base.deletingLastPathComponent().appendingPathComponent(base.lastPathComponent + " – " + String(localized: "Sync Report") + ".html")
         if (try? CameraSyncExport.report(cameras, name: base.lastPathComponent).write(to: url, atomically: true, encoding: .utf8)) != nil {
             done = [done, String(localized: "Report: \(url.lastPathComponent)")].compactMap { $0 }.joined(separator: "\n")
@@ -518,7 +529,7 @@ struct CameraSyncView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 14) {
                 header
                 if model.cameras.isEmpty {
                     StudioEmptyState(symbol: "rectangle.stack.badge.play", title: "Drop camera cards or clips here",
@@ -527,30 +538,27 @@ struct CameraSyncView: View {
                         .padding(.vertical, 56)
                         .studioDropZone(targeted: dropping)
                 }
-                if let status = model.status {
-                    HStack(spacing: 10) {
-                        PlumSpinner()
-                        if let stage = model.stage, stage != .reading || model.cameras.isEmpty == false {
-                            stages(stage)
-                        }
-                        Text(model.liveLine ?? status).font(Design.Studio.body).foregroundStyle(Design.Studio.textQuiet).lineLimit(1)
-                            .contentTransition(.opacity)
-                        Spacer()
-                        Button("Stop") { model.stop() }.buttonStyle(StudioFlatButtonStyle())
-                    }
-                    StudioProgress(share: stageShare)
-                }
-                if let problem = model.problem { notice(problem, symbol: "exclamationmark.triangle", colour: Design.Studio.warn) }
-                if let done = model.done { notice(done, symbol: "checkmark", colour: Design.Studio.good) }
+                if model.status != nil { runRow }
+                if let problem = model.problem, problem != model.summaryText { notice(problem, symbol: "exclamationmark.triangle", colour: Design.Studio.warn) }
+                if let done = model.done { notice(done, symbol: "checkmark", colour: Design.Studio.good, showInResolve: model.resolveSent) }
                 if !model.proxiesLeftOut.isEmpty { proxiesLine }
                 if model.proxyLine != nil || (model.synced && !model.running && !model.proxyOfferClosed && !model.needProxies.isEmpty) { makeProxiesLine }
-                if model.cameras.contains(where: { $0.clips.contains { $0.hasVideo && $0.start != nil } }) || !model.live.isEmpty {
-                    SyncAngleViewer(model: model)
+                // (While syncing the lanes, where the progress is, stay in view: no picture box over them.)
+                if model.synced && !model.running { reviewRow }
+                if !model.running, model.cameras.contains(where: { $0.clips.contains { $0.hasVideo && $0.start != nil } }) {
+                    HStack(alignment: .top, spacing: 14) {
+                        SyncAngleViewer(model: model).frame(width: 480)
+                        if let id = model.selected, let clip = model.clips.first(where: { $0.id == id }) {
+                            SyncClipInspector(model: model, clip: clip).id(clip.id)
+                        } else {
+                            Text("Pick a clip, or press N for the next one to check")
+                                .font(Design.Studio.hint).foregroundStyle(Design.Studio.textFaint)
+                                .frame(maxWidth: .infinity, minHeight: 376)
+                                .studioBox()
+                        }
+                    }
                 }
                 if !model.cameras.isEmpty { lanes }
-                if let id = model.selected, let clip = model.clips.first(where: { $0.id == id }) {
-                    SyncClipInspector(model: model, clip: clip).id(clip.id)
-                }
                 StudioFootnote(text: "Runs on this Mac")
             }
             .frame(maxWidth: 1200)
@@ -560,6 +568,7 @@ struct CameraSyncView: View {
         }
         .scrollIndicators(.never)
         .studioPanel()
+        .overlay { sendLayer }
         .onDrop(of: [.fileURL], isTargeted: $dropping) { providers in
             Task {
                 var urls: [URL] = []
@@ -572,6 +581,125 @@ struct CameraSyncView: View {
             if !Self.openFiles.isEmpty { model.add(Self.openFiles); Self.openFiles = [] }
         }
     }
+
+    /// The Send panel over the page: the rest dims, a click outside closes it. (Not a system popover: it is the page's own.)
+    @ViewBuilder private var sendLayer: some View {
+        if model.sendOpen {
+            GeometryReader { geometry in
+                ZStack(alignment: .topTrailing) {
+                    // (Below the header: the Send button stays as it is.)
+                    Color.black.opacity(0.42).padding(.top, 74).onTapGesture { model.sendOpen = false }
+                    ResolveSendPanel(model: model, timelineName: Self.sendName ?? model.defaultTimelineName)
+                        .background(alignment: .topTrailing) {
+                            // The arrow towards the Send button.
+                            RoundedRectangle(cornerRadius: 2).fill(Design.Studio.raised).frame(width: 12, height: 12)
+                                .overlay(alignment: .topLeading) { Rectangle().fill(Design.Studio.line).frame(width: 12, height: 1) }
+                                .rotationEffect(.degrees(45)).offset(x: -72, y: -6)
+                        }
+                        .padding(.top, 74)
+                        .padding(.trailing, max(32, (geometry.size.width - 1200) / 2))
+                }
+            }
+            .transition(.opacity)
+        }
+    }
+
+    /// Reading the clips (before a sync): the stage, what is under way, the bar of that stage.
+    private var readingRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                PlumSpinner()
+                if let stage = model.stage, stage != .reading || model.cameras.isEmpty == false {
+                    stages(stage)
+                }
+                Text(model.liveLine ?? model.status ?? "").font(Design.Studio.body).foregroundStyle(Design.Studio.textQuiet).lineLimit(1)
+                    .contentTransition(.opacity)
+                Spacer()
+                Button("Stop") { model.stop() }.buttonStyle(StudioFlatButtonStyle())
+            }
+            StudioProgress(share: stageShare)
+        }
+    }
+
+    /// Syncing: how many are placed (and to check), about how long is left, one bar that only grows; Edit Sure Clips opens what is sure now.
+    @ViewBuilder private var runRow: some View {
+        if model.syncing {
+            let placed = model.placedCount, total = model.clips.count
+            let unsure = model.shown.flatMap(\.clips).filter { $0.start != nil && $0.method != nil && $0.confidence < 0.7 && $0.quality != .good }.count
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    PlumSpinner()
+                    (Text("Placed \(placed)").foregroundStyle(Design.Studio.text).fontWeight(.medium) + Text(" of \(total) · ")
+                        + Text("\(unsure) to check").foregroundStyle(Design.Studio.warn) + Self.left(model.timeLeft))
+                        .font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
+                    if let line = model.liveLine { Text(verbatim: line).font(Design.Studio.hint).foregroundStyle(Design.Studio.textFaint).lineLimit(1) }
+                    Spacer()
+                    Button("Stop") { model.stop() }.buttonStyle(StudioFlatButtonStyle())
+                    Button("Edit Sure Clips") { model.editSure() }
+                        .buttonStyle(StudioFlatButtonStyle(prominent: true, height: 32))
+                        .disabled(!model.shown.flatMap(\.clips).contains { $0.start != nil && $0.quality == .good })
+                        .help("Open the clips that are sure so far in Edit: the sync goes on")
+                }
+                StudioProgress(share: model.progress)
+            }
+        } else {
+            readingRow
+        }
+    }
+
+    /// " · about 3 min left" (nothing until it can be told).
+    static func left(_ seconds: Double?) -> Text {
+        guard let seconds else { return Text(verbatim: "") }
+        let minutes = Int((seconds / 60).rounded(.up))
+        return seconds < 50 ? Text(" · less than a minute left") : Text(" · about \(minutes) min left")
+    }
+
+    /// The review row: the queue of clips to check, what is not synced, and the keys.
+    private var reviewRow: some View {
+        let queue = model.toCheck, total = model.reviewSet.count
+        return HStack(spacing: 8) {
+            if !queue.isEmpty {
+                HStack(spacing: 2) {
+                    Text("To check \(model.reviewPosition) of \(total)").font(Design.Studio.hint)
+                    arrow("chevron.left", help: "Previous clip to check") { model.goToNext(forward: false) }
+                    arrow("chevron.right", help: "Next clip to check (N)") { model.goToNext() }
+                }
+                .foregroundStyle(Design.Studio.warn)
+                .padding(.leading, 10).padding(.trailing, 4).frame(height: 24)
+                .background(Design.Studio.warn.opacity(0.12), in: .capsule)
+            } else if total > 0 {
+                StudioChip(text: Text("All checked"), symbol: "checkmark", colour: Design.Studio.good, tinted: true)
+            }
+            if model.notSynced > 0 {
+                Button { if let clip = model.clips.first(where: { $0.start == nil }) { model.select(clip.id) } } label: { StudioChip(text: Text("\(model.notSynced) not synced")) }
+                    .buttonStyle(.plain).help("Show the first clip that isn’t synced")
+            }
+            if model.slateOff > 0 { StudioChip(text: Text("\(model.slateOff) slate off"), colour: Design.Studio.bad, tinted: true) }
+            Spacer(minLength: 0)
+            HStack(spacing: 14) {
+                keyHint("N", "next")
+                keyHint("↩", "confirm")
+                HStack(spacing: 4) { KeyCap(text: ","); KeyCap(text: "."); Text("frame") }
+                keyHint("S", "hear")
+            }
+            .font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
+        }
+        .frame(minHeight: 24)
+    }
+
+    private func keyHint(_ key: String, _ word: LocalizedStringKey) -> some View {
+        HStack(spacing: 4) { KeyCap(text: key); Text(word) }
+    }
+
+    private func arrow(_ symbol: String, help: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 9, weight: .semibold)).frame(width: 20, height: 20).contentShape(.circle)
+        }
+        .buttonStyle(.plain).help(help).accessibilityLabel(Text(help))
+    }
+
+    /// The timeline name the panel opens with (screenshot mode sets a neutral one).
+    @MainActor static var sendName: String?
 
     private var header: some View {
         HStack(spacing: 10) {
@@ -610,15 +738,14 @@ struct CameraSyncView: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .help("More")
-                Button(!model.fresh.isEmpty ? "Sync New Clips" : model.synced ? "Sync Again" : "Sync", systemImage: "waveform.badge.magnifyingglass") { model.sync() }
+                Button(!model.fresh.isEmpty ? "Sync New Clips" : model.synced ? "Sync Again" : "Sync") { model.sync() }
                     .buttonStyle(StudioFlatButtonStyle(prominent: !model.synced || !Resolve.isInstalled, height: 32))
                     .disabled(model.running || model.proxyLine != nil)
-                // Synced: the timeline to DaVinci Resolve is what comes next.
-                if model.synced && Resolve.isInstalled {
-                    Button("Send to DaVinci Resolve", systemImage: "film", action: model.sendToResolve)
+                // Synced: the timeline to DaVinci Resolve is what comes next (its panel opens from here; Return never sends).
+                if model.synced && Resolve.isInstalled && !model.running {
+                    Button("Send to DaVinci Resolve…", action: model.openSendPanel)
                         .buttonStyle(StudioFlatButtonStyle(prominent: true, height: 32))
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(model.running)
+                        .overlay { if model.sendOpen { RoundedRectangle(cornerRadius: Design.Studio.controlRadius + 2).strokeBorder(Design.Brand.pink.opacity(0.45), lineWidth: 2).padding(-2) } }
                 }
             }
         }
@@ -699,11 +826,12 @@ struct CameraSyncView: View {
         }
     }
 
-    private func notice(_ text: String, symbol: String, colour: Color) -> some View {
+    private func notice(_ text: String, symbol: String, colour: Color, showInResolve: Bool = false) -> some View {
         HStack(spacing: 10) {
             Image(systemName: symbol).foregroundStyle(colour)
             Text(text).font(Design.Studio.body).foregroundStyle(Design.Studio.text).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            if showInResolve { Button("Show in DaVinci Resolve") { Resolve.show() }.buttonStyle(.link).font(Design.Studio.hint) }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .studioBox()
@@ -727,22 +855,34 @@ struct CameraSyncView: View {
         return (places, from, max(end - from, 1))
     }
 
+    /// The row each clip of a camera is drawn on: one, or two thin ones where clips overlap (none hides another).
+    static func rows(_ camera: SyncCamera, places: [UUID: Double]) -> [UUID: Int] {
+        var ends: [Double] = [], rows: [UUID: Int] = [:]
+        for clip in camera.clips.sorted(by: { (places[$0.id] ?? 0) < (places[$1.id] ?? 0) }) {
+            let start = places[clip.id] ?? 0
+            if let row = ends.firstIndex(where: { $0 <= start }) { rows[clip.id] = row; ends[row] = start + clip.duration }
+            else if ends.count < 2 { rows[clip.id] = ends.count; ends.append(start + clip.duration) }
+            else { rows[clip.id] = 1; ends[1] = max(ends[1], start + clip.duration) }
+        }
+        return rows
+    }
+
     private var lanes: some View {
         let layout = layout
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
                 Text("\(model.cameras.count) cameras · \(model.clips.count) clips").font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
                 Spacer()
                 legend("Sure", Design.Studio.good)
                 legend("Check", Design.Studio.warn)
-                legend("Unsure", Design.Studio.bad)
-                legend("Not synced", Design.Studio.textFaint)
+                if model.clips.contains(where: { $0.start != nil && $0.quality == .poor }) { legend("Unsure", Design.Studio.bad) }
+                roughLegend
+                legend(model.running ? "Not yet" : "Not synced", Design.Studio.textFaint)
                 Image(systemName: "minus.magnifyingglass").font(.system(size: 11)).foregroundStyle(Design.Studio.textQuiet)
-                Slider(value: $zoom, in: 1...30).frame(width: 110).controlSize(.mini).help("Zoom")
+                Slider(value: $zoom, in: 1...30).frame(width: 90).controlSize(.mini).help("Zoom")
             }
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Color.clear.frame(height: 14)
                     ForEach(model.shown) { camera in CameraLabel(model: model, camera: camera).frame(height: 30) }
                 }
                 .frame(width: 150)
@@ -751,15 +891,20 @@ struct CameraSyncView: View {
                     let x = { (time: Double) in width * (time - layout.from) / layout.length }
                     ScrollView(.horizontal) {
                         VStack(alignment: .leading, spacing: 6) {
-                            ruler(width: width, layout: layout)
                             ForEach(model.shown) { camera in
-                                ZStack(alignment: .leading) {
+                                let rows = Self.rows(camera, places: layout.places), two = rows.values.contains(1)
+                                ZStack(alignment: .topLeading) {
                                     RoundedRectangle(cornerRadius: 6).fill(Design.Studio.panel)
+                                        .contentShape(.rect)
+                                        // (A drag along a lane moves the playhead: the angle viewer follows.)
+                                        .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                                            model.playhead = layout.from + max(0, min(Double(value.location.x / width), 1)) * layout.length
+                                        })
                                     ForEach(camera.clips) { clip in
-                                        let place = layout.places[clip.id] ?? 0
-                                        clipBox(clip, camera: camera, secondsPerPoint: layout.length / width)
-                                            .frame(width: max(width * clip.duration / layout.length, 3), height: 24)
-                                            .offset(x: x(place) + (dragging?.id == clip.id ? dragging!.dx : 0))
+                                        let place = layout.places[clip.id] ?? 0, row = rows[clip.id] ?? 0
+                                        clipBox(clip, camera: camera, secondsPerPoint: layout.length / width, small: two)
+                                            .frame(width: max(width * clip.duration / layout.length, 3), height: two ? (row == 0 ? 13 : 12) : 24)
+                                            .offset(x: x(place) + (dragging?.id == clip.id ? dragging!.dx : 0), y: two ? (row == 0 ? 2 : 16) : 3)
                                             .animation(reduceMotion ? nil : .smooth(duration: 0.45), value: place)
                                     }
                                 }
@@ -773,28 +918,26 @@ struct CameraSyncView: View {
                     }
                     .scrollIndicators(zoom > 1 ? .visible : .never)
                 }
-                .frame(height: CGFloat(model.cameras.count) * 36 + 20)
+                .frame(height: CGFloat(model.cameras.count) * 36 - 6 + (zoom > 1 ? 12 : 0))
             }
         }
-        .padding(16)
+        .padding(.horizontal, 16).padding(.vertical, 12)
         .studioBox()
-    }
-
-    /// A thin strip over the lanes to scrub the playhead along.
-    private func ruler(width: CGFloat, layout: (places: [UUID: Double], from: Double, length: Double)) -> some View {
-        RoundedRectangle(cornerRadius: 3).fill(Design.Studio.raised)
-            .frame(width: width, height: 14)
-            .contentShape(.rect)
-            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                model.playhead = layout.from + max(0, min(Double(value.location.x / width), 1)) * layout.length
-            })
-            .help("Drag to move the playhead")
     }
 
     private func legend(_ title: LocalizedStringKey, _ colour: Color) -> some View {
         HStack(spacing: 5) {
             RoundedRectangle(cornerRadius: 2).fill(colour).frame(width: 9, height: 9)
             Text(title)
+        }
+        .font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
+    }
+
+    /// A rough clip (only its clock puts it somewhere) is an outline, not a fill: it isn't one to check.
+    private var roughLegend: some View {
+        HStack(spacing: 5) {
+            RoundedRectangle(cornerRadius: 2).strokeBorder(Design.Studio.warn, style: StrokeStyle(lineWidth: 1.5, dash: [2.5, 2])).frame(width: 9, height: 9)
+            Text("Rough")
         }
         .font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
     }
@@ -853,17 +996,23 @@ struct CameraSyncView: View {
         }
     }
 
-    private func clipBox(_ clip: SyncClip, camera: SyncCamera, secondsPerPoint: Double) -> some View {
+    private func clipBox(_ clip: SyncClip, camera: SyncCamera, secondsPerPoint: Double, small: Bool = false) -> some View {
         let chosen = model.selected == clip.id
+        let rough = clip.start == nil && clip.rough != nil
         return RoundedRectangle(cornerRadius: 4)
-            .fill(Self.colour(clip.quality).opacity(clip.start == nil ? 0.25 : 0.55))
+            .fill(rough ? Color.clear : Self.colour(clip.quality).opacity(clip.start == nil ? 0.25 : 0.55))
+            .overlay {
+                if rough {
+                    RoundedRectangle(cornerRadius: 4).strokeBorder(Design.Studio.warn.opacity(0.8), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                }
+            }
             .overlay {
                 RoundedRectangle(cornerRadius: 4).strokeBorder(chosen ? AnyShapeStyle(Design.Brand.pink) : AnyShapeStyle(Color.clear), lineWidth: 2)
             }
             .overlay(alignment: .leading) {
                 HStack(spacing: 3) {
                     if model.listening.contains(clip.id) {
-                        Image(systemName: "waveform").font(.system(size: 8)).symbolEffect(.variableColor.iterative, isActive: !reduceMotion)
+                        Image(systemName: "waveform").font(.system(size: 8)).foregroundStyle(Design.Brand.pink).symbolEffect(.variableColor.iterative, isActive: !reduceMotion)
                     }
                     if clip.locked { Image(systemName: "lock.fill").font(.system(size: 8)) }
                     if let symbol = Self.symbol(clip) { Image(systemName: symbol).font(.system(size: 8)) }
@@ -873,19 +1022,22 @@ struct CameraSyncView: View {
                     }
                     Text(clip.file.deletingPathExtension().lastPathComponent).lineLimit(1)
                 }
-                .font(.system(size: 10)).foregroundStyle(Design.Studio.text).padding(.horizontal, 5)
+                .font(.system(size: small ? 9 : 10)).foregroundStyle(rough || (clip.start == nil && model.running) ? Design.Studio.textQuiet : Design.Studio.text).padding(.horizontal, 5)
             }
             .clipShape(.rect(cornerRadius: 4))
             .contentShape(.rect)
-            .onTapGesture { model.selected = chosen ? nil : clip.id }
-            // Dragged along its lane: moved there (to a frame) and held; not while syncing.
+            .onTapGesture { model.select(chosen ? nil : clip.id) }
+            // Dragged along its lane: moved there (to a frame) and held; not while syncing. A clip only drawn at its clock's rough place too.
             .gesture(DragGesture(minimumDistance: 4)
-                .onChanged { value in if !model.running, clip.start != nil { dragging = (clip.id, value.translation.width) } }
+                .onChanged { value in if !model.running, clip.start != nil || clip.rough != nil { dragging = (clip.id, value.translation.width) } }
                 .onEnded { value in
                     if dragging?.id == clip.id { model.shift(clip.id, by: Double(value.translation.width) * secondsPerPoint) }
                     dragging = nil
                 })
             .help(Text(verbatim: clip.name + " · ") + Self.method(clip) + (clip.start != nil ? Text(verbatim: " · ") + Text(clip.confidence, format: .percent.precision(.fractionLength(0))) : Text(verbatim: "")))
+            .accessibilityElement()
+            .accessibilityLabel(Text(verbatim: camera.name + " · " + clip.name + " · " + CameraSyncExport.methodName(clip)))
+            .accessibilityAddTraits(.isButton)
             .contextMenu {
                 Button(clip.locked ? "Unlock" : "Lock") { model.toggleLock(clip.id) }.disabled(model.running)
                 Button("Sync This Clip Again") { model.sync(only: clip.id) }.disabled(model.running || !model.synced)
@@ -923,21 +1075,30 @@ private struct CameraLabel: View {
             TextField("Camera", text: $name)
                 .textFieldStyle(.plain).font(Design.Studio.body).foregroundStyle(Design.Studio.text)
                 .onSubmit { model.rename(camera.id, name) }.disabled(model.running)
-            Text(verbatim: "\(camera.clips.count)").font(Design.Studio.hint).foregroundStyle(Design.Studio.textFaint)
+            // (What needs a look, else how many clips.)
+            let check = camera.clips.filter { $0.start != nil && $0.method != nil && $0.confidence < 0.7 && $0.quality != .good }.count
+            let rough = camera.clips.filter { $0.start == nil && $0.rough != nil }.count
+            if model.running { Text(verbatim: "\(camera.clips.count)").font(Design.Studio.hint).foregroundStyle(Design.Studio.textFaint) }
+            else if check > 0 { Text("\(check) to check").font(.system(size: 10)).foregroundStyle(Design.Studio.warn) }
+            else if rough > 0 { Text("\(rough) rough").font(.system(size: 10)).foregroundStyle(Design.Studio.warn) }
+            else { Text(verbatim: "\(camera.clips.count)").font(Design.Studio.hint).foregroundStyle(Design.Studio.textFaint) }
         }
         .onAppear { name = camera.name }
         .onChange(of: camera.name) { name = camera.name }
     }
 }
 
-/// A chosen clip: its sync, the nudge (a frame, ten frames), Lock and Sync Again (none of it while syncing).
+/// A chosen clip next to the picture: how it was placed, its sound over the sound it was matched against, what is heard, the nudge
+/// (a frame, ten frames), Lock, Sync This Clip, and Confirm (none of it while syncing).
 private struct SyncClipInspector: View {
     let model: CameraSyncModel
     let clip: SyncClip
+    @State private var curves: SyncEvidence.Curves?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
+        let reference = model.reference(for: clip)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
                 Text(clip.name).font(.system(size: 13)).foregroundStyle(Design.Studio.text).lineLimit(1).truncationMode(.middle)
                 if clip.method != nil || clip.rough != nil { StudioChip(text: CameraSyncView.method(clip)) }
                 if let why = clip.missed.map(CameraSyncView.reason) ?? CameraSyncView.silentReason(clip) {
@@ -947,47 +1108,87 @@ private struct SyncClipInspector: View {
                     StudioChip(text: Text("Timecode \(start - tc, format: .number.precision(.fractionLength(2)).sign(strategy: .always())) s"), symbol: "clock",
                                colour: Design.Studio.warn, tinted: true)
                 }
+                if let shift = clip.soundShift, clip.method != .manual {
+                    StudioChip(text: Text("Sound delay corrected: \(Int((shift * 1000).rounded())) ms (\(Int((shift * 343).rounded())) m)"), symbol: "speaker.wave.2")
+                        .help("This camera heard the sound late (far from the stage): its picture is moved to line up with the other cameras")
+                }
                 if let off = clip.slateOff {
                     StudioChip(text: Text("Slate doesn't match: \(off) frames"), symbol: "exclamationmark.triangle", colour: Design.Studio.bad, tinted: true)
                 }
-                // (A place Pluck isn't sure of says so in words, as the lanes' legend does: not only a colour and a number.)
-                if clip.start != nil, clip.quality == .fair || clip.quality == .poor {
-                    StudioChip(text: Text("Check"), symbol: "exclamationmark.triangle", colour: CameraSyncView.colour(clip.quality), tinted: true)
-                        .help("Pluck isn’t sure of this place: check it against another angle, nudge if needed")
-                }
                 if clip.start != nil {
-                    StudioChip(text: Text(clip.confidence, format: .percent.precision(.fractionLength(0))),
-                               colour: CameraSyncView.colour(clip.quality), tinted: true)
-                        .help("How sure the sync is")
+                    let percent = clip.confidence.formatted(.percent.precision(.fractionLength(0)))
+                    if clip.confirmed {
+                        StudioChip(text: Text("Confirmed"), symbol: "checkmark", colour: Design.Studio.good, tinted: true)
+                    } else if clip.quality == .fair || clip.quality == .poor {
+                        // (A place Pluck isn't sure of says so in words, as the lanes' legend does: not only a colour and a number.)
+                        StudioChip(text: Text("Check · \(percent)"), symbol: "exclamationmark.triangle", colour: CameraSyncView.colour(clip.quality), tinted: true)
+                            .help("Pluck isn’t sure of this place: check it against the sound, nudge if needed")
+                    } else {
+                        StudioChip(text: Text(verbatim: percent), colour: CameraSyncView.colour(clip.quality), tinted: true).help("How sure the sync is")
+                    }
+                }
+                if let reference {
+                    StudioChip(text: Text("vs \(reference.camera.name) · \(reference.clip.file.deletingPathExtension().lastPathComponent)"))
                 }
                 if clip.drift != 0 {
                     let perHour = clip.drift * 3600 * model.rate
                     StudioChip(text: Text("Drifts \(perHour, format: .number.precision(.fractionLength(1))) frames an hour"), symbol: "clock.arrow.2.circlepath",
                                colour: Design.Studio.warn, tinted: true)
                 }
+                Spacer(minLength: 0)
+                if clip.start != nil, reference != nil {
+                    Text("offset").font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
+                    Text(verbatim: SyncEvidence.offsetText(curves?.lag, rate: model.rate))
+                        .font(.system(size: 12, design: .monospaced)).foregroundStyle(Design.Studio.text)
+                }
+            }
+            Group {
+                if clip.start != nil && clip.hasAudio {
+                    SyncEvidence(model: model, clip: clip, reference: reference, shown: $curves)
+                } else {
+                    Text(clip.start == nil ? "Place it by hand: drag it in the lane, or nudge it" : "No sound in this clip to compare")
+                        .font(Design.Studio.hint).foregroundStyle(Design.Studio.textFaint).frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 120, maxHeight: .infinity)
+            .background(Design.Studio.panel, in: .rect(cornerRadius: 8))
+            HStack(spacing: 8) {
+                Text("Hear").font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
+                StudioSegmented(options: [(value: CameraSyncModel.Hear.this, title: LocalizedStringKey("This")), (.sound, "Sound"), (.both, "Both")],
+                                selection: Binding(get: { model.hear }, set: { model.hear = $0; model.applyHear() }))
+                    .help("What is heard while playing: this clip’s sound, the recorder’s, or both (S)")
                 Spacer()
                 Group {
-                    Button { model.nudge(clip.id, frames: -10) } label: { Image(systemName: "chevron.backward.2") }
-                        .help(model.running ? Text("Syncing…") : Text("Ten frames earlier (<)"))
-                    Button { model.nudge(clip.id, frames: -1) } label: { Image(systemName: "chevron.left") }
-                        .help(model.running ? Text("Syncing…") : Text("A frame earlier (,)"))
-                    Button { model.nudge(clip.id, frames: 1) } label: { Image(systemName: "chevron.right") }
-                        .help(model.running ? Text("Syncing…") : Text("A frame later (.)"))
-                    Button { model.nudge(clip.id, frames: 10) } label: { Image(systemName: "chevron.forward.2") }
-                        .help(model.running ? Text("Syncing…") : Text("Ten frames later (>)"))
-                    Button { model.toggleLock(clip.id) } label: { Image(systemName: clip.locked ? "lock.fill" : "lock.open") }
-                        .help(model.running ? Text("Syncing…") : clip.locked ? Text("Unlock: Sync Again may move it") : Text("Lock: stays where it is on Sync Again"))
-                    Button("Sync Again") { model.sync(only: clip.id) }
-                        .disabled(!model.synced)
+                    icon("chevron.backward.2", "Ten frames earlier (<)") { model.nudge(clip.id, frames: -10) }
+                    icon("chevron.left", "A frame earlier (,)") { model.nudge(clip.id, frames: -1) }
+                    icon("chevron.right", "A frame later (.)") { model.nudge(clip.id, frames: 1) }
+                    icon("chevron.forward.2", "Ten frames later (>)") { model.nudge(clip.id, frames: 10) }
+                    icon(clip.locked ? "lock.fill" : "lock.open", clip.locked ? "Unlock: Sync Again may move it" : "Lock: stays where it is on Sync Again") { model.toggleLock(clip.id) }
                 }
-                .buttonStyle(StudioFlatButtonStyle())
                 .disabled(model.running)
+            }
+            HStack(spacing: 8) {
+                Button("Sync This Clip") { model.sync(only: clip.id) }.buttonStyle(StudioFlatButtonStyle()).disabled(!model.synced || model.running)
+                Spacer()
+                Button { model.goToNext() } label: { HStack(spacing: 6) { Text("Next"); KeyCap(text: "N") } }
+                    .buttonStyle(StudioFlatButtonStyle(height: 32)).disabled(model.toCheck.isEmpty)
+                Button { model.confirmSelected() } label: { HStack(spacing: 6) { Image(systemName: "checkmark"); Text("Confirm"); KeyCap(text: "↩").foregroundStyle(.white.opacity(0.8)) } }
+                    .buttonStyle(StudioFlatButtonStyle(prominent: true, height: 32)).disabled(clip.start == nil || model.running)
+                    .help("Checked, and right: it counts as sure and stays where it is (Return)")
             }
         }
         .padding(16)
+        .frame(maxWidth: .infinity, minHeight: 376, alignment: .top)
         .studioBox(outline: Design.rgb(0x8E4C64))
     }
 
+    /// An icon button that says what it does to VoiceOver as well as in its help.
+    private func icon(_ symbol: String, _ help: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+        // (A 28 pt square: the button style's padding makes it, the symbol overflows its narrow frame.)
+        Button(action: action) { Image(systemName: symbol).frame(width: 4) }
+            .buttonStyle(StudioFlatButtonStyle()).help(model.running ? Text("Syncing…") : Text(help)).accessibilityLabel(Text(help))
+    }
 }
 
 /// Sync's reports gathered from any thread, taken by the page about ten times a second.

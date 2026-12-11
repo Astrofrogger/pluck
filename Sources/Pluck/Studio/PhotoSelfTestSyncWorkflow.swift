@@ -10,6 +10,7 @@ extension PhotoSelfTest {
         syncOffloadTest(base.appendingPathComponent("offload", isDirectory: true))
         syncSaveTest(base.appendingPathComponent("save", isDirectory: true))
         syncResolvePiecesTest()
+        syncReviewTest()
         syncSetsTest()
         syncRolloverTest()
         await syncReopenAndProxiesTest(base.appendingPathComponent("reopen", isDirectory: true))

@@ -301,6 +301,12 @@ enum Resolve {
         }
     }
 
+    /// Brings DaVinci Resolve forward (the Show link after a send).
+    @MainActor
+    static func show() {
+        Task { _ = try? await NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration()) }
+    }
+
     /// Sends the files and brings Resolve forward; explains what went wrong if it didn't work.
     @MainActor
     static func sendAndShow(_ files: [URL]) {
