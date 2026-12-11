@@ -61,8 +61,15 @@ extension PhotoSelfTest {
         if lines.contains("?") { return }
         // (How each exact match came out, beside the result: -PluckSyncTrace YES.)
         let traced = OSAllocatedUnfairLock(initialState: [String]())
-        if UserDefaults.standard.bool(forKey: "PluckSyncTrace") { CameraSync.trace = { line in traced.withLock { $0.append(line) } } }
-        defer { CameraSync.trace = nil }
+        if UserDefaults.standard.bool(forKey: "PluckSyncTrace") {
+            CameraSync.trace = { line in traced.withLock { $0.append(line) } }
+            CameraSync.lightTrace = { line in traced.withLock { $0.append(line) } }
+        }
+        defer { CameraSync.trace = nil; CameraSync.lightTrace = nil }
+        // (A smaller budget for light, as if the footage were larger: -PluckSyncLightBudget 180 for a 32×18 project as HD.)
+        let budget = CameraSync.lightBudget
+        if let set = UserDefaults.standard.object(forKey: "PluckSyncLightBudget") as? String, let value = Double(set) { CameraSync.lightBudget = value }
+        defer { CameraSync.lightBudget = budget }
         model.sync()
         let first = await wait()
         for line in traced.withLock({ $0 }) { note("sync nas: trace: \(line)") }

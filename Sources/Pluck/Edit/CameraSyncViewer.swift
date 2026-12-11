@@ -247,6 +247,10 @@ struct SyncAngleViewer: View {
 final class SyncTransport {
     let video = AVPlayer()
     @ObservationIgnored private let sound = AVPlayer()
+    /// The shown clip's own sound when its camera hears late (its sound's place is not its picture's): played apart from the picture.
+    @ObservationIgnored private let own = AVPlayer()
+    @ObservationIgnored private var ownLoaded: UUID?
+    @ObservationIgnored private var ownWanted = false
     @ObservationIgnored weak var model: CameraSyncModel?
     private(set) var loaded: UUID?
     private(set) var playing = false
@@ -258,6 +262,7 @@ final class SyncTransport {
     init() {
         video.automaticallyWaitsToMinimizeStalling = false
         sound.automaticallyWaitsToMinimizeStalling = false
+        own.automaticallyWaitsToMinimizeStalling = false
     }
 
     /// What plays: the proxy if there is one, else the file (a RAW file without one doesn't).
@@ -271,6 +276,9 @@ final class SyncTransport {
         CMTime(seconds: max(0, (time - (clip.start ?? 0)) / (1 + clip.drift)), preferredTimescale: 48000)
     }
 
+    /// Where a clip's sound is at a timeline moment: a camera moved for its sound delay hears it `soundShift` earlier than its picture.
+    static func soundTime(_ clip: SyncClip, at time: Double) -> CMTime { local(clip, at: time + (clip.soundShift ?? 0)) }
+
     /// The clip at a timeline moment (and the sound, if from another camera), paused there.
     func show(_ clip: SyncClip?, at time: Double, sound soundClip: SyncClip?, soundCamera: UUID?, mixed: Bool = false) {
         let changed = self.clip?.id != clip?.id
@@ -280,11 +288,16 @@ final class SyncTransport {
         if self.soundClip?.id != soundClip?.id { sound.replaceCurrentItem(with: soundClip.map { AVPlayerItem(url: $0.proxy.map { URL(fileURLWithPath: $0) } ?? $0.file) }) }
         self.soundClip = soundClip
         // (Both: the clip's own sound and the reference's together, to hear a sync that is off.)
-        video.isMuted = soundCamera != nil && !mixed
+        let hearOwn = soundCamera == nil || mixed
+        ownWanted = hearOwn && (clip?.soundShift ?? 0) != 0 && loaded != nil
+        if ownWanted, let clip, ownLoaded != clip.id { own.replaceCurrentItem(with: Self.playable(clip).map { AVPlayerItem(url: $0) }); ownLoaded = clip.id }
+        video.isMuted = !hearOwn || ownWanted
+        own.isMuted = !ownWanted
         // Switched while playing: on from the same moment.
-        if playing { if changed || soundClip != nil && sound.rate == 0 { play(rate: rate) }; return }
+        if playing { if changed || soundClip != nil && sound.rate == 0 || ownWanted && own.rate == 0 { play(rate: rate) }; return }
         if let clip { video.seek(to: Self.local(clip, at: time), toleranceBefore: .zero, toleranceAfter: .zero) }
-        if let soundClip { sound.seek(to: Self.local(soundClip, at: time), toleranceBefore: .zero, toleranceAfter: .zero) }
+        if let soundClip { sound.seek(to: Self.soundTime(soundClip, at: time), toleranceBefore: .zero, toleranceAfter: .zero) }
+        if ownWanted, let clip { own.seek(to: Self.soundTime(clip, at: time), toleranceBefore: .zero, toleranceAfter: .zero) }
     }
 
     func play(rate: Float) {
@@ -293,11 +306,13 @@ final class SyncTransport {
         if rate < 0 && video.currentItem?.canPlayReverse != true { return }
         let time = model.playhead
         video.seek(to: Self.local(clip, at: time), toleranceBefore: .zero, toleranceAfter: .zero)
-        if let soundClip { sound.seek(to: Self.local(soundClip, at: time), toleranceBefore: .zero, toleranceAfter: .zero) }
+        if let soundClip { sound.seek(to: Self.soundTime(soundClip, at: time), toleranceBefore: .zero, toleranceAfter: .zero) }
+        if ownWanted { own.seek(to: Self.soundTime(clip, at: time), toleranceBefore: .zero, toleranceAfter: .zero) }
         // Both from the same moment on the host clock, so a sync error is heard as it is.
         let when = CMClockGetTime(CMClockGetHostTimeClock()) + CMTime(seconds: 0.2, preferredTimescale: 600)
         video.setRate(rate, time: .invalid, atHostTime: when)
         if soundClip != nil, rate == 1 { sound.setRate(rate, time: .invalid, atHostTime: when) }
+        if ownWanted, rate > 0 { own.setRate(rate, time: .invalid, atHostTime: when) }
         self.rate = rate
         playing = true
         if observer == nil {
@@ -317,6 +332,7 @@ final class SyncTransport {
     func pause() {
         video.pause()
         sound.pause()
+        own.pause()
         playing = false
     }
 

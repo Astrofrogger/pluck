@@ -34,10 +34,31 @@ enum CameraSyncScene {
         ]
     }
 
+    /// Small real files for the scene's clips where there are none (a folder from -PluckScreenshotFile has them already): colour bars
+    /// and a tone, made by ffmpeg once into the home, so the Edit page has footage to show instead of offline clips.
+    private static func makeFiles(in folder: URL, for cameras: [SyncCamera]) {
+        guard let ffmpeg = AppDelegate.shared?.manager.tool("ffmpeg") else { return }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for clip in cameras.flatMap(\.clips) where !FileManager.default.fileExists(atPath: clip.path) {
+            var args = ["-v", "error", "-y"]
+            if clip.hasVideo { args += ["-f", "lavfi", "-i", "smptebars=size=640x360:rate=25:duration=\(clip.duration)"] }
+            if clip.hasAudio { args += ["-f", "lavfi", "-i", "aevalsrc=sin(2*PI*220*t)*abs(sin(2*PI*1.3*t))*(0.4+0.6*abs(sin(2*PI*0.37*t))):s=48000:d=\(clip.duration)"] }
+            args += clip.hasVideo ? ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"] : []
+            args += clip.hasAudio ? ["-c:a", clip.hasVideo ? "aac" : "pcm_s16le"] : []
+            args.append(clip.path)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: ffmpeg)
+            process.arguments = args
+            try? process.run()
+            process.waitUntilExit()
+        }
+    }
+
     static func show(_ scene: String, folder: String?) {
         let model = CameraSyncModel.shared
         model.proxyOfferClosed = true
-        let media = URL(fileURLWithPath: folder ?? NSHomeDirectory())
+        let media = URL(fileURLWithPath: folder ?? NSHomeDirectory() + "/SyncScene")
+        if folder == nil, ["syncreview", "syncsend", "syncedit"].contains(scene) { makeFiles(in: media, for: cameras(media)) }
         if scene != "syncedit" { StudioNavigator.shared.open(windowID: "syncCameras") }
         switch scene {
         case "syncreview":

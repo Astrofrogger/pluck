@@ -82,9 +82,9 @@ struct ProjectTimeline: View {
 
     /// Spots along the timeline to scroll to, fine enough to centre on the playhead.
     private static let slots = 400
-    private var playheadSlot: Int { min(Int(model.time / max(model.duration, 0.001) * Double(Self.slots)), Self.slots - 1) }
+    private var playheadSlot: Int { min(Int(model.time / max(model.span, 0.001) * Double(Self.slots)), Self.slots - 1) }
     /// Zoomed all the way in, about two seconds fill the view.
-    private var maxZoom: Double { max(1, min(model.duration / 2, 400)) }
+    private var maxZoom: Double { max(1, min(model.span / 2, 400)) }
 
     var body: some View {
         HStack(alignment: .top, spacing: 4) {
@@ -156,7 +156,7 @@ struct ProjectTimeline: View {
             }
             // Files (from Finder or Media), or something from the libraries (a transition, a title, a look).
             .onDrop(of: [.fileURL, .plainText], isTargeted: $dropTargeted) { providers, location in
-                let seconds = Double(location.x / width) * max(model.duration, 0.001)
+                let seconds = Double(location.x / width) * max(model.span, 0.001)
                 let index = insertionIndex(at: seconds)
                 // Above the main line: laid over it; on a sound track: beside it; else into it.
                 let over = location.y < clipsTop && location.y >= looksTop && !(hasLooks && location.y < looksTop + looksHeight + 4),
@@ -217,7 +217,7 @@ struct ProjectTimeline: View {
     // MARK: - Drawing
 
     private func track(width: CGFloat) -> some View {
-        let seconds = max(model.duration, 0.001)
+        let seconds = max(model.span, 0.001)
         func x(_ t: Double) -> CGFloat { CGFloat(t / seconds) * width }
         func t(_ x: CGFloat) -> Double { min(max(Double(x / width) * seconds, 0), seconds) }
         let offsets = model.offsets
@@ -475,7 +475,7 @@ struct ProjectTimeline: View {
     }
 
     private func rulerView(width: CGFloat) -> some View {
-        let seconds = max(model.duration, 0.001)
+        let seconds = max(model.span, 0.001)
         let perSecond = width / seconds
         // Down to single frames when zoomed in far.
         let frame = 1 / max(model.frameRate, 1)
@@ -516,7 +516,7 @@ struct ProjectTimeline: View {
     }
 
     private func changed(_ value: DragGesture.Value, width: CGFloat, t: (CGFloat) -> Double, x: (Double) -> CGFloat) {
-        let seconds = max(model.duration, 0.001)
+        let seconds = max(model.span, 0.001)
         let tolerance = Double(8 / width) * seconds
         if grab == nil {
             before = model.project

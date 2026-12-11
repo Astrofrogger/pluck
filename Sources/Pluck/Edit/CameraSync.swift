@@ -2926,7 +2926,8 @@ enum CameraSync {
                 process.executableURL = URL(fileURLWithPath: ffmpeg)
                 // (The Mac's video decoder where it can: a drone's 4K HEVC in a quarter of the processor time, the same picture;
                 // ffmpeg decodes it itself where that can't.)
-                process.arguments = ["-nostdin", "-v", "error", "-hwaccel", "videotoolbox"] + (start > 0 ? ["-ss", String(start)] : []) + ["-i", file.path]
+                // (One filter thread: a picture scaled to 32×18 then reads four times as fast from a small file, as fast from 4K.)
+                process.arguments = ["-nostdin", "-v", "error", "-filter_threads", "1", "-hwaccel", "videotoolbox"] + (start > 0 ? ["-ss", String(start)] : []) + ["-i", file.path]
                     + (length.map { ["-t", String($0)] } ?? []) + ["-an", "-map", "0:v:0", "-fps_mode", "passthrough", "-vf", "scale=32:18,format=gray", "-f", "rawvideo", "-"]
                 let pipe = Pipe()
                 process.standardOutput = pipe
@@ -3003,6 +3004,28 @@ enum CameraSync {
     /// and down, the whole picture and its regions), matched as sound is.
     /// shortcut: only the two synced cameras with the most footage are looked at; add more if a show needs it.
     static func placeByFlashes(_ cameras: inout [SyncCamera], options: Options, unmatched: Set<UUID> = []) async {
+        // In rounds, within the budget: first what it affords (see lightRound for which first), then the clips whose camera's
+        // fine clock now says where to within seconds (a clip of it just placed surely), a short look each. A clip is looked
+        // at once, and once more when its fine clock then says where.
+        var budget = lightBudget, tried: [UUID: Bool] = [:]
+        while budget > 0, !Task.isCancelled, let spent = await lightRound(&cameras, options: options, unmatched: unmatched, budget: budget, tried: &tried) {
+            budget -= spent
+        }
+    }
+
+    /// How much picture placing by light may decode in one sync, in seconds of HD (see `decodeCost`): about an hour.
+    nonisolated(unsafe) static var lightBudget = 3600.0
+
+    /// What decoding `seconds` of a clip's picture costs, in seconds of HD: a smaller picture less (by its pixels, a twentieth
+    /// at least: a proxy or a tiny picture decodes in next to no time), HD and larger as HD (what the budget was set by), a
+    /// clip on a share four times (it's read over the network).
+    static func decodeCost(_ clip: SyncClip, seconds: Double) -> Double {
+        let pixels = Double(clip.width * clip.height)
+        return seconds * (pixels > 0 ? min(1, max(0.05, pixels / 2_073_600)) : 1) * (SoundCopy.isRemote(clip.file) ? 4 : 1)
+    }
+
+    /// One round of `placeByFlashes`: what it spent of the budget, nil when there's nothing more to look at.
+    private static func lightRound(_ cameras: inout [SyncCamera], options: Options, unmatched: Set<UUID>, budget: Double, tried: inout [UUID: Bool]) async -> Double? {
         let step = AudioFeatures.step
         /// The frames a clip's flashes start at, those on their own only (no other within 0.45 s): a strobe's flashes all
         /// look alike, and one period off fits as well.
@@ -3021,60 +3044,110 @@ enum CameraSync {
                 return length(a) > length(b)
             }
             .prefix(2)
-        guard !references.isEmpty else { return }
-        // Only what can be afforded: each clip waiting with where its clock puts it (one without: all of the synced footage), the
-        // reference clips' stretches within half an hour of that (a minute with its camera's fine clock), and no more than about
-        // an hour of picture to decode (a clip on a share counts four times: it's read over the network). More: placed by hand.
-        var waiting: [SyncClip] = [], windows: [ClosedRange<Double>] = [], unclocked = Set<UUID>()
+        guard !references.isEmpty else { return nil }
+        // Each clip waiting with where its clock puts it: the reference clips' stretches as far as it's then looked for (see
+        // byFlashes and byLight; a clip dated by its file alone, half an hour), a minute with its camera's fine clock; one
+        // without a clock: all of the synced footage.
+        /// Not placed, or placed by light to check (looked at again once its camera's fine clock says where).
+        func open(_ clip: SyncClip) -> Bool {
+            clip.hasVideo && !clip.locked && (clip.start == nil || (clip.method == .light || clip.method == .flashes) && clip.confidence < 0.7)
+        }
+        var waiting: [(clip: SyncClip, window: ClosedRange<Double>, exact: Bool, group: String?)] = [], unclocked = Set<UUID>()
         for c in known.indices {
-            for (i, clip) in known[c].clips.enumerated() where clip.start == nil && clip.hasVideo && !clip.locked && decodable(clip) {
+            for (i, clip) in known[c].clips.enumerated() where open(clip) && decodable(clip) {
                 // (Its camera's fine clock says where to within seconds: only the reference clips right there.)
                 let exact = clockPlace(known[c], clip)?.start
-                let reach = exact != nil ? 60.0 : 1800
-                waiting.append(clip)
-                if exact == nil, clockHint(known, c, i, shared: true) == nil { unclocked.insert(clip.id) }
-                // (No clock at all: all the synced footage, if that's affordable; see below for what then places it.)
-                windows.append((exact ?? clockHint(known, c, i, shared: true)).map { ($0 - reach)...($0 + clip.duration + reach) } ?? -Double.infinity...Double.infinity)
+                if let before = tried[clip.id], before || exact == nil { continue }
+                let hint = exact ?? clockHint(known, c, i, shared: true)
+                // (No clock to say where, and its own sound matched nothing here: a place along everything would be a guess,
+                // and costs all of the synced footage.)
+                if hint == nil, unmatched.contains(clip.id) { continue }
+                let reach = exact != nil ? 60.0 : clip.clockFromFile ? 1800 : 600 + clip.duration + 1
+                if hint == nil { unclocked.insert(clip.id) }
+                // (A fine clock (a flight log, a power-on's counter) that doesn't say where yet: one of its clips placed surely
+                // places the others within seconds.)
+                let group = exact != nil || clip.clockWall == nil ? nil : "\(c) \(clip.powerOn.map { "\($0)" } ?? "log")"
+                waiting.append((clip, hint.map { ($0 - reach)...($0 + clip.duration + reach) } ?? -Double.infinity...Double.infinity, exact != nil, group))
             }
         }
-        guard !waiting.isEmpty else { return }
-        // Each reference clip only where a window falls on it (and a second either side).
-        var spans: [(clip: SyncClip, from: Double, length: Double?)] = []
-        for c in references {
-            for clip in known[c].clips {
-                guard let start = clip.start, let end = clip.end, decodable(clip) else { continue }
-                let on = windows.filter { $0.overlaps(start...end) }
-                guard !on.isEmpty else { continue }
-                let lo = max(0, (on.map(\.lowerBound).min()! - start) / (1 + clip.drift) - 1), hi = min(clip.duration, (on.map(\.upperBound).max()! - start) / (1 + clip.drift) + 1)
-                guard hi > lo else { continue }
-                spans.append((clip, lo, lo <= 0 && hi >= clip.duration ? nil : hi - lo))
+        guard !waiting.isEmpty else { return nil }
+        /// Each reference clip only where the chosen clips' windows fall on it (and a second either side): a stretch for each
+        /// run of windows that overlap (two clips far apart on one long take: two short stretches, not all between them).
+        func spans(_ chosen: [Int]) -> [(clip: SyncClip, from: Double, length: Double?)] {
+            var spans: [(clip: SyncClip, from: Double, length: Double?)] = []
+            let windows = chosen.map { waiting[$0].window }.sorted { $0.lowerBound < $1.lowerBound }
+            for c in references {
+                for clip in known[c].clips {
+                    guard let start = clip.start, let end = clip.end, decodable(clip) else { continue }
+                    var runs: [ClosedRange<Double>] = []
+                    for window in windows where window.overlaps(start...end) {
+                        if let last = runs.last, window.lowerBound <= last.upperBound + 2 { runs[runs.count - 1] = last.lowerBound...max(last.upperBound, window.upperBound) } else { runs.append(window) }
+                    }
+                    for run in runs {
+                        let lo = max(0, (run.lowerBound - start) / (1 + clip.drift) - 1), hi = min(clip.duration, (run.upperBound - start) / (1 + clip.drift) + 1)
+                        guard hi > lo else { continue }
+                        spans.append((clip, lo, lo <= 0 && hi >= clip.duration ? nil : hi - lo))
+                    }
+                }
             }
+            return spans
         }
-        let wanted = spans + waiting.map { (clip: $0, from: 0.0, length: Double?.none) }
-        let cost = wanted.reduce(0.0) { $0 + ($1.length ?? $1.clip.duration - $1.from) * (SoundCopy.isRemote($1.clip.file) ? 4 : 1) }
-        guard !spans.isEmpty, cost <= 3600 else { return }
+        // (A clip looked at before was decoded whole then: it's remembered.)
+        func cost(_ chosen: [Int]) -> Double {
+            spans(chosen).reduce(0.0) { $0 + decodeCost($1.clip, seconds: $1.length ?? $1.clip.duration - $1.from) }
+                + chosen.filter { tried[waiting[$0].clip.id] == nil }.reduce(0.0) { $0 + decodeCost(waiting[$1].clip, seconds: waiting[$1].clip.duration) }
+        }
+        // Each that still fits: first those their fine clock places within seconds, then one clip of each fine clock that
+        // doesn't say where yet (the longest that fits: the most light to go by; placed surely, it places the others, looked
+        // at next round; else another of them is), then the narrowest (its clock, none: looked for along everything). The
+        // rest: placed by its camera's fine clock, or by hand.
+        func rank(_ k: Int) -> (Int, Double, String) {
+            let width = waiting[k].window.upperBound - waiting[k].window.lowerBound
+            return waiting[k].exact ? (0, width, waiting[k].clip.path) : waiting[k].group != nil ? (1, -waiting[k].clip.duration, waiting[k].clip.path) : (2, width, waiting[k].clip.path)
+        }
+        var chosen: [Int] = [], spent = 0.0, groups = Set<String>()
+        for k in waiting.indices.sorted(by: { rank($0) < rank($1) }) {
+            if let group = waiting[k].group, groups.contains(group) { continue }
+            let more = cost(chosen + [k])
+            guard more <= budget else { continue }
+            chosen.append(k)
+            spent = more
+            if let group = waiting[k].group { groups.insert(group) }
+        }
+        let decode = spans(chosen)
+        lightTrace?(String(format: "light: %d waiting (%d without a clock: %@), %d looked at, %d reference spans, %.0f of %.0f s to decode",
+                           waiting.count, unclocked.count, waiting.filter { unclocked.contains($0.clip.id) }.map(\.clip.name).joined(separator: " "),
+                           chosen.count, decode.count, spent, budget))
+        guard !chosen.isEmpty else { return nil }
+        for k in chosen { tried[waiting[k].clip.id] = waiting[k].exact }
+        guard !decode.isEmpty else { return spent }
+        let wanted = decode + chosen.map { (clip: waiting[$0].clip, from: 0.0, length: Double?.none) }
+        let began = Date()
+        defer { lightTrace?(String(format: "light: round took %.1f s", Date().timeIntervalSince(began))) }
         let read = await each(wanted, width: options.width) { item in
             Task.isCancelled ? nil : await light(item.clip.file, from: item.from, length: item.length, fps: item.clip.fps, ffmpeg: options.ffmpeg, cache: options.cache)
         }
-        var lightOf: [UUID: (first: Double, luma: [[Float]])] = [:]
-        for (item, found) in zip(wanted, read) { if let found { lightOf[item.clip.id] = found } }
+        var lightOf: [UUID: [(first: Double, luma: [[Float]])]] = [:]
+        for (item, found) in zip(wanted, read) { if let found { lightOf[item.clip.id, default: []].append(found) } }
+        lightTrace?(String(format: "light: decoded in %.1f s", Date().timeIntervalSince(began)))
         var events: [Double] = []
         var placed: [(clip: SyncClip, first: Double, rises: [Float], changes: [[Float]])] = []
         var changeEvents: [(t: Double, up: Bool, frame: Double)] = []
         for c in references {
             for clip in cameras[c].clips where clip.start != nil && decodable(clip) {
-                guard let found = lightOf[clip.id] else { continue }
-                let rises = rises(found.luma[0]), changes = changes(found.luma)
-                placed.append((clip, found.first, rises, changes))
-                for k in alone(rises, fps: clip.fps) {
-                    if let t = clip.time(found.first + Double(k) / clip.fps) { events.append(t) }
-                }
-                for event in lightEvents(changes[0]) {
-                    if let t = clip.time(found.first + Double(event.frame) / clip.fps) { changeEvents.append((t, event.up, 1 / clip.fps)) }
+                for found in lightOf[clip.id] ?? [] {
+                    let rises = rises(found.luma[0]), changes = changes(found.luma)
+                    placed.append((clip, found.first, rises, changes))
+                    for k in alone(rises, fps: clip.fps) {
+                        if let t = clip.time(found.first + Double(k) / clip.fps) { events.append(t) }
+                    }
+                    for event in lightEvents(changes[0]) {
+                        if let t = clip.time(found.first + Double(event.frame) / clip.fps) { changeEvents.append((t, event.up, 1 / clip.fps)) }
+                    }
                 }
             }
         }
-        guard !placed.isEmpty else { return }
+        guard !placed.isEmpty else { return spent }
         let origin = placed.compactMap(\.clip.start).min()!
         let length = Int(((placed.compactMap(\.clip.end).max()! - origin) / step).rounded()) + 1
         var timeline = [Float](repeating: 0, count: length)
@@ -3109,13 +3182,17 @@ enum CameraSync {
             var own = [Float](repeating: 0, count: Int(clip.duration / step) + 1)
             for (k, value) in rises.enumerated() where value > 0 { lay(value, from: Double(k) / clip.fps, frame: 1 / clip.fps, into: &own) }
             let minOverlap = max(own.count / 3, 300)
-            // (What's placed is shorter than a third of the clip: it can't overlap enough anywhere, and its true place may not be among those tried.)
-            guard timeline.count >= minOverlap, let scores = normalizedCorrelation([timeline], [own], minOverlap: minOverlap) else { return nil }
             // Only near where its clock puts it, when that's known (a light show repeats all night).
             // With its camera's fine clock and a clip of it placed surely: within 5 s of there (fewer places to be wrong at).
             let exact = clockPlace(known[c], clip)?.start
             let hint = exact ?? (clip.clockFromFile ? nil : clockHint(cameras, c, i, shared: true))
             let reach = exact != nil ? 5 : 600 + clip.duration
+            // (Only the stretch it could lie on: the same scores there, a long night's timeline not gone through for each clip.)
+            let lo = hint.map { max(0, Int((($0 - reach - origin) / step).rounded(.down))) } ?? 0
+            let hi = hint.map { min(timeline.count, Int((($0 + reach - origin) / step).rounded(.up)) + own.count) } ?? timeline.count
+            // (What's placed is shorter than a third of the clip: it can't overlap enough anywhere, and its true place may not be among those tried.)
+            guard hi - lo >= minOverlap, let found = normalizedCorrelation([Array(timeline[lo..<hi])], [own], minOverlap: minOverlap) else { return nil }
+            let scores = (firstLag: found.firstLag + lo, values: found.values)
             let allowed = scores.values.indices.filter { k in
                 hint.map { abs(origin + Double(k + scores.firstLag) * step - $0) < reach } ?? true
             }
@@ -3227,21 +3304,22 @@ enum CameraSync {
         }
 
         for c in cameras.indices {
-            for i in cameras[c].clips.indices where cameras[c].clips[i].start == nil && cameras[c].clips[i].hasVideo && !cameras[c].clips[i].locked {
+            for i in cameras[c].clips.indices where open(cameras[c].clips[i]) {
                 let clip = cameras[c].clips[i]
-                guard decodable(clip), let found = lightOf[clip.id] else { continue }
+                guard decodable(clip), let found = lightOf[clip.id]?.first else { continue }
                 var result = byFlashes(c, i, clip, rises(found.luma[0])).map { (start: $0.start, confidence: $0.confidence, method: SyncClip.Method.flashes) }
                 if (result?.confidence ?? 0) < 0.7, let light = byLight(c, i, clip, changes(found.luma)) {
                     // (Its flashes and its changes of light are the same light: two places, neither.)
                     if let flash = result, abs(flash.start - light.start) > 1.5 / clip.fps { result = nil }
                     else if light.confidence > result?.confidence ?? 0 { result = (light.start, light.confidence, .light) }
                 }
-                guard let result else { continue }
+                guard let result, result.confidence > clip.confidence else { continue }
                 cameras[c].clips[i].start = result.start
                 cameras[c].clips[i].method = result.method
                 cameras[c].clips[i].confidence = result.confidence
             }
         }
+        return spent
     }
 }
 

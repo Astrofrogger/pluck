@@ -197,6 +197,100 @@ extension PhotoSelfTest {
 
         // 7. Light changes: a camera with sound filmed a show; drones (no sound) filmed parts of it.
         await lightShow(ffmpeg: ffmpeg, ffprobe: ffprobe)
+        await lightBudget(ffmpeg: ffmpeg, ffprobe: ffprobe)
+    }
+
+    /// A long show (over an hour from one camera with sound) and a drone with flight logs: more picture than the budget for
+    /// light affords. It used to be all or nothing (nothing then: no drone clip placed at all in a large project); now the
+    /// clips it affords are looked at (of a fine clock none of whose clips is placed yet, first its longest), one placed surely
+    /// places the rest by the drone's clock, and what's left of the budget looks at those within seconds of there.
+    @MainActor static func lightBudget(ffmpeg: String, ffprobe: String) async {
+        let fm = FileManager.default
+        let base = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("SyncDrone2b-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: base) }
+        struct Mix { var state: UInt64; mutating func next() -> Double { state = state &* 6364136223846793005 &+ 1442695040888963407; return Double(state >> 11) / Double(1 << 53) } }
+        // Cues every 1–4 s (the stage lights through a set), as in the large project.
+        var mix = Mix(state: 5), cues: [(t: Double, level: Double)] = [], at = 0.0
+        while at < 4700 { cues.append((at, 0.1 + 0.9 * mix.next())); at += 1 + 3 * mix.next() }
+        func level(_ t: Double) -> Double {
+            var lo = 0, hi = cues.count
+            while lo < hi { let mid = (lo + hi) / 2; if cues[mid].t <= t { lo = mid + 1 } else { hi = mid } }
+            return lo == 0 ? 0.3 : cues[lo - 1].level
+        }
+        let iso = ISO8601DateFormatter(), stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.timeZone = TimeZone(identifier: "UTC")
+        stamp.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        let t0 = 1_768_035_604.0, zone = 7200.0, late = 0.8
+        func make(_ path: String, from: Double, length: Double, fps: Double, ground: Bool) -> Bool {
+            let file = base.appendingPathComponent(path), raw = file.deletingPathExtension().appendingPathExtension("gray")
+            try? fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var noise = Mix(state: UInt64(from * 1000) &+ 3)
+            var bytes = [UInt8](repeating: 0, count: 576 * Int(length * fps))
+            for k in 0..<Int(length * fps) {
+                let time = from + Double(k) / fps, light = level(time), walker = Int((time * 4).truncatingRemainder(dividingBy: 32))
+                for y in 0..<18 {
+                    for x in 0..<32 {
+                        var value = ground ? 30 + 170 * light : (x < 16 ? 20 + 120 * light : 25 + 35 * light) + 25 * sin(time / 7) + Double(y)
+                        if ground, abs(x - walker) < 3, y > 6, y < 15 { value = 220 }
+                        bytes[k * 576 + y * 32 + x] = UInt8(max(0, min(255, value + 4 * (noise.next() - 0.5))))
+                    }
+                }
+            }
+            guard fm.createFile(atPath: raw.path, contents: Data(bytes)) else { return false }
+            defer { try? fm.removeItem(at: raw) }
+            // (The drone as DJI's: its date local time written as UTC, to the second; its flight log to the ms, 0.8 s off.)
+            let created = ground ? t0 : (t0 + from + zone + late).rounded(.down)
+            var arguments = ["-nostdin", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "32x18", "-r", String(fps), "-i", raw.path]
+            if ground { arguments += ["-f", "lavfi", "-i", "anoisesrc=d=\(length):c=pink:a=0.3:seed=7", "-c:a", "pcm_s16le", "-shortest"] }
+            arguments += ["-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p", "-metadata", "creation_time=" + iso.string(from: Date(timeIntervalSince1970: created)), file.path]
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: ffmpeg)
+            process.arguments = arguments
+            process.standardError = FileHandle.nullDevice
+            guard (try? process.run()) != nil else { return false }
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return false }
+            if !ground {
+                // (The file's own date the true end, kept when copied: the date's two hours come off by it.)
+                try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: t0 + from + length)], ofItemAtPath: file.path)
+                let log = "1\n00:00:00,000 --> 00:00:00,033\n<font size=\"28\">FrameCnt: 1, DiffTime: 33ms\n\(stamp.string(from: Date(timeIntervalSince1970: t0 + from + zone + late)))\n[iso: 100]</font>\n\n"
+                try? log.write(to: file.deletingPathExtension().appendingPathExtension("SRT"), atomically: true, encoding: .utf8)
+            }
+            return true
+        }
+        let flights = [("DJI_0001.MP4", 700.37), ("DJI_0002.MP4", 2305.12), ("DJI_0003.MP4", 3901.64)]
+        var made = make("Long/Cam/A001.mov", from: 0, length: 4700, fps: 25, ground: true)
+        for (name, from) in flights { made = made && make("Long/Fly/\(name)", from: from, length: 80, fps: 30, ground: false) }
+        guard made else { return check("sync drone 2: long show made", false) }
+        let found = CameraSync.files(in: [base.appendingPathComponent("Long", isDirectory: true)])
+        var given = CameraSync.group(found.compactMap { CameraSync.probe($0.file, root: $0.root, ffprobe: ffprobe) })
+        for c in given.indices { for i in given[c].clips.indices { given[c].clips[i].slateChecked = true } }
+        let lines = Lines()
+        CameraSync.lightTrace = { lines.add($0) }
+        let budget = CameraSync.lightBudget
+        defer { CameraSync.lightTrace = nil; CameraSync.lightBudget = budget }
+        func said(_ cameras: [SyncCamera]) -> String {
+            cameras.flatMap(\.clips).map { "\($0.name) \($0.start.map { String(format: "%.3f", $0) } ?? "-") \($0.method?.rawValue ?? "-") \(String(format: "%.2f", $0.confidence))" }.joined(separator: ", ")
+        }
+        func drone(_ cameras: [SyncCamera]) -> [SyncClip] { flights.compactMap { f in cameras.flatMap(\.clips).first { $0.name == f.0 } } }
+        func inPlace(_ cameras: [SyncCamera]) -> Bool { zip(flights, drone(cameras)).allSatisfy { f, clip in clip.start.map { abs($0 - f.1) <= 0.04 } ?? false } }
+        // (32×18 pictures: a twentieth of HD each. A drone clip with the stretch of the show its clock reaches costs about 76 s
+        // of HD, all three about 228 s; the other two within a minute of their fine clock's place about 14 s each.)
+        CameraSync.lightBudget = 80
+        let tight = await CameraSync.sync(given, options: .init(ffmpeg: ffmpeg))
+        for line in lines.take() { note("sync drone 2: budget 80: \(line)") }
+        note("sync drone 2: budget 80: \(said(tight))")
+        let byLight: Set<SyncClip.Method> = [.light, .flashes]
+        let lit = drone(tight).filter { $0.method.map(byLight.contains) == true && $0.quality == .good }
+        check("sync drone 2: more picture than the budget affords: the clip it affords placed surely by its light, the rest by the drone's clock, to check, all in place",
+              inPlace(tight) && lit.count == 1 && drone(tight).filter { $0.method == .clock && $0.quality == .fair }.count == 2, said(tight))
+        CameraSync.lightBudget = 110
+        let more = await CameraSync.sync(given, options: .init(ffmpeg: ffmpeg))
+        for line in lines.take() { note("sync drone 2: budget 110: \(line)") }
+        note("sync drone 2: budget 110: \(said(more))")
+        check("sync drone 2: …with enough for a short look each within seconds of where the drone's clock puts them: all sure by their light, in place",
+              inPlace(more) && drone(more).allSatisfy { $0.method.map(byLight.contains) == true && $0.quality == .good }, said(more))
     }
 
     /// A show of 240 s: its own cues, a cue list (40 s) played twice, a 3.3 s light loop, a strobe. A busy show: up and down by

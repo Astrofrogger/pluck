@@ -483,6 +483,8 @@ final class ProjectModel {
     @ObservationIgnored private var driveObservers: [Any] = []
 
     var duration: Double { project.duration }
+    /// What the timeline is drawn across: the main line, or further where the tracks reach (a project of only tracks, as Sync Cameras makes).
+    var span: Double { max(duration, (project.tracks ?? []).flatMap(\.items).map { ($0.at ?? 0) + $0.length }.max() ?? 0) }
     var frame: Double { 1 / max(frameRate, 1) }
     var canUndo: Bool { !history.isEmpty }
     var canRedo: Bool { !future.isEmpty }

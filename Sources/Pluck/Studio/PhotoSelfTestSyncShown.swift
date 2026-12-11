@@ -11,6 +11,14 @@ extension PhotoSelfTest {
             return check("sync shown: ffmpeg", false, "no ffmpeg")
         }
         syncRatesTest()
+        // The viewer plays a late-hearing camera's sound at its own place (start - soundShift), its picture at start.
+        var late = SyncClip(path: "/x/D001.mov", duration: 20, fps: 25, hasAudio: true, hasVideo: true)
+        late.start = 50
+        late.soundShift = 0.1
+        let plain = { var c = late; c.soundShift = nil; return c }()
+        check("sync shown: a late-hearing camera's sound is read 0.1 s further in than its picture",
+              abs(SyncTransport.local(late, at: 60).seconds - 10) < 1e-6 && abs(SyncTransport.soundTime(late, at: 60).seconds - 10.1) < 1e-6
+              && abs(SyncTransport.soundTime(plain, at: 60).seconds - 10) < 1e-6)
         // Parsing and drop frame.
         check("sync shown: timecode text parsed (: ; . and spaces), letters refused",
               CameraSync.parseTimecode("10:00:51:03") == [10, 0, 51, 3] && CameraSync.parseTimecode("01:00:00;02") == [1, 0, 0, 2]

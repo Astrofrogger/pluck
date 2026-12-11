@@ -7,6 +7,14 @@ import SwiftUI
 extension WhatsNew {
     static var studioReleases: [Release] {
         [
+            Release(version: "4.1.1", items: [
+                Item(symbol: "checklist", title: String(localized: "Check a sync in seconds"),
+                     detail: String(localized: "Step through the clips to check, see each one's sound against the recorder, and confirm or move it with a key.")),
+                Item(symbol: "airplane", title: String(localized: "Drones and sound delay"),
+                     detail: String(localized: "Drone clips are placed by the light they share with the other cameras, and far cameras are moved so the pictures line up.")),
+                Item(symbol: "arrow.up.forward.app", title: String(localized: "Send to DaVinci your way"),
+                     detail: String(localized: "Choose the timeline name, its bin and where the rushes go. Or edit the sure clips in Pluck while the rest still syncs.")),
+            ]),
             Release(version: "4.1.0", items: [
                 Item(symbol: "cube", title: String(localized: "LUTs"),
                      detail: String(localized: "A new page to build LUTs from your grade and film looks, for DaVinci Wide Gamut or Rec.709, from log footage.")),

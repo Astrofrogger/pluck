@@ -61398,6 +61398,180 @@
         }
       }
     },
+    "By its clock" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nach ihrer Uhr"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Por su reloj"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Par son horloge"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dal suo orologio"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "カメラの時計で"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "카메라 시계로"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Op zijn klok"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pelo relógio"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按机内时钟"
+          }
+        }
+      }
+    },
+    "By its clock, from %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nach ihrer Uhr, ab %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Por su reloj, desde %@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Par son horloge, depuis %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dal suo orologio, da %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "カメラの時計で（%@ から）"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "카메라 시계로 (%@ 기준)"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Op zijn klok, vanaf %@"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pelo relógio, a partir de %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按机内时钟，以 %@ 为准"
+          }
+        }
+      }
+    },
+    "By light changes" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Per Lichtwechsel"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Por cambios de luz"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Par changements de lumière"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dai cambi di luce"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "光の変化で"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "빛 변화로"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Op lichtwisselingen"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Por mudanças de luz"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按光线变化"
+          }
+        }
+      }
+    },
     "By light flashes" : {
       "localizations" : {
         "de" : {
@@ -67220,6 +67394,64 @@
         }
       }
     },
+    "Check a sync in seconds" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sync in Sekunden prüfen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revisa una sincronización en segundos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vérifiez une synchro en quelques secondes"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controlla una sincronizzazione in pochi secondi"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "同期を数秒で確認"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "몇 초 만에 동기화 확인"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Een sync in seconden nakijken"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Confira uma sincronização em segundos"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "几秒钟检查同步"
+          }
+        }
+      }
+    },
     "Check again" : {
       "localizations" : {
         "de" : {
@@ -71579,6 +71811,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "选择项目文件夹。审阅将存入其中的“%@”。"
+          }
+        }
+      }
+    },
+    "Choose the timeline name, its bin and where the rushes go. Or edit the sure clips in Pluck while the rest still syncs." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wähle den Timeline-Namen, ihren Bin und wohin die Rushes kommen. Oder schneide die sicheren Clips in Pluck, während der Rest noch synchronisiert."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elige el nombre de la línea de tiempo, su bin y adónde van los brutos. O edita los clips seguros en Pluck mientras el resto se sincroniza."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choisissez le nom de la timeline, son chutier et l'emplacement des rushes. Ou montez les clips sûrs dans Pluck pendant que le reste se synchronise."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scegli il nome della timeline, il suo bin e dove vanno i girati. Oppure monta le clip sicure in Pluck mentre il resto si sincronizza."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "タイムラインの名前、置くビン、素材の行き先を選べます。残りを同期している間に、確実なクリップをPluckで編集することもできます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "타임라인 이름, 빈, 원본 소스 위치를 고르세요. 나머지가 동기화되는 동안 확실한 클립을 Pluck에서 편집할 수도 있습니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kies de naam van de tijdlijn, de bin en waar de rushes komen. Of monteer de zekere clips in Pluck terwijl de rest nog synct."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escolha o nome da timeline, o bin e para onde vão os brutos. Ou edite os clipes certos no Pluck enquanto o resto sincroniza."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择时间线名称、所在素材箱以及素材的去向。或者在其余部分同步时，先在 Pluck 中剪辑确定的片段。"
           }
         }
       }
@@ -107450,6 +107740,7 @@
       }
     },
     "Drag to move the playhead" : {
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -108257,6 +108548,122 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "磁盘"
+          }
+        }
+      }
+    },
+    "Drone clips are placed by the light they share with the other cameras, and far cameras are moved so the pictures line up." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drohnenclips werden anhand des Lichts platziert, das sie mit den anderen Kameras teilen, und entfernte Kameras werden verschoben, damit die Bilder übereinstimmen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los clips de dron se colocan por la luz que comparten con las otras cámaras, y las cámaras lejanas se desplazan para que las imágenes coincidan."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les clips de drone sont placés grâce à la lumière qu'ils partagent avec les autres caméras, et les caméras éloignées sont décalées pour que les images s'alignent."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le clip del drone vengono posizionate in base alla luce che condividono con le altre camere, e le camere lontane vengono spostate perché le immagini coincidano."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ドローンのクリップは他のカメラと共通の光で配置され、離れたカメラは映像が揃うようにずらされます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "드론 클립은 다른 카메라와 함께 담긴 빛으로 배치되고, 멀리 있는 카메라는 화면이 맞도록 옮겨집니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Droneclips worden geplaatst op het licht dat ze met de andere camera's delen, en verre camera's worden verschoven zodat de beelden gelijk lopen."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Os clipes de drone são posicionados pela luz que compartilham com as outras câmeras, e câmeras distantes são deslocadas para que as imagens coincidam."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无人机片段根据与其他机位共有的灯光放置，远处的机位会被移动，让画面对齐。"
+          }
+        }
+      }
+    },
+    "Drones and sound delay" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drohnen und Schallverzögerung"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drones y retardo del sonido"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drones et retard du son"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Droni e ritardo del suono"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ドローンと音の遅れ"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "드론과 소리 지연"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drones en geluidsvertraging"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drones e atraso do som"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无人机与声音延迟"
           }
         }
       }
@@ -201881,6 +202288,122 @@
         }
       }
     },
+    "No sound or timecode: place it by hand" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein Ton, kein Timecode: von Hand platzieren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sin sonido ni código de tiempo: colócalo a mano"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ni son ni timecode : placez-le à la main"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Niente audio né timecode: posizionala a mano"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音もタイムコードもありません：手動で配置してください"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "소리도 타임코드도 없습니다: 직접 배치하세요"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geen geluid of timecode: zet hem met de hand"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sem som nem timecode: posicione à mão"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有声音也没有时间码：请手动放置"
+          }
+        }
+      }
+    },
+    "No sound or timecode: place one clip of this camera by hand and the others follow" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein Ton, kein Timecode: Einen Clip dieser Kamera von Hand platzieren, die anderen folgen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sin sonido ni código de tiempo: coloca a mano un clip de esta cámara y los demás lo siguen"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ni son ni timecode : placez à la main un clip de cette caméra, les autres suivent"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Niente audio né timecode: posiziona a mano una clip di questa camera e le altre seguono"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音もタイムコードもありません：このカメラのクリップを1つ手動で配置すると、ほかも合わせて配置されます"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "소리도 타임코드도 없습니다: 이 카메라의 클립 하나를 직접 배치하면 나머지가 따라옵니다"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geen geluid of timecode: zet één clip van deze camera met de hand en de andere volgen"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sem som nem timecode: posicione à mão um clipe desta câmera e os outros acompanham"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有声音也没有时间码：手动放好这台摄像机的一个片段，其余片段会随之就位"
+          }
+        }
+      }
+    },
     "No sound to compare with" : {
       "localizations" : {
         "de" : {
@@ -239971,6 +240494,65 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Pluck 无权保存到“%@”。请在设置中选择其他下载文件夹。"
+          }
+        }
+      }
+    },
+    "Pluck isn’t sure of this place: check it against another angle, nudge if needed" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck ist sich dieses Platzes nicht sicher: mit einem anderen Winkel vergleichen, bei Bedarf verschieben"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck no está seguro de esta posición: compárala con otro ángulo y ajústala si hace falta"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck n’est pas sûr de cette place : comparez avec un autre angle, décalez si besoin"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck non è sicuro di questa posizione: confrontala con un’altra angolazione, spostala se serve"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluckはこの位置に確信がありません。別のアングルと見比べ、必要なら微調整してください"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck이 이 위치를 확신하지 못합니다. 다른 앵글과 비교하고 필요하면 조금 옮기세요"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck is niet zeker van deze plaats: vergelijk met een andere hoek, verschuif indien nodig"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Pluck não tem certeza desta posição: compare com outro ângulo e ajuste se preciso"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck 不确定这个位置：请对照另一个机位检查，需要时微调"
           }
         }
       }
@@ -279999,6 +280581,64 @@
         }
       }
     },
+    "Send to DaVinci your way" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nach DaVinci senden, wie du willst"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envía a DaVinci a tu manera"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoyez vers DaVinci à votre façon"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invia a DaVinci a modo tuo"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinciへ思い通りに送る"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "원하는 방식으로 DaVinci에 보내기"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Naar DaVinci zoals jij wilt"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envie ao DaVinci do seu jeito"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按你的方式发送到 DaVinci"
+          }
+        }
+      }
+    },
     "Send to Phone" : {
       "localizations" : {
         "de" : {
@@ -297795,6 +298435,64 @@
         }
       }
     },
+    "Sound delay corrected: %lld ms (%lld m)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schallverzögerung korrigiert: %lld ms (%lld m)"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retardo del sonido corregido: %lld ms (%lld m)"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retard du son corrigé : %lld ms (%lld m)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ritardo del suono corretto: %lld ms (%lld m)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音の遅れを補正: %lld ms（%lld m）"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "소리 지연 보정됨: %lld ms (%lld m)"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geluidsvertraging gecorrigeerd: %lld ms (%lld m)"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Atraso do som corrigido: %lld ms (%lld m)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已校正声音延迟：%lld 毫秒（%lld 米）"
+          }
+        }
+      }
+    },
     "Sound drops out" : {
       "localizations" : {
         "de" : {
@@ -297970,6 +298668,7 @@
       }
     },
     "Sound: Angle" : {
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -303200,6 +303899,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "分轨与卡拉 OK"
+          }
+        }
+      }
+    },
+    "Step through the clips to check, see each one's sound against the recorder, and confirm or move it with a key." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gehe die zu prüfenden Clips durch, sieh den Ton jedes Clips neben dem Recorder und bestätige oder verschiebe ihn mit einer Taste."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recorre los clips por revisar, ve el sonido de cada uno frente a la grabadora y confírmalo o muévelo con una tecla."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parcourez les clips à vérifier, voyez le son de chacun face à l'enregistreur, et confirmez-le ou déplacez-le d'une touche."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scorri le clip da controllare, guarda l'audio di ciascuna accanto al registratore e confermala o spostala con un tasto."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "確認するクリップを順に見て、各クリップの音声をレコーダーと比べ、キー1つで確定または移動できます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "확인할 클립을 하나씩 넘기며 각 클립의 소리를 레코더와 비교하고, 키 하나로 확정하거나 옮기세요."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Loop de na te kijken clips door, zie het geluid van elke clip naast de recorder en bevestig of verschuif hem met één toets."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Percorra os clipes a conferir, veja o som de cada um junto ao gravador e confirme ou mova com uma tecla."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "逐个查看待检查的片段，对照录音机看每个片段的声音，按一个键即可确认或移动。"
           }
         }
       }
@@ -316001,6 +316758,7 @@
       }
     },
     "The Angle Shown" : {
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -331821,6 +332579,7 @@
       }
     },
     "The sound heard while playing" : {
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -338491,6 +339250,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此相机无法从 Mac 控制拍摄。请使用厂商的应用并监视其保存的文件夹。"
+          }
+        }
+      }
+    },
+    "This camera heard the sound late (far from the stage): its picture is moved to line up with the other cameras" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Kamera hat den Ton verspätet gehört (weit von der Bühne entfernt): Ihr Bild wird verschoben, damit es zu den anderen Kameras passt"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta cámara oyó el sonido con retraso (lejos del escenario): su imagen se desplaza para alinearse con las demás cámaras"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cette caméra a entendu le son en retard (loin de la scène) : son image est décalée pour s’aligner sur les autres caméras"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Questa videocamera ha sentito il suono in ritardo (lontana dal palco): la sua immagine viene spostata per allinearsi alle altre videocamere"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このカメラはステージから遠く、音が遅れて届きました。映像をほかのカメラに合わせて移動しています"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 카메라는 무대에서 멀어 소리를 늦게 들었습니다. 다른 카메라와 맞도록 영상을 옮겼습니다"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deze camera hoorde het geluid te laat (ver van het podium): het beeld is verschoven zodat het gelijkloopt met de andere camera’s"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta câmera ouviu o som atrasado (longe do palco): a imagem foi movida para se alinhar às outras câmeras"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台摄像机离舞台较远，声音传到较晚：已移动其画面，与其他摄像机对齐"
           }
         }
       }
@@ -378817,6 +379634,7 @@
       }
     },
     "clip %lld of %lld · matched by sound" : {
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -389109,470 +389927,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "● 在线 · 中继"
-          }
-        }
-      }
-    },
-    "By its clock" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nach ihrer Uhr"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Por su reloj"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Par son horloge"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dal suo orologio"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "カメラの時計で"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "카메라 시계로"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Op zijn klok"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pelo relógio"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "按机内时钟"
-          }
-        }
-      }
-    },
-    "By its clock, from %@" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nach ihrer Uhr, ab %@"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Por su reloj, desde %@"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Par son horloge, depuis %@"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dal suo orologio, da %@"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "カメラの時計で（%@ から）"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "카메라 시계로 (%@ 기준)"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Op zijn klok, vanaf %@"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pelo relógio, a partir de %@"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "按机内时钟，以 %@ 为准"
-          }
-        }
-      }
-    },
-    "Pluck isn’t sure of this place: check it against another angle, nudge if needed" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pluck ist sich dieses Platzes nicht sicher: mit einem anderen Winkel vergleichen, bei Bedarf verschieben"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pluck no está seguro de esta posición: compárala con otro ángulo y ajústala si hace falta"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pluck n’est pas sûr de cette place : comparez avec un autre angle, décalez si besoin"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pluck non è sicuro di questa posizione: confrontala con un’altra angolazione, spostala se serve"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pluckはこの位置に確信がありません。別のアングルと見比べ、必要なら微調整してください"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pluck이 이 위치를 확신하지 못합니다. 다른 앵글과 비교하고 필요하면 조금 옮기세요"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pluck is niet zeker van deze plaats: vergelijk met een andere hoek, verschuif indien nodig"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O Pluck não tem certeza desta posição: compare com outro ângulo e ajuste se preciso"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pluck 不确定这个位置：请对照另一个机位检查，需要时微调"
-          }
-        }
-      }
-    },
-    "No sound or timecode: place one clip of this camera by hand and the others follow" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Kein Ton, kein Timecode: Einen Clip dieser Kamera von Hand platzieren, die anderen folgen"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sin sonido ni código de tiempo: coloca a mano un clip de esta cámara y los demás lo siguen"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ni son ni timecode : placez à la main un clip de cette caméra, les autres suivent"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Niente audio né timecode: posiziona a mano una clip di questa camera e le altre seguono"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "音もタイムコードもありません：このカメラのクリップを1つ手動で配置すると、ほかも合わせて配置されます"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "소리도 타임코드도 없습니다: 이 카메라의 클립 하나를 직접 배치하면 나머지가 따라옵니다"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Geen geluid of timecode: zet één clip van deze camera met de hand en de andere volgen"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sem som nem timecode: posicione à mão um clipe desta câmera e os outros acompanham"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "没有声音也没有时间码：手动放好这台摄像机的一个片段，其余片段会随之就位"
-          }
-        }
-      }
-    },
-    "No sound or timecode: place it by hand" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Kein Ton, kein Timecode: von Hand platzieren"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sin sonido ni código de tiempo: colócalo a mano"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ni son ni timecode : placez-le à la main"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Niente audio né timecode: posizionala a mano"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "音もタイムコードもありません：手動で配置してください"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "소리도 타임코드도 없습니다: 직접 배치하세요"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Geen geluid of timecode: zet hem met de hand"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sem som nem timecode: posicione à mão"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "没有声音也没有时间码：请手动放置"
-          }
-        }
-      }
-    },
-    "By light changes" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Per Lichtwechsel"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Por cambios de luz"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Par changements de lumière"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dai cambi di luce"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "光の変化で"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "빛 변화로"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Op lichtwisselingen"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Por mudanças de luz"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "按光线变化"
-          }
-        }
-      }
-    },
-    "Sound delay corrected: %lld ms (%lld m)" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Schallverzögerung korrigiert: %lld ms (%lld m)"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Retardo del sonido corregido: %lld ms (%lld m)"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Retard du son corrigé : %lld ms (%lld m)"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ritardo del suono corretto: %lld ms (%lld m)"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "音の遅れを補正: %lld ms（%lld m）"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "소리 지연 보정됨: %lld ms (%lld m)"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Geluidsvertraging gecorrigeerd: %lld ms (%lld m)"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Atraso do som corrigido: %lld ms (%lld m)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已校正声音延迟：%lld 毫秒（%lld 米）"
-          }
-        }
-      }
-    },
-    "This camera heard the sound late (far from the stage): its picture is moved to line up with the other cameras" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Diese Kamera hat den Ton verspätet gehört (weit von der Bühne entfernt): Ihr Bild wird verschoben, damit es zu den anderen Kameras passt"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Esta cámara oyó el sonido con retraso (lejos del escenario): su imagen se desplaza para alinearse con las demás cámaras"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cette caméra a entendu le son en retard (loin de la scène) : son image est décalée pour s’aligner sur les autres caméras"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Questa videocamera ha sentito il suono in ritardo (lontana dal palco): la sua immagine viene spostata per allinearsi alle altre videocamere"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このカメラはステージから遠く、音が遅れて届きました。映像をほかのカメラに合わせて移動しています"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 카메라는 무대에서 멀어 소리를 늦게 들었습니다. 다른 카메라와 맞도록 영상을 옮겼습니다"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Deze camera hoorde het geluid te laat (ver van het podium): het beeld is verschoven zodat het gelijkloopt met de andere camera’s"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Esta câmera ouviu o som atrasado (longe do palco): a imagem foi movida para se alinhar às outras câmeras"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这台摄像机离舞台较远，声音传到较晚：已移动其画面，与其他摄像机对齐"
           }
         }
       }
