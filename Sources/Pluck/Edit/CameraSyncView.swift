@@ -241,7 +241,9 @@ final class CameraSyncModel {
 
     /// The placed clips a sync leaves where they are: all but `only`, or all but the fresh ones (none: a full sync).
     static func held(_ clips: [SyncClip], only: UUID?, fresh: Set<UUID>) -> Set<UUID> {
-        let keep: (SyncClip) -> Bool = only != nil ? { $0.id != only } : { !fresh.isEmpty && !fresh.contains($0.id) }
+        // (A clip without sound held by hand, a drone's: nothing but the places the others have ties a new sync to it. They stay.)
+        let tied = clips.contains { $0.locked && $0.start != nil && !$0.hasAudio }
+        let keep: (SyncClip) -> Bool = only != nil ? { $0.id != only } : { tied || (!fresh.isEmpty && !fresh.contains($0.id)) }
         // (Only sure places are held: an unsure one isn't something to match the new cards against.)
         return Set(clips.filter { $0.start != nil && !$0.locked && $0.quality == .good && keep($0) }.map(\.id))
     }
@@ -799,6 +801,7 @@ struct CameraSyncView: View {
         case .slate: Text("By timecode slate")
         case .flashes: Text("By light flashes")
         case .manual: Text("Set by hand")
+        case .clock: clip.clockFrom.map { Text("By its clock, from \($0)") } ?? Text("By its clock")
         case nil: clip.rough != nil ? Text("Rough: from clock time") : Text("Not synced")
         }
     }
@@ -819,6 +822,7 @@ struct CameraSyncView: View {
         case .slate: "textformat.123"
         case .flashes: "bolt"
         case .manual: "hand.point.up"
+        case .clock: "stopwatch"
         case nil: clip.rough != nil ? "clock.badge.questionmark" : nil
         }
     }
@@ -919,6 +923,11 @@ private struct SyncClipInspector: View {
                 }
                 if let off = clip.slateOff {
                     StudioChip(text: Text("Slate doesn't match: \(off) frames"), symbol: "exclamationmark.triangle", colour: Design.Studio.bad, tinted: true)
+                }
+                // (A place Pluck isn't sure of says so in words, as the lanes' legend does: not only a colour and a number.)
+                if clip.start != nil, clip.quality == .fair || clip.quality == .poor {
+                    StudioChip(text: Text("Check"), symbol: "exclamationmark.triangle", colour: CameraSyncView.colour(clip.quality), tinted: true)
+                        .help("Pluck isn’t sure of this place: check it against another angle, nudge if needed")
                 }
                 if clip.start != nil {
                     StudioChip(text: Text(clip.confidence, format: .percent.precision(.fractionLength(0))),
