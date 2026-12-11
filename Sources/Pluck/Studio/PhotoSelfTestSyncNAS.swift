@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 extension PhotoSelfTest {
     /// A real project on a network share (what's dropped in ~/.pluck-test/syncnas.txt, one folder or file per line; only read):
@@ -58,8 +59,13 @@ extension PhotoSelfTest {
         note("sync nas: left out: " + model.proxiesLeftOut.map(\.clip.name).joined(separator: ", "))
         if let problem = model.problem { note("sync nas: after reading: \(problem)") }
         if lines.contains("?") { return }
+        // (How each exact match came out, beside the result: -PluckSyncTrace YES.)
+        let traced = OSAllocatedUnfairLock(initialState: [String]())
+        if UserDefaults.standard.bool(forKey: "PluckSyncTrace") { CameraSync.trace = { line in traced.withLock { $0.append(line) } } }
+        defer { CameraSync.trace = nil }
         model.sync()
         let first = await wait()
+        for line in traced.withLock({ $0 }) { note("sync nas: trace: \(line)") }
         note(String(format: "sync nas: first sync %.0f s (%@)", first.total, first.stages))
         let fresh = places()
         for row in fresh { note("sync nas: first sync: \(row)") }

@@ -151,18 +151,40 @@ enum LTC {
 
     /// The LTC in a clip, if a channel holds it (up to eight channels listened to). The reading is the timecode at the clip's
     /// first frame (its sound's start less `audioOffset`).
-    static func find(in file: URL, layout: [Int], fps: Double, audioOffset: Double, ffmpeg: String) async -> Found? {
-        var listened = 0
+    /// A channel silent at the start (the timecode box plugged in once rolling) is listened to further on too, at most five
+    /// more reads a clip, all its channels together (`duration`, when known); one with sound at the start is sound, not LTC.
+    static func find(in file: URL, layout: [Int], fps: Double, audioOffset: Double, ffmpeg: String, duration: Double = 0) async -> Found? {
+        var listened = 0, further = 5
+        let later = Array(Set([listen, 30, 120, duration / 2, duration - listen - 1].filter { $0 >= listen && $0 + listen <= duration })).sorted()
         for (stream, count) in layout.enumerated() {
             for channel in 0..<count {
                 guard listened < 8 else { return nil }
                 listened += 1
-                guard let samples = try? await AudioFeatures.samples(of: file, ffmpeg: ffmpeg, duration: listen, rate: rate, map: Self.channel(stream, channel)),
-                      var reading = decode(samples, rate: rate, fps: fps) else { continue }
+                guard let samples = try? await AudioFeatures.samples(of: file, ffmpeg: ffmpeg, duration: listen, rate: rate, map: Self.channel(stream, channel)) else { continue }
+                var found = decode(samples, rate: rate, fps: fps)
+                if found == nil, silent(samples) {
+                    for at in later where further > 0 {
+                        further -= 1
+                        guard let more = try? await AudioFeatures.samples(of: file, ffmpeg: ffmpeg, from: at, duration: listen, rate: rate, map: Self.channel(stream, channel)),
+                              var reading = decode(more, rate: rate, fps: fps) else { continue }
+                        // (Read from `at`: the timecode at the first sample is that much earlier.)
+                        reading.seconds -= at
+                        if reading.seconds < 0 { reading.seconds += 86400 }
+                        found = reading
+                        break
+                    }
+                }
+                guard var reading = found else { continue }
                 reading.seconds -= audioOffset
                 return Found(reading: reading, stream: stream, channel: channel, soundMap: others(layout, stream: stream, channel: channel))
             }
         }
         return nil
+    }
+
+    /// Nothing on a channel but a little noise (under -40 dB nearly all the time): no sound, no timecode yet.
+    static func silent(_ samples: [Float]) -> Bool {
+        guard !samples.isEmpty else { return false }
+        return samples.filter { abs($0) > 0.01 }.count < samples.count / 100
     }
 }

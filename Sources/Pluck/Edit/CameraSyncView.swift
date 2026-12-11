@@ -224,7 +224,9 @@ final class CameraSyncModel {
             var problems: [String] = []
             if missed > 0 { problems.append(String(localized: "Not synced: \(missed). Nudge them into place, or check they’re from this event.")) }
             // (Why, for the first few.)
-            for clip in result.flatMap(\.clips).filter({ $0.missed != nil }).prefix(6) { problems.append("\(clip.name): " + CameraSyncView.reason(clip.missed!)) }
+            for (clip, why) in result.flatMap(\.clips).compactMap({ clip in (clip.missed.map(CameraSyncView.reason) ?? CameraSyncView.silentReason(clip)).map { (clip, $0) } }).prefix(6) {
+                problems.append("\(clip.name): " + why)
+            }
             let unsure = result.flatMap(\.clips).filter { $0.start != nil && $0.quality != .good }.count
             if unsure > 0 { problems.append(String(localized: "To check: \(unsure). Pluck isn’t sure of their place.")) }
             for clip in result.flatMap(\.clips) { if let off = clip.slateOff { problems.append("\(clip.name): " + String(localized: "Slate doesn't match: \(off) frames")) } }
@@ -363,6 +365,21 @@ final class CameraSyncModel {
             clip.method = .manual
             clip.locked = true
         }
+        followClock(id)
+    }
+
+    /// A clip placed by hand places its camera's others by their fine clock now (a drone's: every lens, as CameraSync.placeByClock
+    /// does at the end of a sync), not on the next sync: those its clock placed before move with it, those not placed yet are
+    /// placed (to check); one that then can't be is shown at its rough place.
+    private func followClock(_ id: UUID) {
+        guard let c = cameras.firstIndex(where: { $0.clips.contains { $0.id == id && $0.clockFine } }) else { return }
+        var lane = [cameras[c]]
+        for i in lane[0].clips.indices where lane[0].clips[i].method == .clock && !lane[0].clips[i].locked {
+            (lane[0].clips[i].start, lane[0].clips[i].method, lane[0].clips[i].confidence, lane[0].clips[i].clockFrom) = (nil, nil, 0, nil)
+        }
+        CameraSync.placeByClock(&lane)
+        cameras[c] = lane[0]
+        for i in cameras[c].clips.indices { cameras[c].clips[i].rough = cameras[c].clips[i].start == nil ? CameraSync.clockHint(cameras, c, i, shared: true) : nil }
     }
 
     /// Moves a placed clip along the timeline (dragged), to a whole frame, and holds it there.
@@ -815,6 +832,13 @@ struct CameraSyncView: View {
         }
     }
 
+    /// Why a clip without sound or timecode isn't placed (nothing in it to hear or read), and what to do.
+    static func silentReason(_ clip: SyncClip) -> String? {
+        guard clip.start == nil, clip.hasVideo, !clip.hasAudio, clip.timecode == nil, clip.missed == nil else { return nil }
+        return clip.clockFine ? String(localized: "No sound or timecode: place one clip of this camera by hand and the others follow")
+            : String(localized: "No sound or timecode: place it by hand")
+    }
+
     static func symbol(_ clip: SyncClip) -> String? {
         switch clip.method {
         case .audio: "waveform"
@@ -914,8 +938,8 @@ private struct SyncClipInspector: View {
             HStack(spacing: 10) {
                 Text(clip.name).font(.system(size: 13)).foregroundStyle(Design.Studio.text).lineLimit(1).truncationMode(.middle)
                 if clip.method != nil || clip.rough != nil { StudioChip(text: CameraSyncView.method(clip)) }
-                if let missed = clip.missed {
-                    StudioChip(text: Text(verbatim: CameraSyncView.reason(missed)), symbol: "exclamationmark.triangle", colour: Design.Studio.warn, tinted: true)
+                if let why = clip.missed.map(CameraSyncView.reason) ?? CameraSyncView.silentReason(clip) {
+                    StudioChip(text: Text(verbatim: why), symbol: "exclamationmark.triangle", colour: Design.Studio.warn, tinted: true)
                 }
                 if clip.method == .timecodeOffset, let start = clip.start, let tc = clip.timecode {
                     StudioChip(text: Text("Timecode \(start - tc, format: .number.precision(.fractionLength(2)).sign(strategy: .always())) s"), symbol: "clock",

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 extension PhotoSelfTest {
     /// Footage made to fool the sync (-PluckScreenshotOnly syncFalse): the same music under two unrelated recordings, a track
@@ -7,7 +8,9 @@ extension PhotoSelfTest {
     /// whose one sound check is false, record-run timecode without dates and timecode that's all zeros, a strobe, two phones
     /// in one folder, two days without timecode or a recorder, and timecode that drifts.
     /// Everywhere: no two clips shown as sure that aren't in sync; and what can be synced is.
-    static func syncAdversarialTest() async {
+    /// `hard`: the harder set instead (-PluckScreenshotOnly syncHard): a crowd camera that hears the stage twice, one short take
+    /// inside a long clip, flashes without a clock, a drone that saw three flashes; each with one that must not be placed.
+    static func syncAdversarialTest(hard: Bool = false) async {
         let fm = FileManager.default
         guard let ffmpeg = AppDelegate.shared?.manager.tool("ffmpeg"), let ffprobe = AppDelegate.shared?.manager.tool("ffprobe") else {
             return check("false: ffmpeg", false, "no ffmpeg")
@@ -151,13 +154,19 @@ extension PhotoSelfTest {
         }
         /// What's in a folder, synced; then judged: no two clips shown as sure (good) that aren't in sync with each other (a
         /// clip without a true place is in sync with nothing), and each group of `together` placed and in sync.
-        func judge(_ name: String, truth: [String: Double], together: [[String]] = [], tolerance: Double = 0.04) async {
+        /// `sure`: clips that must come out good; `nowhere`: clips that must not be placed at all (not even to check).
+        func judge(_ name: String, truth: [String: Double], together: [[String]] = [], tolerance: Double = 0.04, sure mustBeSure: [String] = [],
+                   nowhere: [String] = []) async {
             let root = base.appendingPathComponent(name, isDirectory: true)
             defer { try? fm.removeItem(at: root) }
             guard failed.isEmpty else { check("false: \(name): clips made", false, failed.joined(separator: ", ")); failed = []; return }
             let probes = CameraSync.files(in: [root]).compactMap { CameraSync.probe($0.file, root: $0.root, ffprobe: ffprobe) }
             let cache = SyncCache()
             defer { cache.clear() }
+            // (How each match came out, as notes: -PluckSyncTrace YES.)
+            let traced = OSAllocatedUnfairLock(initialState: [String]())
+            if UserDefaults.standard.bool(forKey: "PluckSyncTrace") { CameraSync.trace = { line in traced.withLock { $0.append(line) } } }
+            defer { CameraSync.trace = nil; for line in traced.withLock({ $0 }) { note("false: \(name): trace: \(line)") } }
             let started = Date()
             let clips = await CameraSync.sync(CameraSync.group(probes), options: .init(ffmpeg: ffmpeg, cache: cache, ffprobe: ffprobe)).flatMap(\.clips)
             note("false: \(name): synced \(clips.count) clips in \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
@@ -187,8 +196,17 @@ extension PhotoSelfTest {
                 }
                 check("false: \(name): \(group.joined(separator: " + ")) in sync", off.isEmpty, off.joined(separator: ", "))
             }
+            if !mustBeSure.isEmpty {
+                let unsure = mustBeSure.filter { n in clips.first { $0.name == n }?.quality != .good }
+                check("false: \(name): \(mustBeSure.joined(separator: " + ")) sure", unsure.isEmpty, unsure.joined(separator: ", "))
+            }
+            if !nowhere.isEmpty {
+                let placed = nowhere.filter { n in clips.first { $0.name == n }?.start != nil }
+                check("false: \(name): \(nowhere.joined(separator: " + ")) not placed", placed.isEmpty, placed.joined(separator: ", "))
+            }
         }
-        func wanted(_ name: String) -> Bool { only == nil || only == name }
+        let hardOnes: Set = ["Crowd", "LongShort", "LongShortSting", "FlashesNoClock", "StrobeThree"]
+        func wanted(_ name: String) -> Bool { only.map { $0 == name } ?? (hardOnes.contains(name) == hard) }
 
         // 1. The same minute of music under two recordings that have nothing else in common (with dates three hours apart,
         // and without dates).
@@ -355,6 +373,72 @@ extension PhotoSelfTest {
             }
             await judge("TimecodeDrift", truth: ["REC1.wav": 0, "D1.mov": 5, "D2.mov": 1205, "D3.mov": 2405, "D4.mov": 28805],
                         together: [["REC1.wav", "D1.mov", "D2.mov", "D3.mov"]], tolerance: 0.045)
+        }
+
+        // 13. A camera in the crowd: it hears the stage twice (the main stacks, then a delay tower 19 ms later, nearly as loud)
+        // under loud cheering. It's one recording of the show all along: sure. The same track played again later under other
+        // cheering (the recorder had stopped) must not be put on the first play as sure.
+        if wanted("Crowd") {
+            let show = music(240, tempo: 128, seed: 131)
+            let room = mixed(scaled(talk(260, seed: 132), 0.2), show, at: 10)
+            tape("Crowd/Rec/REC1.wav", room, created: day)
+            let near = heard(room, at: 30, length: 200)
+            let crowd = mixed(mixed(scaled(near, 0.8), scaled(near, 0.7), at: 0.019), scaled(mixed(talk(200, seed: 133), talk(200, seed: 134), at: 0.3), 0.9), at: 0)
+            film("Crowd/CamC/C1.mov", crowd, length: 200, created: day + 30)
+            let again = mixed(scaled(talk(90, seed: 135), 0.9), Array(show[Int(60 * 16000)..<Int(140 * 16000)]), at: 5)
+            film("Crowd/CamE/E1.mov", heard(again, at: 0, length: 90), length: 90, created: day + 5400)
+            await judge("Crowd", truth: ["REC1.wav": 0, "C1.mov": 30, "E1.mov": 5400], together: [["REC1.wav", "C1.mov"]], sure: ["C1.mov"])
+        }
+
+        // 14. A recorder with one 30 s take (an interview's first answer), a camera that rolled 20 minutes through it: that half
+        // minute is all they share, between the pieces a long clip is first listened to at. Found. A camera that rolled as
+        // long somewhere else is placed nowhere.
+        if wanted("LongShort") {
+            let long = talk(1200, seed: 141)
+            tape("LongShort/Rec/REC1.wav", heard(long, at: 520, length: 30), created: day + 520)
+            film("LongShort/CamL/L1.mov", heard(long, at: 0, length: 1200), length: 1200, created: day)
+            film("LongShort/CamM/M1.mov", talk(1200, seed: 142), length: 1200, created: day + 7200)
+            await judge("LongShort", truth: ["REC1.wav": 520, "L1.mov": 0], together: [["REC1.wav", "L1.mov"]], nowhere: ["M1.mov"])
+        }
+
+        // 15. The same, but the take is a sting that's heard twice in the long clip, ten minutes apart: it can't tell which.
+        if wanted("LongShortSting") {
+            let sting = music(30, tempo: 132, seed: 151)
+            let long = mixed(mixed(talk(1200, seed: 152), sting, at: 300), sting, at: 900)
+            tape("LongShortSting/Rec/REC1.wav", heard(mixed(scaled(talk(30, seed: 153), 0.02), sting, at: 0), at: 0, length: 30))
+            film("LongShortSting/CamL/L1.mov", heard(long, at: 0, length: 1200), length: 1200)
+            await judge("LongShortSting", truth: ["REC1.wav": 300, "L1.mov": 0])
+        }
+
+        // 16. A drone clip with no date at all (no clock to say where to look) that saw seven flashes the cameras saw: placed,
+        // to check. One whose flashes the cameras never saw: nowhere.
+        if wanted("FlashesNoClock") {
+            let room = talk(130, seed: 161)
+            let cues = [12.0, 15.3, 21.9, 24.4, 31.1, 33.6, 38.7, 47.2, 52.8, 61.5]
+            func light(_ s0: Double, _ at: [Double]) -> String { at.map { "between(\(s0)+T,\($0),\($0 + 0.2))" }.joined(separator: "+") }
+            film("FlashesNoClock/CamA/A1.mov", heard(room, at: 0, length: 120), length: 120, created: day, light: light(0, cues))
+            film("FlashesNoClock/CamB/B1.mov", heard(room, at: 4, length: 110), length: 110, created: day + 4, light: light(4, cues))
+            film("FlashesNoClock/Drone/DJI_0001.MP4", nil, length: 40, light: light(14, cues), fps: 30)
+            film("FlashesNoClock/Drone2/DJI_0101.MP4", nil, length: 40, light: light(0, [3.2, 8.9, 11.0, 17.7, 22.1, 29.6, 34.4]), fps: 30)
+            await judge("FlashesNoClock", truth: ["A1.mov": 0, "B1.mov": 4, "DJI_0001.MP4": 14], together: [["A1.mov", "B1.mov", "DJI_0001.MP4"]],
+                        nowhere: ["DJI_0101.MP4"])
+        }
+
+        // 17. The strobe of 9 with a drone clip that saw three flashes on their own (and none of the strobe): to check, at its
+        // place. One that saw three flashes at gaps the cameras never saw: nowhere.
+        if wanted("StrobeThree") {
+            let room = talk(70, seed: 171)
+            func light(_ s0: Double, _ at: [Double]) -> String {
+                let w = "(\(s0)+T)"
+                return (["between(\(w),20.013,20.8)*lt(mod(\(w)-20.013,0.2),0.08)"] + at.map { "between(\(w),\($0),\($0 + 0.2))" }).joined(separator: "+")
+            }
+            let cues = [44.0, 47.3, 52.9]
+            film("StrobeThree/CamA/A1.mov", heard(room, at: 0, length: 60), length: 60, created: day, light: light(0, cues))
+            film("StrobeThree/CamB/B1.mov", heard(room, at: 5, length: 60), length: 60, created: day + 5, light: light(5, cues))
+            film("StrobeThree/Drone/DJI_0002.MP4", nil, length: 20, created: day + 40, light: light(40, cues), fps: 30)
+            film("StrobeThree/Drone2/DJI_0102.MP4", nil, length: 20, created: day + 41, light: [42.6, 49.4, 51.0].map { "between(41+T,\($0),\($0 + 0.2))" }.joined(separator: "+"), fps: 30)
+            // (Three flashes fit a second place two thirds as well: left to place by hand, never guessed. Placed, it must be right.)
+            await judge("StrobeThree", truth: ["A1.mov": 0, "B1.mov": 5, "DJI_0002.MP4": 40], nowhere: ["DJI_0102.MP4"])
         }
     }
 }

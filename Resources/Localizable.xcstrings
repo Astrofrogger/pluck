@@ -385690,6 +385690,122 @@
           }
         }
       }
+    },
+    "No sound or timecode: place one clip of this camera by hand and the others follow" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein Ton, kein Timecode: Einen Clip dieser Kamera von Hand platzieren, die anderen folgen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sin sonido ni código de tiempo: coloca a mano un clip de esta cámara y los demás lo siguen"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ni son ni timecode : placez à la main un clip de cette caméra, les autres suivent"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Niente audio né timecode: posiziona a mano una clip di questa camera e le altre seguono"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音もタイムコードもありません：このカメラのクリップを1つ手動で配置すると、ほかも合わせて配置されます"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "소리도 타임코드도 없습니다: 이 카메라의 클립 하나를 직접 배치하면 나머지가 따라옵니다"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geen geluid of timecode: zet één clip van deze camera met de hand en de andere volgen"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sem som nem timecode: posicione à mão um clipe desta câmera e os outros acompanham"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有声音也没有时间码：手动放好这台摄像机的一个片段，其余片段会随之就位"
+          }
+        }
+      }
+    },
+    "No sound or timecode: place it by hand" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein Ton, kein Timecode: von Hand platzieren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sin sonido ni código de tiempo: colócalo a mano"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ni son ni timecode : placez-le à la main"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Niente audio né timecode: posizionala a mano"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音もタイムコードもありません：手動で配置してください"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "소리도 타임코드도 없습니다: 직접 배치하세요"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geen geluid of timecode: zet hem met de hand"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sem som nem timecode: posicione à mão"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有声音也没有时间码：请手动放置"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"
