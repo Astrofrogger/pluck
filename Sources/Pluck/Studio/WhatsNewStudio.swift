@@ -7,6 +7,10 @@ import SwiftUI
 extension WhatsNew {
     static var studioReleases: [Release] {
         [
+            Release(version: "4.1.2", items: [
+                Item(symbol: "arrow.up.forward.app", title: String(localized: "Send to DaVinci fixed"),
+                     detail: String(localized: "Synced clips land on the timeline and the multicam clip is made again, also from folders with accents.")),
+            ]),
             Release(version: "4.1.1", items: [
                 Item(symbol: "checklist", title: String(localized: "Check a sync in seconds"),
                      detail: String(localized: "Step through the clips to check, see each one's sound against the recorder, and confirm or move it with a key.")),

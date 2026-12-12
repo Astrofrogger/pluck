@@ -65,11 +65,24 @@ enum ResolveBridge {
 
     // MARK: - The script
 
-    /// The common start of every script: Resolve, the instruction, and how to answer.
+    /// The common start of every script: Resolve, the instruction, and how to answer. Ends with a line break (the blank
+    /// last line): scripts are joined straight after it.
     static let preamble = #"""
-import sys, json
+import sys, json, unicodedata
 sys.path.append(sys.argv[1])
 import DaVinciResolveScript as dvr
+
+class Paths(dict):
+    # Clips by file path, matched however the accents are written: Resolve gives them composed (NFC), the file
+    # system often decomposed, so a plain lookup misses every clip in a folder with an accent.
+    def __init__(self, clips):
+        super().__init__((unicodedata.normalize("NFC", c.GetClipProperty("File Path") or ""), c) for c in clips)
+    def __contains__(self, path):
+        return dict.__contains__(self, unicodedata.normalize("NFC", path or ""))
+    def __getitem__(self, path):
+        return dict.__getitem__(self, unicodedata.normalize("NFC", path or ""))
+    def get(self, path, default=None):
+        return dict.get(self, unicodedata.normalize("NFC", path or ""), default)
 
 def out(value):
     print("PLUCKJSON:" + json.dumps(value))
@@ -81,6 +94,7 @@ if resolve is None:
 cmd = json.loads(sys.stdin.read())
 pm = resolve.GetProjectManager()
 action = cmd["action"]
+
 """#
 
     /// Whether a timeline is empty, from the number of items on each of its tracks by kind (a pure
@@ -90,10 +104,22 @@ def is_empty(tracks):
     return all(count == 0 for kind in ("video", "audio", "subtitle") for count in tracks.get(kind, []))
 """#
 
-    private static let script = #"""
-import sys, json
+    static let script = #"""
+import sys, json, unicodedata
 sys.path.append(sys.argv[1])
 import DaVinciResolveScript as dvr
+
+class Paths(dict):
+    # Clips by file path, matched however the accents are written: Resolve gives them composed (NFC), the file
+    # system often decomposed, so a plain lookup misses every clip in a folder with an accent.
+    def __init__(self, clips):
+        super().__init__((unicodedata.normalize("NFC", c.GetClipProperty("File Path") or ""), c) for c in clips)
+    def __contains__(self, path):
+        return dict.__contains__(self, unicodedata.normalize("NFC", path or ""))
+    def __getitem__(self, path):
+        return dict.__getitem__(self, unicodedata.normalize("NFC", path or ""))
+    def get(self, path, default=None):
+        return dict.get(self, unicodedata.normalize("NFC", path or ""), default)
 
 def out(value):
     print("PLUCKJSON:" + json.dumps(value))
@@ -149,11 +175,11 @@ if action == "import":
     name = cmd.get("bin") or "Pluck"
     folder = next((f for f in root.GetSubFolderList() if f.GetName() == name), None) or pool.AddSubFolder(root, name)
     pool.SetCurrentFolder(folder)
-    known = {c.GetClipProperty("File Path"): c for c in clips_in(root)}
+    known = Paths(clips_in(root))
     wanted = [p for p in cmd["paths"] if p not in known]
     if wanted:
         pool.ImportMedia(wanted)
-    known = {c.GetClipProperty("File Path"): c for c in clips_in(root)}
+    known = Paths(clips_in(root))
     clips = []
     for path in cmd["paths"]:
         clip = known.get(path)
@@ -205,14 +231,15 @@ if action == "createTimeline":
 
 if action == "buildTimeline":
     root = pool.GetRootFolder()
-    known = {c.GetClipProperty("File Path"): c for c in clips_in(root)}
+    known = Paths(clips_in(root))
     timeline, name = empty_timeline(timeline_name(cmd["name"]))
     if timeline is None:
         out({"error": "Couldn't create the timeline " + name})
     project.SetCurrentTimeline(timeline)
     # (Only ever an empty timeline, so the hidden lanes are switched off even on its own tracks.)
     while timeline.GetTrackCount("video") < cmd.get("videoTracks", 1):
-        timeline.AddTrack("video")
+        if not timeline.AddTrack("video"):
+            out({"error": "DaVinci Resolve didn't add a track to the timeline " + name + ". Is it locked?"})
     for track in cmd.get("disabledTracks", []):
         timeline.SetTrackEnable("video", track, False)
     start = timeline.GetStartFrame()
@@ -317,11 +344,11 @@ if action == "renderAnalysis":
     name = cmd.get("bin") or "Pluck"
     folder = next((f for f in root.GetSubFolderList() if f.GetName() == name), None) or pool.AddSubFolder(root, name)
     pool.SetCurrentFolder(folder)
-    known = {c.GetClipProperty("File Path"): c for c in clips_in(root)}
+    known = Paths(clips_in(root))
     wanted = [p for p in cmd["paths"] if p not in known]
     if wanted:
         pool.ImportMedia(wanted)
-    known = {c.GetClipProperty("File Path"): c for c in clips_in(root)}
+    known = Paths(clips_in(root))
     paths = [p for p in cmd["paths"] if p in known]
     clips = [known[p] for p in paths]
     if not clips:
@@ -387,7 +414,7 @@ if action == "poolClips":
 if action == "logClips":
     # Pluck's log on each clip: description and keywords (never over someone's own description),
     # and a marker per shot. Markers from an earlier log are replaced, other markers stay.
-    by_path = {c.GetClipProperty("File Path"): c for c in clips_in(pool.GetRootFolder())}
+    by_path = Paths(clips_in(pool.GetRootFolder()))
     logged = 0
     markers = 0
     for entry in cmd["clips"]:

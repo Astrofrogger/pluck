@@ -290,7 +290,7 @@ enum ProjectArchive {
         return sources
     }
 
-    private static let resolveScript = #"""
+    static let resolveScript = #"""
 import os
 
 def safe(name):

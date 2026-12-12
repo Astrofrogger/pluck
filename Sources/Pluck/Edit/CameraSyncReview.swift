@@ -222,6 +222,8 @@ extension CameraSyncModel {
                 if !result.multicams.isEmpty {
                     lines.append(String(localized: "Multicam clip: \(result.multicams.formatted(.list(type: .and)))"))
                     if result.left > 0 { lines.append(String(localized: "\(result.left) clips don’t film at the moment it is synced by: they are not in it.")) }
+                } else if options.make == .both {
+                    lines.append(String(localized: "DaVinci Resolve didn’t make a multicam clip."))
                 }
                 done = lines.joined(separator: "\n")
                 resolveSent = true

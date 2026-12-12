@@ -317,6 +317,9 @@ enum CameraSyncExport {
         let bin = binParts(options.rushesBin).first ?? String(localized: "Sync Cameras")
         let paths = Array(Set(sets.flatMap { $0.flatMap(\.clips).map(\.path) })).sorted()
         let imported = try await ResolveBridge.run(["action": "import", "paths": paths, "bin": bin])
+        guard !(imported["clips"] as? [Any] ?? []).isEmpty else {
+            throw ResolveBridge.Failure(message: String(localized: "DaVinci Resolve couldn’t import the footage."))
+        }
         var rates: [String: Double] = [:]
         for entry in imported["clips"] as? [[String: Any]] ?? [] {
             guard let path = entry["path"] as? String else { continue }
@@ -356,7 +359,7 @@ enum CameraSyncExport {
         return (timelines, multicams, placed, asked, left)
     }
 
-    private static let script = #"""
+    static let script = #"""
 def clips_in(folder):
     found = list(folder.GetClipList() or [])
     for sub in folder.GetSubFolderList() or []:
@@ -411,7 +414,7 @@ def sort_rushes(known):
     # Only the clips in the sync's own bin (what it imported) unless "leave" is off: the editor's own clips of the same files
     # stay where they're sorted.
     top = next((f for f in pool.GetRootFolder().GetSubFolderList() or [] if f.GetName() == cmd.get("bin")), None)
-    mine = {c.GetClipProperty("File Path"): c for c in clips_in(top)} if top and cmd.get("leave", True) else known
+    mine = Paths(clips_in(top)) if top and cmd.get("leave", True) else known
     moves = {}
     for path, parts in cmd.get("bins", []):
         if path in mine and parts and top:
@@ -437,15 +440,18 @@ if action == "syncTimeline":
     if timeline is None:
         out({"error": "Couldn't find the timeline " + cmd["name"]})
     project.SetCurrentTimeline(timeline)
+    # (A track Resolve won't add, a locked timeline, ends here: asking again would wait forever.)
     while timeline.GetTrackCount("video") < cmd["videoTracks"]:
-        timeline.AddTrack("video")
+        if not timeline.AddTrack("video"):
+            out({"error": "DaVinci Resolve didn't add a track to the timeline " + cmd["name"] + ". Is it locked?"})
     while timeline.GetTrackCount("audio") < cmd["audioTracks"]:
-        timeline.AddTrack("audio", "stereo")
+        if not timeline.AddTrack("audio", "stereo"):
+            out({"error": "DaVinci Resolve didn't add a track to the timeline " + cmd["name"] + ". Is it locked?"})
     for index, name in cmd.get("videoNames", []):
         timeline.SetTrackName("video", index, name)
     for index, name in cmd.get("audioNames", []):
         timeline.SetTrackName("audio", index, name)
-    known = {c.GetClipProperty("File Path"): c for c in clips_in(pool.GetRootFolder())}
+    known = Paths(clips_in(pool.GetRootFolder()))
     # The timeline starts at the earliest clip's timecode (the places are counted from its start frame).
     if cmd.get("startTimecode"):
         timeline.SetStartTimecode(cmd["startTimecode"])
@@ -507,7 +513,7 @@ if action == "syncTimeline":
 if action == "multicam":
     # shortcut: a marker on one frame of every angle's clip, the angles synced by it (Resolve 21.1 and later: CreateMulticamClip); the
     # frame is counted from each clip's first frame, and the result is checked only in real Resolve, which the timeline doesn't need.
-    known = {c.GetClipProperty("File Path"): c for c in clips_in(pool.GetRootFolder())}
+    known = Paths(clips_in(pool.GetRootFolder()))
     sort_rushes(known)
     picked = []
     for path, frame in cmd["clips"]:

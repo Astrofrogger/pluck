@@ -10,10 +10,36 @@ extension PhotoSelfTest {
         syncOffloadTest(base.appendingPathComponent("offload", isDirectory: true))
         syncSaveTest(base.appendingPathComponent("save", isDirectory: true))
         syncResolvePiecesTest()
+        resolveScriptsCompileTest()
         syncReviewTest()
         syncSetsTest()
         syncRolloverTest()
         await syncReopenAndProxiesTest(base.appendingPathComponent("reopen", isDirectory: true))
+    }
+
+    /// Every script sent to Resolve's Python, joined as it is sent, compiles (4.1.1 joined the shared start to the sync
+    /// script without a line break: every sync step but the empty timeline failed in real Resolve).
+    private static func resolveScriptsCompileTest() {
+        let python = URL(fileURLWithPath: "/usr/bin/python3")
+        guard FileManager.default.isExecutableFile(atPath: python.path) else { return check("resolve scripts: python3 present", false) }
+        let scripts = ["bridge": ResolveBridge.script, "sync": ResolveBridge.preamble + CameraSyncExport.script,
+                       "relink": ResolveBridge.preamble + ShrinkRelink.script, "archive": ResolveBridge.preamble + ProjectArchive.resolveScript,
+                       "cutdowns": ResolveBridge.preamble + SocialCutdowns.resolveScript, "dropFrame": Tighten.dropFrameScript,
+                       "remote": RemoteResolveScript.script]
+        for (name, source) in scripts.sorted(by: { $0.key < $1.key }) {
+            let process = Process(), input = Pipe(), output = Pipe()
+            process.executableURL = python
+            process.arguments = ["-c", "import sys; compile(sys.stdin.read(), 'script', 'exec')"]
+            process.standardInput = input
+            process.standardOutput = output
+            process.standardError = output
+            guard (try? process.run()) != nil else { check("resolve scripts: \(name) compiles", false, "python3 didn't start"); continue }
+            try? input.fileHandleForWriting.write(contentsOf: Data(source.utf8))
+            try? input.fileHandleForWriting.close()
+            let said = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            check("resolve scripts: \(name) compiles", process.terminationStatus == 0, String(said.suffix(300)))
+        }
     }
 
     private static func clip(_ path: String, start: Double?, duration: Double = 60, video: Bool = true, audio: Bool = true, confidence: Double = 0.9,
