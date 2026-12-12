@@ -11844,6 +11844,7 @@
       }
     },
     "%lld clips don’t film at the moment it is synced by: they are not in it." : {
+      "extractionState" : "stale",
       "localizations" : {
         "de" : {
           "stringUnit" : {
@@ -29012,6 +29013,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "标语中的字母"
+          }
+        }
+      }
+    },
+    "A take split over several files stays on one track, and no camera's clips take another camera's track." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine auf mehrere Dateien verteilte Aufnahme bleibt auf einer Spur, und keine Kamera belegt mehr die Spur einer anderen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Una toma dividida en varios archivos queda en una sola pista, y los clips de una cámara ya no ocupan la pista de otra."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Une prise répartie sur plusieurs fichiers reste sur une seule piste, et les clips d’une caméra ne prennent plus la piste d’une autre."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Una ripresa divisa in più file resta su una sola traccia, e i clip di una camera non prendono più la traccia di un’altra."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "複数のファイルに分かれたテイクは1つのトラックにまとまり、あるカメラのクリップが別のカメラのトラックを使うこともなくなりました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "여러 파일로 나뉜 테이크가 하나의 트랙에 머물고, 한 카메라의 클립이 다른 카메라의 트랙을 차지하지 않습니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Een opname die over meerdere bestanden is verdeeld, blijft op één spoor, en de clips van een camera nemen niet langer het spoor van een andere in."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uma tomada dividida em vários arquivos fica em uma só faixa, e os clipes de uma câmera não ocupam mais a faixa de outra."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拆分成多个文件的一条素材会留在同一轨道上，一台摄像机的片段也不会再占用另一台的轨道。"
           }
         }
       }
@@ -94993,6 +95052,64 @@
         }
       }
     },
+    "DaVinci Resolve couldn’t import the footage." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve konnte das Material nicht importieren."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve no pudo importar el material."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve n’a pas pu importer les rushes."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve non è riuscito a importare il girato."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolveが素材を読み込めませんでした。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve가 영상을 가져오지 못했습니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve kon het materiaal niet importeren."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O DaVinci Resolve não conseguiu importar o material."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve 无法导入素材。"
+          }
+        }
+      }
+    },
     "DaVinci Resolve couldn’t render it." : {
       "localizations" : {
         "de" : {
@@ -95105,6 +95222,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "DaVinci Resolve 无法开始渲染。"
+          }
+        }
+      }
+    },
+    "DaVinci Resolve didn’t make a multicam clip." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve hat keinen Multicam-Clip erstellt."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve no creó un clip multicámara."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve n’a pas créé de clip multicam."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve non ha creato una clip multicamera."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolveはマルチカムクリップを作成しませんでした。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve가 멀티캠 클립을 만들지 않았습니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve heeft geen multicamclip gemaakt."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O DaVinci Resolve não criou um clipe multicâmera."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci Resolve 没有创建多机位片段。"
           }
         }
       }
@@ -117757,6 +117932,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "每个片段都已在项目“%@”中，因此没有再次导入。"
+          }
+        }
+      }
+    },
+    "Every clip of each camera sits at its synced place in the multicam clip, and Both puts that multicam in a timeline." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jeder Clip jeder Kamera liegt an seiner synchronisierten Stelle im Multicam-Clip, und „Beide“ legt diesen Multicam-Clip in eine Timeline."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cada clip de cada cámara queda en su lugar sincronizado dentro del clip multicámara, y Ambos pone ese multicámara en una línea de tiempo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chaque clip de chaque caméra est à sa place synchronisée dans le clip multicam, et Les deux place ce multicam dans une timeline."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ogni clip di ogni camera sta al suo posto sincronizzato nel clip multicam, ed Entrambi mette quel multicam in una timeline."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "各カメラのすべてのクリップがマルチカムクリップ内の同期位置に並び、「両方」ではそのマルチカムをタイムラインに入れます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "각 카메라의 모든 클립이 멀티캠 클립 안의 싱크된 위치에 놓이고, 둘 다를 고르면 그 멀티캠을 타임라인에 넣습니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elke clip van elke camera staat op zijn gesynchroniseerde plek in de multicamclip, en Beide zet die multicam in een tijdlijn."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cada clipe de cada câmera fica no seu lugar sincronizado dentro do clipe multicâmera, e Ambos coloca esse multicâmera em uma linha do tempo."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "每台摄像机的每个片段都位于多机位片段中的同步位置，选择“两者”会把该多机位片段放进时间线。"
           }
         }
       }
@@ -141541,6 +141774,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "跳到此范围"
+          }
+        }
+      }
+    },
+    "GoPro files on one track" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GoPro-Dateien auf einer Spur"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivos de GoPro en una sola pista"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les fichiers GoPro sur une seule piste"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File GoPro su una sola traccia"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GoProのファイルを1つのトラックに"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GoPro 파일을 하나의 트랙에"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GoPro-bestanden op één spoor"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arquivos da GoPro em uma só faixa"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GoPro 文件放在同一轨道"
           }
         }
       }
@@ -280463,6 +280754,64 @@
         }
       }
     },
+    "Send to DaVinci fixed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Senden an DaVinci behoben"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envío a DaVinci corregido"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoi vers DaVinci corrigé"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invio a DaVinci corretto"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinciへの送信を修正"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DaVinci로 보내기 수정"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Naar DaVinci sturen hersteld"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envio ao DaVinci corrigido"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已修复发送到 DaVinci"
+          }
+        }
+      }
+    },
     "Send to DaVinci links every .wav the camera wrote for a clip (CinemaDNG folders too) and keeps the clip’s own sound. The sound files go in an Audio bin, so the clips stand on their own." : {
       "extractionState" : "stale",
       "localizations" : {
@@ -310471,6 +310820,64 @@
         }
       }
     },
+    "Synced clips land on the timeline and the multicam clip is made again, also from folders with accents." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Synchronisierte Clips landen wieder auf der Timeline und der Multicam-Clip wird erstellt, auch aus Ordnern mit Akzenten."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los clips sincronizados vuelven a llegar a la línea de tiempo y se crea el clip multicámara, también desde carpetas con acentos."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les clips synchronisés arrivent de nouveau sur la timeline et le clip multicam est créé, même depuis des dossiers avec accents."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le clip sincronizzate tornano sulla timeline e la clip multicamera viene creata, anche da cartelle con accenti."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "同期したクリップが再びタイムラインに並び、マルチカムクリップも作成されます。アクセント付きのフォルダーからでも動作します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "동기화된 클립이 다시 타임라인에 놓이고 멀티캠 클립도 만들어집니다. 악센트가 있는 폴더에서도 됩니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gesynchroniseerde clips komen weer op de tijdlijn en de multicamclip wordt weer gemaakt, ook uit mappen met accenten."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Os clipes sincronizados voltam à timeline e o clipe multicâmera é criado de novo, também de pastas com acentos."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "同步的片段会重新放到时间线上，多机位片段也会重新创建，带重音符号的文件夹也可以。"
+          }
+        }
+      }
+    },
     "Synced with" : {
       "localizations" : {
         "de" : {
@@ -334896,6 +335303,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "在单独标签页打开整个文件，定位到此片段"
+          }
+        }
+      }
+    },
+    "The whole sync as one multicam" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die ganze Synchronisation als ein Multicam-Clip"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Toda la sincronización en un solo multicámara"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Toute la synchro en un seul multicam"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tutta la sincronizzazione in un solo multicam"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "同期全体を1つのマルチカムに"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "전체 싱크를 하나의 멀티캠으로"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De hele sync als één multicam"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Toda a sincronização em um só multicâmera"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "整个同步合成一个多机位片段"
           }
         }
       }
@@ -389927,238 +390392,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "● 在线 · 中继"
-          }
-        }
-      }
-    },
-    "DaVinci Resolve couldn’t import the footage." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve konnte das Material nicht importieren."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve no pudo importar el material."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve n’a pas pu importer les rushes."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve non è riuscito a importare il girato."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolveが素材を読み込めませんでした。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve가 영상을 가져오지 못했습니다."
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve kon het materiaal niet importeren."
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O DaVinci Resolve não conseguiu importar o material."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve 无法导入素材。"
-          }
-        }
-      }
-    },
-    "DaVinci Resolve didn’t make a multicam clip." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve hat keinen Multicam-Clip erstellt."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve no creó un clip multicámara."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve n’a pas créé de clip multicam."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve non ha creato una clip multicamera."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolveはマルチカムクリップを作成しませんでした。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve가 멀티캠 클립을 만들지 않았습니다."
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve heeft geen multicamclip gemaakt."
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O DaVinci Resolve não criou um clipe multicâmera."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci Resolve 没有创建多机位片段。"
-          }
-        }
-      }
-    },
-    "Send to DaVinci fixed" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Senden an DaVinci behoben"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Envío a DaVinci corregido"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Envoi vers DaVinci corrigé"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Invio a DaVinci corretto"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinciへの送信を修正"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "DaVinci로 보내기 수정"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Naar DaVinci sturen hersteld"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Envio ao DaVinci corrigido"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已修复发送到 DaVinci"
-          }
-        }
-      }
-    },
-    "Synced clips land on the timeline and the multicam clip is made again, also from folders with accents." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Synchronisierte Clips landen wieder auf der Timeline und der Multicam-Clip wird erstellt, auch aus Ordnern mit Akzenten."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Los clips sincronizados vuelven a llegar a la línea de tiempo y se crea el clip multicámara, también desde carpetas con acentos."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Les clips synchronisés arrivent de nouveau sur la timeline et le clip multicam est créé, même depuis des dossiers avec accents."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Le clip sincronizzate tornano sulla timeline e la clip multicamera viene creata, anche da cartelle con accenti."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "同期したクリップが再びタイムラインに並び、マルチカムクリップも作成されます。アクセント付きのフォルダーからでも動作します。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "동기화된 클립이 다시 타임라인에 놓이고 멀티캠 클립도 만들어집니다. 악센트가 있는 폴더에서도 됩니다."
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Gesynchroniseerde clips komen weer op de tijdlijn en de multicamclip wordt weer gemaakt, ook uit mappen met accenten."
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Os clipes sincronizados voltam à timeline e o clipe multicâmera é criado de novo, também de pastas com acentos."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "同步的片段会重新放到时间线上，多机位片段也会重新创建，带重音符号的文件夹也可以。"
           }
         }
       }

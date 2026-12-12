@@ -73,9 +73,12 @@ extension PhotoSelfTest {
         check("sync send: the rushes by day and camera, by camera, or flat",
               CameraSyncExport.rushesParts(camera: "A", day: "D", layout: .dayCamera) == ["D", "A"] && CameraSyncExport.rushesParts(camera: "A", day: "D", layout: .camera) == ["A"]
               && CameraSyncExport.rushesParts(camera: "A", day: "D", layout: .flat).isEmpty)
-        let moment = CameraSyncExport.multicamMoment(placements, rates: [:])
-        let multicam = moment.map { CameraSyncExport.multicamInstruction(name: "M", used: placements, label: "D", rates: [:], options: options, rushes: "02 Rushes", marks: $0.marks) }
-        check("sync send: a multicam clip is asked for with a marker per angle at the moment most film", multicam?["action"] as? String == "multicam" && (multicam?["clips"] as? [[Any]])?.isEmpty == false)
+        let multicam = CameraSyncExport.multicamInstruction(name: "M", used: placements, label: "D", rate: 25, first: 90000, drop: false, timeline: "T",
+                                                            options: options, rushes: "02 Rushes")
+        let asked = multicam["clips"] as? [[Any]] ?? []
+        check("sync send: a multicam clip is asked for with every clip at its place, in a timeline", multicam["action"] as? String == "multicam"
+              && asked.count == placements.count && asked.first?[1] as? Int == 90000 + placements[0].record
+              && multicam["startTimecode"] as? String == "01:00:00:00" && multicam["timeline"] as? String == "T", "\(asked.prefix(3))")
         check("sync send: a multicam clip needs DaVinci Resolve 21.1", !ResolveInfo(version: [21, 0, 5]).supportsMulticam && ResolveInfo(version: [21, 1, 0]).supportsMulticam && ResolveInfo(version: [22, 0]).supportsMulticam)
     }
 }

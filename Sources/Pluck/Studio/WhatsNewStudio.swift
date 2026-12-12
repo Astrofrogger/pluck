@@ -7,6 +7,12 @@ import SwiftUI
 extension WhatsNew {
     static var studioReleases: [Release] {
         [
+            Release(version: "4.1.3", items: [
+                Item(symbol: "square.grid.2x2", title: String(localized: "The whole sync as one multicam"),
+                     detail: String(localized: "Every clip of each camera sits at its synced place in the multicam clip, and Both puts that multicam in a timeline.")),
+                Item(symbol: "film.stack", title: String(localized: "GoPro files on one track"),
+                     detail: String(localized: "A take split over several files stays on one track, and no camera's clips take another camera's track.")),
+            ]),
             Release(version: "4.1.2", items: [
                 Item(symbol: "arrow.up.forward.app", title: String(localized: "Send to DaVinci fixed"),
                      detail: String(localized: "Synced clips land on the timeline and the multicam clip is made again, also from folders with accents.")),

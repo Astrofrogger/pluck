@@ -860,7 +860,10 @@ struct CameraSyncView: View {
         var ends: [Double] = [], rows: [UUID: Int] = [:]
         for clip in camera.clips.sorted(by: { (places[$0.id] ?? 0) < (places[$1.id] ?? 0) }) {
             let start = places[clip.id] ?? 0
-            if let row = ends.firstIndex(where: { $0 <= start }) { rows[clip.id] = row; ends[row] = start + clip.duration }
+            // (A file that follows on a frame or two over, a GoPro's next chapter, stays on the row: see `CameraSyncExport.joins`.)
+            if let row = ends.firstIndex(where: { $0 <= start }) ?? ends.firstIndex(where: { $0 - CameraSyncExport.joins <= start }) {
+                rows[clip.id] = row; ends[row] = start + clip.duration
+            }
             else if ends.count < 2 { rows[clip.id] = ends.count; ends.append(start + clip.duration) }
             else { rows[clip.id] = 1; ends[1] = max(ends[1], start + clip.duration) }
         }

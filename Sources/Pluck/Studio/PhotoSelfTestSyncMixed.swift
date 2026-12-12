@@ -116,6 +116,28 @@ extension PhotoSelfTest {
         check("sync false: overlapping clips of one camera get their own tracks", tracks.count == 2 && Set(placements.compactMap(\.audioTrack)).count == 2,
               "\(placements.map { "\($0.videoTrack ?? -1)/\($0.audioTrack ?? -1)" })")
         check("sync false: drift of a frame or more marked", marks.count == 1, "\(marks.count)")
+        // A third clip back on the first track: the second track is still made (tracks counted by track, not by camera).
+        var o3 = o1; o3.id = UUID(); o3.path = "/false/O3"; o3.start = 120
+        let three = CameraSyncExport.placements([SyncCamera(name: "O", key: "o", clips: [o1, o2, o3])], rate: 25)
+        let made = CameraSyncExport.timelineInstruction(name: "T", used: three, label: "", rate: 25, start: nil, rates: [:],
+                                                        options: ResolveSendOptions(), rushes: "")
+        check("sync false: every track a camera's clips are on is made", made["videoTracks"] as? Int == 2 && made["audioTracks"] as? Int == 2,
+              "\(made["videoTracks"] ?? -1)/\(made["audioTracks"] ?? -1) \(three.map { "\($0.videoTrack ?? -1)/\($0.audioTrack ?? -1)" })")
+        // A GoPro's chapters, each synced on its own, meeting a frame over: one track, each ending where the next starts.
+        var chapters: [SyncClip] = []
+        for n in 0..<4 {
+            var c = clip("GX0\(n + 1)0042.MP4", tc: nil, at: nil, duration: 707.04)
+            c.path = "/false/gopro/GX0\(n + 1)0042.MP4"; c.start = Double(n) * 707.0; c.confidence = 0.9; c.method = .audio
+            chapters.append(c)
+        }
+        let chained = CameraSyncExport.placements([SyncCamera(name: "GoPro", key: "g", clips: chapters)], rate: 25)
+        let items = CameraSyncExport.resolveItems(chained, rate: 25)
+        let meets = zip(chained, chained.dropFirst()).allSatisfy { $0.record + $0.frames == $1.record }
+        check("sync false: a GoPro's chapters stay on one track, end to end", Set(chained.compactMap(\.videoTrack)) == [1] && meets
+              && (items.first?["sourceOut"] as? Int ?? 0) == chained[0].frames,
+              "\(chained.map { "\($0.videoTrack ?? -1) \($0.record)+\($0.frames)" })")
+        let shown = CameraSyncView.rows(SyncCamera(name: "GoPro", key: "g", clips: chapters), places: Dictionary(uniqueKeysWithValues: chapters.map { ($0.id, $0.start!) }))
+        check("sync false: a GoPro's chapters drawn on one row", Set(shown.values) == [0], "\(shown.values.sorted())")
 
         // 8. A proxy in a proxy folder whose timecode two originals share (jam-synced cameras): not paired by timecode.
         func video(_ path: String, tc: Double, width: Int) -> SyncClip {
