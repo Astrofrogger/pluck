@@ -255465,6 +255465,64 @@
         }
       }
     },
+    "Recorder sound under the multicam" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recorder-Ton unter dem Multicam-Clip"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sonido de la grabadora bajo el multicámara"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Son de l’enregistreur sous le multicam"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio del registratore sotto il multicam"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "マルチカムの下にレコーダーの音声"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "멀티캠 아래에 녹음기 사운드"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recordergeluid onder de multicam"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Som do gravador abaixo do multicâmera"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "录音机声音位于多机位片段下方"
+          }
+        }
+      }
+    },
     "Recording" : {
       "localizations" : {
         "de" : {
@@ -327107,6 +327165,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "动作会稍微加快以适应时长。"
+          }
+        }
+      }
+    },
+    "The multicam's sound follows the camera you cut to, and the recorder's sound gets its own track under it in the timeline." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Ton des Multicam-Clips folgt der Kamera, auf die du schneidest, und der Recorder-Ton bekommt in der Timeline eine eigene Spur darunter."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El sonido del multicámara sigue a la cámara a la que cortas, y el sonido de la grabadora tiene su propia pista debajo en la línea de tiempo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le son du multicam suit la caméra sur laquelle tu coupes, et le son de l’enregistreur a sa propre piste en dessous dans la timeline."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’audio del multicam segue la camera su cui tagli, e l’audio del registratore ha una traccia tutta sua sotto, nella timeline."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "マルチカムの音声は切り替えたカメラに合わせて変わり、レコーダーの音声はタイムラインでその下に専用のトラックを持ちます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "멀티캠 사운드는 컷한 카메라를 따라가고, 녹음기 사운드는 타임라인에서 그 아래 자체 트랙에 놓입니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Het geluid van de multicam volgt de camera waarnaar je knipt, en het recordergeluid krijgt een eigen spoor eronder in de tijdlijn."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O som do multicâmera segue a câmera para a qual você corta, e o som do gravador ganha uma faixa própria abaixo dele na linha do tempo."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "多机位片段的声音跟随你切换到的摄像机，录音机的声音在时间线中位于其下方的独立轨道上。"
           }
         }
       }

@@ -79,6 +79,15 @@ extension PhotoSelfTest {
         check("sync send: a multicam clip is asked for with every clip at its place, in a timeline", multicam["action"] as? String == "multicam"
               && asked.count == placements.count && asked.first?[1] as? Int == 90000 + placements[0].record
               && multicam["startTimecode"] as? String == "01:00:00:00" && multicam["timeline"] as? String == "T", "\(asked.prefix(3))")
+        let recorder = CameraSyncExport.Placement(clip: clip("s.wav", start: 0, video: false), camera: "S", videoTrack: nil, audioTrack: 3, record: 0, frames: 2500, recorder: true)
+        let withSound = CameraSyncExport.multicamInstruction(name: "M", used: placements + [recorder], label: "D", rate: 25, first: 90000, drop: false,
+                                                             timeline: "T", options: options, rushes: "02 Rushes")
+        let sound = withSound["sound"] as? [[String: Any]] ?? []
+        let alone = CameraSyncExport.multicamInstruction(name: "M", used: placements + [recorder], label: "D", rate: 25, first: 90000, drop: false,
+                                                         timeline: nil, options: options, rushes: "02 Rushes")
+        check("sync send: in a timeline, the recorder's sound goes under the multicam (its own track 2), not in a multicam alone",
+              sound.count == 1 && sound.first?["track"] as? Int == 2 && sound.first?["mediaType"] as? Int == 2 && sound.first?["path"] as? String == "/m/s.wav"
+              && (alone["sound"] as? [Any])?.isEmpty == true && (multicam["sound"] as? [Any])?.isEmpty == true, "\(sound)")
         check("sync send: a multicam clip needs DaVinci Resolve 21.1", !ResolveInfo(version: [21, 0, 5]).supportsMulticam && ResolveInfo(version: [21, 1, 0]).supportsMulticam && ResolveInfo(version: [22, 0]).supportsMulticam)
     }
 }

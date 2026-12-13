@@ -7,6 +7,10 @@ import SwiftUI
 extension WhatsNew {
     static var studioReleases: [Release] {
         [
+            Release(version: "4.1.4", items: [
+                Item(symbol: "waveform", title: String(localized: "Recorder sound under the multicam"),
+                     detail: String(localized: "The multicam's sound follows the camera you cut to, and the recorder's sound gets its own track under it in the timeline.")),
+            ]),
             Release(version: "4.1.3", items: [
                 Item(symbol: "square.grid.2x2", title: String(localized: "The whole sync as one multicam"),
                      detail: String(localized: "Every clip of each camera sits at its synced place in the multicam clip, and Both puts that multicam in a timeline.")),
