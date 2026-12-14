@@ -238108,6 +238108,64 @@
         }
       }
     },
+    "Pluck can now update itself to versions checked by Apple, which macOS opens without a warning." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck kann sich jetzt auf Versionen aktualisieren, die Apple geprüft hat und die macOS ohne Warnung öffnet."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck ya puede actualizarse a versiones revisadas por Apple, que macOS abre sin advertencias."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck peut désormais se mettre à jour vers des versions vérifiées par Apple, que macOS ouvre sans avertissement."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck ora può aggiornarsi a versioni controllate da Apple, che macOS apre senza avvisi."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck は Apple が確認したバージョンに自動でアップデートできるようになり、macOS は警告なしで開きます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이제 Pluck은 Apple이 확인한 버전으로 스스로 업데이트할 수 있으며, macOS는 경고 없이 엽니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck kan zichzelf nu bijwerken naar versies die Apple heeft gecontroleerd, die macOS zonder waarschuwing opent."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Pluck agora pode se atualizar para versões verificadas pela Apple, que o macOS abre sem aviso."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck 现在可以自动更新到经 Apple 检查的版本，macOS 打开时不会显示警告。"
+          }
+        }
+      }
+    },
     "Pluck can now use the logins from Firefox Nightly and Google Chrome Beta. Pick one in Settings under Use cookies from." : {
       "extractionState" : "stale",
       "localizations" : {
@@ -254065,6 +254123,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "就绪"
+          }
+        }
+      }
+    },
+    "Ready for notarized updates" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bereit für notarisierte Updates"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Listo para actualizaciones notarizadas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prêt pour les mises à jour notariées"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pronto per aggiornamenti notarizzati"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "公証済みアップデートに対応"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "공증된 업데이트 준비 완료"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Klaar voor genotariseerde updates"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pronto para atualizações notarizadas"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已支持经过公证的更新"
           }
         }
       }

@@ -7,6 +7,10 @@ import SwiftUI
 extension WhatsNew {
     static var studioReleases: [Release] {
         [
+            Release(version: "4.1.5", items: [
+                Item(symbol: "checkmark.seal", title: String(localized: "Ready for notarized updates"),
+                     detail: String(localized: "Pluck can now update itself to versions checked by Apple, which macOS opens without a warning.")),
+            ]),
             Release(version: "4.1.4", items: [
                 Item(symbol: "waveform", title: String(localized: "Recorder sound under the multicam"),
                      detail: String(localized: "The multicam's sound follows the camera you cut to, and the recorder's sound gets its own track under it in the timeline.")),

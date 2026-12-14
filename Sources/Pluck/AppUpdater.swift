@@ -389,12 +389,16 @@ final class AppUpdater {
         return !mustBeNewer || isNewer(inside, than: current)
     }
 
-    /// The right app, signed with the same certificate as this copy (a checksum from the same
-    /// release page only proves the download is what that page lists).
-    nonisolated private static func verify(_ app: URL, against mine: URL = Bundle.main.bundleURL) throws {
+    /// Pluck's Developer ID team: releases are signed (and notarized) with it after the ones signed with the
+    /// "Pluck Code Signing" certificate.
+    nonisolated static let developerTeam = "K9X9J44FQ6"
+
+    /// The right app, signed with the same certificate as this copy or with Pluck's Developer ID (a checksum from
+    /// the same release page only proves the download is what that page lists).
+    nonisolated static func verify(_ app: URL, against mine: URL = Bundle.main.bundleURL) throws {
         guard Bundle(url: app)?.bundleIdentifier == (Bundle(url: mine)?.bundleIdentifier ?? "be.wideopen.pluck") else { throw Failure.badBundle }
         if let own = CodeSignature.leafCertificate(mine, validate: false) {
-            guard CodeSignature.leafCertificate(app, validate: true) == own else { throw Failure.badSignature }
+            guard CodeSignature.leafCertificate(app, validate: true) == own || CodeSignature.isSigned(app, byTeam: developerTeam) else { throw Failure.badSignature }
         } else {
             print("Pluck update: this copy isn't signed with a certificate (a test build), so the update's signature isn't compared")
         }
