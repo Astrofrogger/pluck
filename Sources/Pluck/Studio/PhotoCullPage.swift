@@ -10,7 +10,7 @@ struct CullMoment: Identifiable, Equatable {
     let id: String
     let members: [String]
     let top: String
-    /// The ranking's strongest quarter (at least one), best first.
+    /// The best frame of each look (at least one), best first.
     var onTop: [String] = []
 
     /// Every photo in its moment (photos on their own are moments of one), in the photos' order.
@@ -23,7 +23,7 @@ struct CullMoment: Identifiable, Equatable {
             let key = listing.moment[path] ?? path
             if tops[key] == nil { tops[key] = path }
         }
-        // The listing shows each closed moment's top quarter, best first.
+        // The listing shows each closed moment's top photos, best first.
         var shownOnTop: [String: [String]] = [:]
         for path in listing.paths { shownOnTop[listing.moment[path] ?? path, default: []].append(path) }
         for path in photos {
@@ -702,9 +702,9 @@ struct CullFaceStrip: View {
 
 /// How strictly Auto Cull keeps.
 enum CullStrictness: String, CaseIterable {
-    /// Each moment's top quarter kept; of the rest only soft photos and closed eyes rejected.
+    /// The best frame of each look kept; of the rest only soft photos and closed eyes rejected.
     case gentle
-    /// Each moment's top quarter kept, the rest rejected.
+    /// The best frame of each look kept, the rest rejected.
     case balanced
     /// Only each moment's top pick kept, the rest rejected.
     case strict
@@ -757,8 +757,8 @@ private struct CullAuto: View {
                     .fixedSize()
             }
             .padding(16)
-            Text(level == .gentle ? "Keeps the best quarter of each moment; rejects only soft photos and closed eyes."
-                 : level == .balanced ? "Keeps the best quarter of each moment; rejects the rest."
+            Text(level == .gentle ? "Keeps the best frame of each look; rejects only soft photos and closed eyes."
+                 : level == .balanced ? "Keeps the best frame of each look; rejects the rest."
                  : "Keeps only the best photo of each moment; rejects the rest.")
                 .font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.bottom, 8)

@@ -5,7 +5,7 @@ import Foundation
 import TabularData
 
 /// Trains a style from Lightroom collections (keeper = rated 1 or more) and measures it honestly: on
-/// collections it didn't learn from, how many keepers land in the top quarter of their moment.
+/// collections it didn't learn from, how many keepers land on top of their moment.
 /// Works on Lightroom's 750 px previews, read-only; a photo with no preview is skipped and counted.
 enum PhotoStyleTrainer {
     enum Failure: Error {
@@ -95,7 +95,7 @@ enum PhotoStyleTrainer {
                 if let model = try? fit(learn, rows: rows, kept: kept, iterations: iterations) {
                     let ranker = PhotoRanker(model: model)
                     for moment in held.flatMap({ moments[$0] ?? [] }) {
-                        let top = PhotoMoments.split(moment, scores: ranker.scores(moment, checks: checks)).top
+                        let top = PhotoMoments.split(moment, scores: ranker.scores(moment, checks: checks), checks: checks).top
                         keepers += moment.filter { kept[$0] == true }.count
                         keepersOnTop += top.filter { kept[$0] == true }.count
                         measuredPhotos += moment.count

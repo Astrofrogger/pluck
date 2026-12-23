@@ -14,7 +14,7 @@ struct PhotoStyle: Codable, Identifiable, Hashable {
     /// Photos learned from, and photos left out because Lightroom had no preview of them.
     var photos = 0
     var skipped = 0
-    /// The share of keepers shown on top (the top quarter of each moment), measured on collections
+    /// The share of keepers shown on top (the best frame of each look in a moment), measured on collections
     /// the model didn't learn from. Nil until trained, or with only one collection.
     var covered: Double?
     /// The share of photos shown on top in that same measure.

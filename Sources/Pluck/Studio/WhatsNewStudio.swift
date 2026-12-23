@@ -7,6 +7,12 @@ import SwiftUI
 extension WhatsNew {
     static var studioReleases: [Release] {
         [
+            Release(version: "4.1.7", items: [
+                Item(symbol: "eraser", title: String(localized: "Cleaner Remove"),
+                     detail: String(localized: "Removing something between light and dark surroundings no longer leaves a grey or brown patch.")),
+                Item(symbol: "square.stack", title: String(localized: "One of each look"),
+                     detail: String(localized: "Culling shows the best frame of each different look in a moment, instead of several that are almost the same. Balanced Auto Cull keeps those too.")),
+            ]),
             Release(version: "4.1.6", items: [
                 Item(symbol: "checkmark.seal", title: String(localized: "Checked by Apple"),
                      detail: String(localized: "Pluck now opens without a warning. This once, macOS may ask again for your password and for access to your disk and folders.")),

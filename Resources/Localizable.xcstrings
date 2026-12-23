@@ -160387,118 +160387,118 @@
         }
       }
     },
-    "Keeps the best quarter of each moment; rejects only soft photos and closed eyes." : {
+    "Keeps the best frame of each look; rejects only soft photos and closed eyes." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Behält das beste Viertel jedes Moments; sortiert nur unscharfe Fotos und geschlossene Augen aus."
+            "value" : "Behält von jedem Motiv das beste Bild; sortiert nur unscharfe Fotos und geschlossene Augen aus."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Conserva el mejor cuarto de cada momento; solo rechaza fotos desenfocadas y ojos cerrados."
+            "value" : "Conserva la mejor toma de cada imagen parecida; solo rechaza fotos desenfocadas y ojos cerrados."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Garde le meilleur quart de chaque moment ; ne rejette que les photos floues et les yeux fermés."
+            "value" : "Garde la meilleure photo parmi les semblables ; ne rejette que les photos floues et les yeux fermés."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tiene il quarto migliore di ogni momento; scarta solo foto sfocate e occhi chiusi."
+            "value" : "Tiene la foto migliore tra quelle simili; scarta solo foto sfocate e occhi chiusi."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "各瞬間の上位4分の1を残し、ピンボケと目つぶりだけを除外します。"
+            "value" : "似た写真の中から一番良い1枚を残し、ピンボケと目つぶりだけを除外します。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "각 순간의 상위 4분의 1을 남기고, 흐린 사진과 눈 감은 사진만 거부합니다."
+            "value" : "비슷한 사진 중 가장 좋은 한 장만 남기고, 흐린 사진과 눈 감은 사진만 거부합니다."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bewaart het beste kwart van elk moment; wijst alleen onscherpe foto’s en gesloten ogen af."
+            "value" : "Bewaart van gelijkende foto’s de beste; wijst alleen onscherpe foto’s en gesloten ogen af."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mantém o melhor quarto de cada momento; rejeita só fotos desfocadas e olhos fechados."
+            "value" : "Mantém a melhor foto entre as parecidas; rejeita só fotos desfocadas e olhos fechados."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "保留每个瞬间最好的四分之一；只拒绝模糊照片和闭眼照片。"
+            "value" : "相似照片中只保留最好的一张；只拒绝模糊照片和闭眼照片。"
           }
         }
       }
     },
-    "Keeps the best quarter of each moment; rejects the rest." : {
+    "Keeps the best frame of each look; rejects the rest." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Behält das beste Viertel jedes Moments; sortiert den Rest aus."
+            "value" : "Behält von jedem Motiv das beste Bild; sortiert den Rest aus."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Conserva el mejor cuarto de cada momento; rechaza el resto."
+            "value" : "Conserva la mejor toma de cada imagen parecida; rechaza el resto."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Garde le meilleur quart de chaque moment ; rejette le reste."
+            "value" : "Garde la meilleure photo parmi les semblables ; rejette le reste."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tiene il quarto migliore di ogni momento; scarta il resto."
+            "value" : "Tiene la foto migliore tra quelle simili; scarta il resto."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "各瞬間の上位4分の1を残し、残りを除外します。"
+            "value" : "似た写真の中から一番良い1枚を残し、残りを除外します。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "각 순간의 상위 4분의 1을 남기고 나머지는 거부합니다."
+            "value" : "비슷한 사진 중 가장 좋은 한 장만 남기고 나머지는 거부합니다."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bewaart het beste kwart van elk moment; wijst de rest af."
+            "value" : "Bewaart van gelijkende foto’s de beste; wijst de rest af."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mantém o melhor quarto de cada momento; rejeita o resto."
+            "value" : "Mantém a melhor foto entre as parecidas; rejeita o resto."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "保留每个瞬间最好的四分之一；拒绝其余照片。"
+            "value" : "相似照片中只保留最好的一张；拒绝其余照片。"
           }
         }
       }
@@ -391262,6 +391262,238 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "● 在线 · 中继"
+          }
+        }
+      }
+    },
+    "Cleaner Remove" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saubereres Entfernen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminar más limpio"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suppression plus propre"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimozione più pulita"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "よりきれいな削除"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "더 깔끔한 제거"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schoner verwijderen"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remoção mais limpa"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除更干净"
+          }
+        }
+      }
+    },
+    "Removing something between light and dark surroundings no longer leaves a grey or brown patch." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn du etwas zwischen hellen und dunklen Bereichen entfernst, bleibt kein grauer oder brauner Fleck mehr zurück."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Al eliminar algo entre zonas claras y oscuras ya no queda una mancha gris o marrón."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supprimer un élément entre des zones claires et sombres ne laisse plus de tache grise ou brune."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovendo qualcosa tra zone chiare e scure non resta più una macchia grigia o marrone."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "明るい部分と暗い部分の間にあるものを削除しても、灰色や茶色の跡が残らなくなりました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "밝은 부분과 어두운 부분 사이의 대상을 제거해도 회색이나 갈색 얼룩이 남지 않습니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Iets verwijderen tussen lichte en donkere delen laat geen grijze of bruine vlek meer achter."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remover algo entre áreas claras e escuras não deixa mais uma mancha cinza ou marrom."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除明暗区域之间的物体时，不再留下灰色或棕色的痕迹。"
+          }
+        }
+      }
+    },
+    "One of each look" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Von jedem Motiv das beste Bild"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Una de cada toma distinta"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Une photo de chaque vue"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Una foto per ogni scatto diverso"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "違う写真を1枚ずつ"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "서로 다른 사진을 한 장씩"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Van elk beeld de beste"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uma de cada foto diferente"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "每种画面各一张"
+          }
+        }
+      }
+    },
+    "Culling shows the best frame of each different look in a moment, instead of several that are almost the same. Balanced Auto Cull keeps those too." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Beim Sichten siehst du von jedem Motiv eines Moments das beste Bild statt mehrerer fast gleicher. Auch „Automatisch aussortieren“ auf „Ausgewogen“ behält sie."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Al seleccionar ves la mejor foto de cada imagen distinta de un momento, en lugar de varias casi iguales. La selección automática en Equilibrado también las conserva."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Au tri, tu vois la meilleure photo de chaque vue différente d’un moment, au lieu de plusieurs presque identiques. Le tri automatique sur Équilibré les garde aussi."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nella selezione vedi la foto migliore di ogni scatto diverso di un momento, invece di tante quasi uguali. Anche la selezione automatica su Bilanciata le tiene."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選別では、ほぼ同じ写真を何枚も並べる代わりに、モーメントごとに違う写真のベストを1枚ずつ表示します。自動選別の「バランス」でも残ります。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선별할 때 거의 똑같은 사진 여러 장 대신, 순간마다 서로 다른 사진의 가장 좋은 한 장씩을 보여줍니다. 자동 선별의 ‘균형’도 이 사진들을 남깁니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bij het selecteren zie je van elk verschillend beeld in een moment de beste foto, in plaats van meerdere die bijna gelijk zijn. Automatisch schiften op Gebalanceerd bewaart die ook."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Na seleção, você vê a melhor foto de cada imagem diferente de um momento, em vez de várias quase iguais. A seleção automática em Equilibrado também as mantém."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "筛选时，每个片段中的每种不同画面只显示最好的一张，而不是好几张几乎相同的照片。自动筛选的“均衡”也会保留它们。"
           }
         }
       }

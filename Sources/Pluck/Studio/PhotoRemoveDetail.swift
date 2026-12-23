@@ -46,6 +46,10 @@ enum PhotoRemoveDetail {
     nonisolated(unsafe) private static let blend = CIColorKernel(source: """
         kernel vec4 blend(__sample a, __sample b, float w) { return vec4(mix(a.rgb, b.rgb, w), 1.0); }
         """)!
+    /// a moved towards b by w, at most `most`.
+    nonisolated(unsafe) private static let nudged = CIColorKernel(source: """
+        kernel vec4 nudged(__sample a, __sample b, float w, float most) { return vec4(a.rgb + clamp(b.rgb - a.rgb, -most, most) * w, 1.0); }
+        """)!
     /// The fine layer squared on the band round the hole (none elsewhere).
     nonisolated(unsafe) private static let squared = CIColorKernel(source: """
         kernel vec4 squared(__sample c, __sample outer, __sample hole) {
@@ -71,7 +75,7 @@ enum PhotoRemoveDetail {
         let lowO = o.applyingGaussianBlur(sigma: sigma)
         let ringBox = holeBox.insetBy(dx: -CGFloat(sigma) * 4 - 8, dy: -CGFloat(sigma) * 4 - 8).intersection(e)
         // (Made crisp before the blur, so its edge comes out as soft as the photo's own at that blur.)
-        let (crisp, twoTones, tones) = sharpened(f.cropped(to: square), around: ringed.apply(extent: ringBox, arguments: [lowO, band, hole, -1])!, hole: hole, box: ringBox, context: context)
+        let (crisp, twoTones, tones, plain) = sharpened(f.cropped(to: square), around: ringed.apply(extent: ringBox, arguments: [lowO, band, hole, -1])!, hole: hole, box: ringBox, context: context)
         let lowF = crisp.clampedToExtent().applyingGaussianBlur(sigma: sigma)
         func minus(_ a: CIImage, _ b: CIImage) -> CIImage { difference.apply(extent: e, arguments: [a, b])! }
         let fineO = minus(o, lowO)
@@ -127,7 +131,11 @@ enum PhotoRemoveDetail {
         let even = membrane.apply(extent: e, arguments: [shape, around])!
         let evenShift = vector(gapOf(mean(lowO, ringOnly, ringBox), mean(even, hole, holeBox)))
         let evened = offset.apply(extent: e, arguments: [even, hole, evenShift, evenShift, toneA, toneB, 0])!
-        let shiftedF = twoTones >= 1 ? moved : blend.apply(extent: e, arguments: [moved, evened, 1 - twoTones])!
+        // Only as far as the band is even or two clear tones, and never more than those few percent: with mixed surroundings
+        // (a white dome with dark beams, a yellow rim on a black floor) their average is no guide, and the whole fill was
+        // pulled to it (a grey patch on white, a brown one on black).
+        let matched = twoTones >= 1 ? moved : blend.apply(extent: e, arguments: [moved, evened, 1 - twoTones])!
+        let shiftedF = nudged.apply(extent: e, arguments: [lowF, matched, max(plain, twoTones), 0.06])!
         // The membrane: what the photo's broad light is minus the fill's, on the band just outside the hole, spread in.
         let reach = Double(max(holeBox.width, holeBox.height)) * 0.25
         let gap = banded.apply(extent: e, arguments: [minus(lowO, shiftedF), band, hole])!
@@ -151,9 +159,9 @@ enum PhotoRemoveDetail {
     /// Two regions meeting at an edge (a table and the wall behind it): where the photo round the hole is two clear tones,
     /// the fill's soft blend between them is made a crisp step (along the line between the two, at its middle, so the fill's
     /// own shading stays); textures that aren't two clear tones are left as they are.
-    /// (Also how clearly two tones the band is, 0…1.)
-    private static func sharpened(_ low: CIImage, around: CIImage, hole: CIImage, box: CGRect, context: CIContext) -> (CIImage, Float, (CIVector, CIVector)?) {
-        guard let snap, !box.isEmpty else { return (low, 0, nil) }
+    /// (Also how clearly two tones the band is, 0…1, and how even it is, 0…1.)
+    private static func sharpened(_ low: CIImage, around: CIImage, hole: CIImage, box: CGRect, context: CIContext) -> (CIImage, Float, (CIVector, CIVector)?, Float) {
+        guard let snap, !box.isEmpty else { return (low, 0, nil, 0) }
         // The band's tones, on a copy at most 400 px across (nearest pixels: the band's edge isn't mixed with what's outside).
         let k = min(1, 400 / max(box.width, box.height))
         let small = around.samplingNearest().transformed(by: CGAffineTransform(translationX: -box.minX, y: -box.minY).concatenating(CGAffineTransform(scaleX: k, y: k)))
@@ -161,8 +169,19 @@ enum PhotoRemoveDetail {
         var p = [Float](repeating: 0, count: w * h * 4)
         context.render(small, toBitmap: &p, rowBytes: w * 16, bounds: CGRect(x: 0, y: 0, width: w, height: h), format: .RGBAf, colorSpace: nil)
         var points: [SIMD3<Float>] = []
-        for i in stride(from: 0, to: w * h, by: 1) where p[i * 4] >= 0 && p[i * 4 + 1] >= 0 && p[i * 4 + 2] >= 0 { points.append(SIMD3(p[i * 4], p[i * 4 + 1], p[i * 4 + 2])) }
-        guard points.count >= 32 else { return (low, 0, nil) }
+        var sides = [(sum: SIMD3<Float>, count: Float)](repeating: (.zero, 0), count: 8)
+        for i in stride(from: 0, to: w * h, by: 1) where p[i * 4] >= 0 && p[i * 4 + 1] >= 0 && p[i * 4 + 2] >= 0 {
+            let v = SIMD3(p[i * 4], p[i * 4 + 1], p[i * 4 + 2]); points.append(v)
+            let side = Int((atan2(Float(i / w) - Float(h) / 2, Float(i % w) - Float(w) / 2) / .pi + 1) * 4) % 8
+            sides[side].sum += v; sides[side].count += 1
+        }
+        guard points.count >= 32 else { return (low, 0, nil, 0) }
+        let mean = points.reduce(SIMD3<Float>(), +) / Float(points.count)
+        // (Little variation at all: a wall, a sky from blue to orange. Or each eighth's average close to the whole: bricks and
+        // print are the same all round, a beam on one side isn't.)
+        let varied = (points.reduce(Float(0)) { $0 + simd_length_squared($1 - mean) } / Float(points.count)).squareRoot()
+        let uneven = (sides.reduce(Float(0)) { $1.count > 0 ? $0 + simd_length_squared($1.sum / $1.count - mean) * $1.count : $0 } / Float(points.count)).squareRoot()
+        let plain = min(max((0.12 - varied) / 0.06, (0.08 - uneven) / 0.04, 0), 1)
         // Two groups (k-means from the darkest and the brightest).
         func luma(_ v: SIMD3<Float>) -> Float { 0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z }
         var a = points.min { luma($0) < luma($1) }!, b = points.max { luma($0) < luma($1) }!
@@ -173,16 +192,16 @@ enum PhotoRemoveDetail {
                 let da = simd_length_squared(v - a), db = simd_length_squared(v - b)
                 if da < db { sa += v; na += 1; sq += da } else { sb += v; nb += 1; sq += db }
             }
-            guard na > 0, nb > 0 else { return (low, 0, nil) }
+            guard na > 0, nb > 0 else { return (low, 0, nil, plain) }
             a = sa / na; b = sb / nb; spread = (sq / Float(points.count)).squareRoot()
             // (Each a fair share of the band: a few odd pixels aren't a region.)
-            if min(na, nb) < Float(points.count) * 0.1 { return (low, 0, nil) }
+            if min(na, nb) < Float(points.count) * 0.1 { return (low, 0, nil, plain) }
         }
         // How clearly two: their distance against the spread within them (texture and grain).
         let strength = Float(min(max((simd_length(b - a) / max(spread, 1e-4) - 6) / 4, 0), 1))
-        guard strength > 0 else { return (low, 0, nil) }
+        guard strength > 0 else { return (low, 0, nil, plain) }
         let tones = (CIVector(x: CGFloat(a.x), y: CGFloat(a.y), z: CGFloat(a.z)), CIVector(x: CGFloat(b.x), y: CGFloat(b.y), z: CGFloat(b.z)))
-        return (snap.apply(extent: low.extent, arguments: [low, hole, tones.0, tones.1, strength]) ?? low, strength, tones)
+        return (snap.apply(extent: low.extent, arguments: [low, hole, tones.0, tones.1, strength]) ?? low, strength, tones, plain)
     }
     nonisolated(unsafe) private static let snap = CIColorKernel(source: """
         kernel vec4 snap(__sample v, __sample hole, vec3 a, vec3 b, float strength) {

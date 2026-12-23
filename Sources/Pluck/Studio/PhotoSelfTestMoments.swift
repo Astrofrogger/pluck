@@ -98,7 +98,7 @@ extension PhotoSelfTest {
     }
 
     static func ranking() {
-        check("top quarter of a moment", [1, 2, 3, 8, 20, 300].map { PhotoMoments.onTop(count: $0) } == [1, 1, 1, 2, 5, 75],
+        check("no prints: top quarter of a moment", [1, 2, 3, 8, 20, 300].map { PhotoMoments.onTop(count: $0) } == [1, 1, 1, 2, 5, 75],
               "1, 1, 1, 2, 5, 75; got \([1, 2, 3, 8, 20, 300].map { PhotoMoments.onTop(count: $0) })")
 
         // Four moments of 1, 3, 8 and 300 frames, sharper the higher the number.
@@ -119,7 +119,7 @@ extension PhotoSelfTest {
             let listed = expanded.map(\.path).filter { byPath[$0] != nil }.map { byPath[$0]! }
             return zip(listed, listed.dropFirst()).allSatisfy { $0 >= $1 }
         }
-        let tops = PhotoMoments.split(moments[3], scores: PhotoRanker.builtIn.scores(moments[3], checks: checks))
+        let tops = PhotoMoments.split(moments[3], scores: PhotoRanker.builtIn.scores(moments[3], checks: checks), checks: checks)
         check("stacks lose nothing", collapsed.count == 1 + 1 + 2 + 75 && collapsed.count + stacked == 312 && Set(collapsed.map(\.path)).isSubset(of: input)
               && Set(tops.top + tops.rest) == Set(moments[3]) && expanded.count == 312 && Set(expanded.map(\.path)) == input && expanded.allSatisfy { $0.stacked == 0 } && ordered,
               "top photos plus stacked = 312, expanded lists all 312, best first; got \(collapsed.count) + \(stacked), expanded \(expanded.count), ordered \(ordered)")
@@ -142,7 +142,7 @@ extension PhotoSelfTest {
         let shown = PhotoMoments.visible(groups, ranker: .builtIn, checks: big, expanded: [])
         let took = Date().timeIntervalSince(start)
         let hidden = shown.reduce(0) { $0 + $1.stacked }
-        check("300 frames stay quick", took < 0.5 && groups.count == 30 && shown.count == 30 * 25 && shown.count + hidden == 3000,
+        check("300 frames stay quick", took < 0.5 && groups.count == 30 && shown.count == 30 && shown.count + hidden == 3000,
               "3,000 photos grouped and ranked in under 0.5 s; got \(took) s, \(groups.count) moments, \(shown.count) on top, \(hidden) stacked")
 
         // The page's list: three moments (8, 4 and 1 photos, 5 min apart) and two photos with no check yet.
@@ -161,11 +161,11 @@ extension PhotoSelfTest {
         let moment0 = Set((0..<8).map { "v0-\($0)" })
         let unique = closed.paths.count == Set(closed.paths).count && opened.paths.count == Set(opened.paths).count
         let opens = opened.paths.filter { moment0.contains($0) }
-        check("moments view keeps every photo", closed.paths.count == 2 + 1 + 1 + 2 && closed.stacked.values.reduce(0, +) == 6 + 3
+        check("moments view keeps every photo", closed.paths.count == 1 + 1 + 1 + 2 && closed.stacked.values.reduce(0, +) == 7 + 3
               && Set(closed.paths).isSubset(of: Set(source)) && closed.paths.contains("new-1") && closed.paths.contains("new-2")
               && opened.paths.count == 8 + 1 + 1 + 2 && Set(opens) == moment0 && opened.opened.count == 1 && opened.stacked.values.reduce(0, +) == 3
               && opened.moment["v0-5"] == "v0-0" && closed.moment["new-1"] == nil && unique,
-              "collapsed: 2 + 1 + 1 tops and the 2 new photos, 9 stacked; open the first: its 8 plus 1, 1, 2, none twice; got \(closed.paths.count) collapsed, \(opened.paths.count) open, unique \(unique)")
+              "collapsed: 1 + 1 + 1 tops (each moment is one look) and the 2 new photos, 10 stacked; open the first: its 8 plus 1, 1, 2, none twice; got \(closed.paths.count) collapsed, \(opened.paths.count) open, unique \(unique)")
 
         // The page's cache gives the same list, and an opened moment stays open when a new photo becomes its first.
         let cache = MomentsCache()
@@ -182,8 +182,14 @@ extension PhotoSelfTest {
         // Same picture, eyes closed against open.
         let pair = ["closed": made(0, faceQuality: 0.6, eyesOpen: 0.05), "open": made(0, faceQuality: 0.6, eyesOpen: 0.3)]
         let scores = PhotoRanker.builtIn.scores(["closed", "open"], checks: pair)
-        let split = PhotoMoments.split(["closed", "open"], scores: scores)
+        let split = PhotoMoments.split(["closed", "open"], scores: scores, checks: pair)
         check("built-in prefers open eyes", scores[1] > scores[0] && split.top == ["open"] && split.rest == ["closed"], "open ranks first; got \(scores)")
+
+        // Three near-copies and one other look: the best copy and the other look on top, not two copies.
+        let looks = ["1": made(0, print: spot(0), sharpness: 0.04), "2": made(0.2, print: spot(0.05), sharpness: 0.05), "3": made(0.4, print: spot(0.1), sharpness: 0.03),
+                     "4": made(0.6, print: spot(0.5), sharpness: 0.01)]
+        let each = ["1", "2", "3", "4"], byLook = PhotoMoments.split(each, scores: [3, 4, 2, 1], checks: looks)
+        check("one of each look on top", byLook.top == ["2", "4"] && byLook.rest == ["1", "3"], "2 and 4 on top; got \(byLook)")
 
         let features = PhotoRanker.relativeFeatures(["a", "b"], checks: ["a": made(0, sharpness: 0.03), "b": made(1, sharpness: 0.01)])
         check("moment features", features[0]["rank_sharp"] == 0 && features[1]["rank_sharp"] == 1 && features[0]["momSize"] == 2 && abs((features[1]["diff_sharp"] ?? 0) - 0.02) < 1e-9

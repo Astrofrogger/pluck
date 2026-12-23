@@ -6,6 +6,16 @@ import ImageIO
 /// blurred trees behind it, and marks the cat as the sharpest spot.
 extension PhotoSelfTest {
     static func cullTest() async {
+        // Auto Cull: a moment of four (two on top), and a photo on its own; nothing decided yet.
+        let a = "/tmp/pluck-cull/a.jpg", b = "/tmp/pluck-cull/b.jpg", c = "/tmp/pluck-cull/c.jpg", d = "/tmp/pluck-cull/d.jpg", e = "/tmp/pluck-cull/e.jpg"
+        let moments = [CullMoment(id: a, members: [a, b, c, d], top: a, onTop: [a, b]), CullMoment(id: e, members: [e], top: e, onTop: [e])]
+        let strict = autoCull(moments, strictness: .strict, checks: PhotoChecks.shared, catalog: PhotoCatalog.shared)
+        let balanced = autoCull(moments, strictness: .balanced, checks: PhotoChecks.shared, catalog: PhotoCatalog.shared)
+        let gentle = autoCull(moments, strictness: .gentle, checks: PhotoChecks.shared, catalog: PhotoCatalog.shared)
+        check("cull: strict keeps only the top pick", Set(strict.keep) == [a, e] && Set(strict.reject) == [b, c, d], "\(strict)")
+        check("cull: balanced keeps what's on top", Set(balanced.keep) == [a, b, e] && Set(balanced.reject) == [c, d], "\(balanced)")
+        check("cull: gentle rejects nothing that looks fine", Set(gentle.keep) == [a, b, e] && gentle.reject.isEmpty, "\(gentle)")
+
         let raw = URL(fileURLWithPath: photos).deletingLastPathComponent().appendingPathComponent("raws/DSC02845.ARW").path
         guard FileManager.default.fileExists(atPath: raw) else { skip("cull", "no RAW"); return }
         guard let size = CullCache.pixelSize(of: raw), let full = await CullCache.shared.full(raw) else { check("cull: full size", false); return }
@@ -46,15 +56,5 @@ extension PhotoSelfTest {
             check("cull: the face's eyes are open", sharp.open == true, "\(String(describing: sharp.open))")
             check("cull: a blurred face measures softer", (blurred?.sharpness ?? 1) < sharp.sharpness * 0.5, "\(sharp.sharpness) → \(blurred?.sharpness ?? -1)")
         } else { skip("cull: faces", "no face found") }
-
-        // Auto Cull: a moment of four (two on top), and a photo on its own; nothing decided yet.
-        let a = "/tmp/pluck-cull/a.jpg", b = "/tmp/pluck-cull/b.jpg", c = "/tmp/pluck-cull/c.jpg", d = "/tmp/pluck-cull/d.jpg", e = "/tmp/pluck-cull/e.jpg"
-        let moments = [CullMoment(id: a, members: [a, b, c, d], top: a, onTop: [a, b]), CullMoment(id: e, members: [e], top: e, onTop: [e])]
-        let strict = autoCull(moments, strictness: .strict, checks: PhotoChecks.shared, catalog: PhotoCatalog.shared)
-        let balanced = autoCull(moments, strictness: .balanced, checks: PhotoChecks.shared, catalog: PhotoCatalog.shared)
-        let gentle = autoCull(moments, strictness: .gentle, checks: PhotoChecks.shared, catalog: PhotoCatalog.shared)
-        check("cull: strict keeps only the top pick", Set(strict.keep) == [a, e] && Set(strict.reject) == [b, c, d], "\(strict)")
-        check("cull: balanced keeps the top quarter", Set(balanced.keep) == [a, b, e] && Set(balanced.reject) == [c, d], "\(balanced)")
-        check("cull: gentle rejects nothing that looks fine", Set(gentle.keep) == [a, b, e] && gentle.reject.isEmpty, "\(gentle)")
     }
 }

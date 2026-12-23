@@ -35,6 +35,24 @@ extension PhotoSelfTest {
             check("remove: a damaged model is taken away, Try Again shown", filled == nil && !PhotoRemove.isReady && failed, "\(state) \(PhotoRemove.isReady)")
             try? FileManager.default.removeItem(at: PhotoRemove.compiled)
         }
+        // Mixed surroundings (white with a dark beam, half the ring each): a good fill keeps its own light (it was pulled to
+        // the ring's average: a grey patch on white). No model needed.
+        do {
+            let all = CGRect(x: 0, y: 0, width: 900, height: 900), box = CGRect(x: 300, y: 300, width: 300, height: 300)
+            func flat(_ v: CGFloat, _ r: CGRect) -> CIImage { CIImage(color: CIColor(red: v, green: v, blue: v)).cropped(to: r) }
+            let photo = flat(0.02, CGRect(x: 610, y: 0, width: 290, height: 900)).composited(over: flat(0.5, CGRect(x: 0, y: 610, width: 900, height: 290)))
+                .composited(over: flat(0.95, all))
+            let hole = flat(1, box).composited(over: flat(0, all)), band = flat(1, box.insetBy(dx: -30, dy: -30)).composited(over: flat(0, all))
+            let made = PhotoRemoveDetail.blended(photo, fill: photo, hole: hole, band: band, alpha: hole, holeBox: box, square: all, pixel: 900 / 800, context: PhotoEngine.context)
+            func level(_ i: CIImage) -> Float {
+                var v = [Float](repeating: 0, count: 4)
+                PhotoEngine.context.render(i.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(x: 400, y: 400, z: 100, w: 100)]), toBitmap: &v, rowBytes: 16,
+                                           bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+                return v[1]
+            }
+            let was = level(photo), now = level(made)
+            check("remove: a fill among mixed surroundings keeps its light", abs(now - was) < 0.03 * was, "\(was) → \(now)")
+        }
         guard PhotoRemove.isReady else { skip("remove", "no model"); return }
 
         let context = PhotoEngine.context, square = CGRect(x: 0, y: 0, width: 1200, height: 800)
