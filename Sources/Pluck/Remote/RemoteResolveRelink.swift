@@ -385,7 +385,12 @@ final class RemoteResolve {
         step = String(localized: "Adding to the queue…")
         defer { step = nil }
         var arguments: [String: Any] = ["id": made.id, "version": made.version, "timeline": timeline, "preset": preset,
-                                        "proxies": proxies.map { ["file": $0.file, "share": $0.share, "path": $0.path, "piece": $0.piece == true] }]
+                                        "proxies": proxies.map { proxy -> [String: Any] in
+                                            var item: [String: Any] = ["file": proxy.file, "share": proxy.share, "path": proxy.path, "piece": proxy.piece == true]
+                                            // (A piece's first frame: the office checks its timecode by it.)
+                                            if let first = proxy.first { item["first"] = first }
+                                            return item
+                                        }]
         // (New fields: an office from before ignores them, and refuses with its list as it did.)
         if !files.isEmpty { arguments["files"] = files.map { ["file": $0.file, "share": $0.share, "path": $0.path] } }
         if anyway { arguments["anyway"] = true }

@@ -130,6 +130,8 @@ final class OfficeRenderServer {
     /// (Tests: off answers like a host from before, one question per connection.)
     @ObservationIgnored var keepsConnections = true
     @ObservationIgnored private var watching: Task<Void, Never>?
+    /// Since when Resolve doesn't answer about the render going on.
+    @ObservationIgnored private var silentSince: Date?
     @ObservationIgnored private var loaded = false
 
     private init() {
@@ -748,7 +750,7 @@ final class OfficeRenderServer {
         guard let index = devices.firstIndex(where: { $0.id == id }) else { return }
         devices[index].rights = rights
         devices[index].role = nil
-        devices[index].changed = .now
+        devices[index].changed = OfficeAccess.after(devices[index].changed)
         saveDevices()
         OfficeAccess.shared.changed()
     }
@@ -761,7 +763,7 @@ final class OfficeRenderServer {
         rights.fullTrust = devices[index].allowed.fullTrust
         devices[index].rights = rights
         devices[index].role = role.rawValue
-        devices[index].changed = .now
+        devices[index].changed = OfficeAccess.after(devices[index].changed)
         saveDevices()
         OfficeAccess.shared.changed()
     }
@@ -772,7 +774,7 @@ final class OfficeRenderServer {
         var rights = devices[index].allowed
         rights.fullTrust = on
         devices[index].rights = rights
-        devices[index].changed = .now
+        devices[index].changed = OfficeAccess.after(devices[index].changed)
         saveDevices()
         OfficeAccess.shared.changed()
     }
@@ -782,7 +784,7 @@ final class OfficeRenderServer {
         guard let index = devices.firstIndex(where: { $0.id == id }) else { return }
         let was = devices[index].person
         devices[index].person = person
-        devices[index].changed = .now
+        devices[index].changed = OfficeAccess.after(devices[index].changed)
         followRole(index, wasPerson: was != nil && was != person)
         saveDevices()
         OfficeAccess.shared.changed()
@@ -794,7 +796,7 @@ final class OfficeRenderServer {
         guard !mine.isEmpty else { return }
         for index in mine {
             followRole(index, wasPerson: true)
-            devices[index].changed = .now
+            devices[index].changed = OfficeAccess.after(devices[index].changed)
         }
         saveDevices()
     }
@@ -867,6 +869,7 @@ final class OfficeRenderServer {
             return ["have": have]
         case "send":
             try OfficeActions.require(\.render, device, refusal: OfficeActions.sendRefusal)
+            RemoteKeepAwake.transferred()
             guard let data = (arguments["data"] as? String).flatMap({ Data(base64Encoded: $0) }), data.count <= OfficeLink.uploadChunk else {
                 throw OfficeLink.Failure.office(String(localized: "The request wasn’t complete."))
             }
@@ -877,9 +880,12 @@ final class OfficeRenderServer {
             return ["have": have]
         case "proxyFolders":
             try OfficeActions.require(\.proxies, device)
-            return ["folders": await OfficeProxies.shared.sharedFolders()]
+            return ["folders": await OfficeProxies.shared.sharedFolders().filter { item in
+                (try? RemoteEditHost.share(item["id"])).map { OfficeActions.allowedWithin(\.proxies, device, share: $0) } ?? false
+            }]
         case "proxyMake":
             try OfficeActions.require(\.proxies, device)
+            guard OfficeActions.allowed(\.proxies, device, share: try RemoteEditHost.share(arguments["folder"]), relative: "") else { throw OfficeActions.refused() }
             try OfficeProxies.shared.make(try text(arguments["folder"], 40), format: try proxyFormat(arguments["format"]))
             return ["started": true]
         case "proxyStatus":
@@ -896,6 +902,7 @@ final class OfficeRenderServer {
             guard OfficeActions.allowed(right, device, share: try RemoteEditHost.share(arguments["folder"]), relative: try text(arguments["path"], 1000)) else {
                 throw OfficeActions.refused()
             }
+            RemoteKeepAwake.transferred()
             let piece = try await OfficeProxies.shared.data(try text(arguments["folder"], 40), format: try proxyFormat(arguments["format"]),
                                                             path: try text(arguments["path"], 1000), offset: arguments["offset"] as? Int ?? 0)
             return ["data": piece.data.base64EncodedString(), "size": piece.size]
@@ -928,7 +935,8 @@ final class OfficeRenderServer {
         let target = root.appendingPathComponent(Folders.sanitize(name), isDirectory: true)
         let stamp = Date.now.formatted(.verbatim("\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)).\(minute: .twoDigits)",
                                                  timeZone: .current, calendar: .current))
-        let output = Folders.sanitize(timeline) + " " + stamp
+        // (Two in one minute: never over each other.)
+        let output = RemoteRenderQueue.freeName(Folders.sanitize(timeline) + " " + stamp, in: target)
         let answer = try await resolve(["action": "render", "folder": folder, "name": name, "timeline": timeline,
                                         "preset": preset, "target": target.path, "output": output])
         guard let resolveJob = answer["job"] as? String else { throw OfficeLink.Failure.office(String(localized: "DaVinci Resolve couldn’t start rendering.")) }
@@ -968,6 +976,7 @@ final class OfficeRenderServer {
     /// Asks Resolve how renders are going every few seconds while there are any.
     private func watch() {
         guard watching == nil, jobs.contains(where: { $0.state == .rendering }) else { return }
+        silentSince = nil
         watching = Task {
             while !Task.isCancelled, let busy = jobs.last(where: { $0.state == .rendering }) {
                 await check(busy.project)
@@ -979,7 +988,19 @@ final class OfficeRenderServer {
 
     private func check(_ project: String) async {
         let ids = jobs.filter { $0.state == .rendering && $0.project == project }.map(\.resolveJob)
-        guard let answer = try? await OfficeResolve.run(["action": "status", "name": project, "jobs": ids]) else { return }
+        guard let answer = try? await OfficeResolve.run(["action": "status", "name": project, "jobs": ids]) else {
+            // Resolve not answering for as long as the queue gives it: failed, or every later render would wait for it.
+            let since = silentSince ?? .now
+            silentSince = since
+            guard Date.now.timeIntervalSince(since) > RemoteRenderQueue.followLimit else { return }
+            silentSince = nil
+            for index in jobs.indices where jobs[index].state == .rendering && jobs[index].project == project {
+                jobs[index].state = .failed
+                jobs[index].problem = String(localized: "DaVinci Resolve on the host Mac stopped answering about this render.")
+            }
+            return saveJobs()
+        }
+        silentSince = nil
         let statuses = answer["status"] as? [String: [String: Any]] ?? [:]
         for index in jobs.indices where jobs[index].state == .rendering && jobs[index].project == project {
             // Resolve on another project, or the job gone from its queue: no way to follow it any more.

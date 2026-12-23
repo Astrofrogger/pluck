@@ -78,8 +78,10 @@ enum OfficeWake {
         guard !helpers.isEmpty else { throw OfficeLink.Failure.office(String(localized: "No other office Mac is online to wake it.")) }
         var last: Error?
         for helper in helpers {
-            // By its version, not the error's words (those come in that Mac's own language).
-            guard canWake(OfficeGroup.shared.members.first { $0.id == helper.id }) else {
+            // By its version, not the error's words (those come in that Mac's own language). A home Mac isn't in the group
+            // and doesn't know the version: it just asks.
+            let known = OfficeGroup.shared.members.first { $0.id == helper.id }
+            guard known == nil || canWake(known) else {
                 last = OfficeLink.Failure.office(String(localized: "\(helper.name)’s Pluck can’t wake other Macs yet. Update it there."))
                 continue
             }

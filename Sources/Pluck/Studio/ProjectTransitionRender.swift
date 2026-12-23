@@ -13,6 +13,19 @@ enum ProjectTransitionRender {
     }
 
     private static let context = CIContext(options: [.cacheIntermediates: false])
+    /// The frames read and drawn for the export (keyframed clips' too): 16 bits a channel, so a 10-bit export's gradients
+    /// don't band. (The viewer stays at 8.)
+    static let frameFormat: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_64RGBAHalf]
+    /// Brighter than white clipped, as the viewer's 8 bits do: written unclipped (a half float keeps it), its hue shifts.
+    static func clipped(_ image: CIImage) -> CIImage { image.applyingFilter("CIColorClamp") }
+    /// The same for a whole frame, in the video's own colours: an additive dissolve's two alphas add up to 2, and the
+    /// viewer's sum is of the finished colours, not of the light.
+    private static func opaque(_ image: CIImage, _ frame: CGRect) -> CIImage {
+        let video = ProjectCompositor.video
+        guard let own = image.matchedFromWorkingSpace(to: video) else { return clipped(image) }
+        let flat = clipped(own.settingAlphaOne(in: frame))
+        return flat.matchedToWorkingSpace(from: video) ?? clipped(image)
+    }
 
     /// Every cut of the project that `blend` draws, rendered to a file each (by the clip it goes
     /// into). Nil when one couldn't be made (stopped, or ffmpeg failed: `problem` says why).
@@ -48,9 +61,8 @@ enum ProjectTransitionRender {
 
     /// The frames of `a` into those of `b` (`frames` of them, frame i at i / frames of the way), drawn
     /// as the viewer draws them and written as ProRes.
-    // shortcut: 8 bits a channel, as the viewer; upgrade to 64RGBAHalf if 10-bit exports show banding in transitions.
     static func blend(_ a: URL, _ b: URL, to out: URL, _ transition: ProjectTransition, frames: Int, size: CGSize, fps: Double) async -> Bool {
-        let format: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        let format = Self.frameFormat
         func reader(_ url: URL) async -> (AVAssetReader, AVAssetReaderTrackOutput)? {
             let asset = AVURLAsset(url: url)
             guard let track = try? await asset.loadTracks(withMediaType: .video).first, let reader = try? AVAssetReader(asset: asset) else { return nil }
@@ -91,7 +103,7 @@ enum ProjectTransitionRender {
             var buffer: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
             guard let buffer else { break }
-            context.render(picture, to: buffer, bounds: rect, colorSpace: ProjectCompositor.video)
+            context.render(opaque(picture, rect), to: buffer, bounds: rect, colorSpace: ProjectCompositor.video)
             let time = CMTime(value: CMTimeValue(made) * 1000, timescale: CMTimeScale((fps * 1000).rounded()))
             guard adaptor.append(buffer, withPresentationTime: time) else { break }
             made += 1

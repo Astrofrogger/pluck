@@ -16,6 +16,7 @@ enum RemoteSendInto {
         }
         // … plus {offset, data, sha256 (with the last piece)} → {have, name (when placed)}
         OfficeActions.register("sendInto") { arguments, device in
+            RemoteKeepAwake.transferred()
             let (folder, name, size, modified) = try target(arguments, device)
             guard let data = (arguments["data"] as? String).flatMap({ Data(base64Encoded: $0) }), data.count <= OfficeLink.uploadChunk else {
                 throw OfficeActions.incomplete()
@@ -77,9 +78,7 @@ enum RemoteSendInto {
         if (try? fm.destinationOfSymbolicLink(atPath: part.path)) != nil { throw OfficeInbox.Problem.badPath }
         let here = bytes(part) ?? 0
         // Room for the rest, with 20 GB left free on the volume (unknown: refused).
-        guard let free = (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
-                ?? (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity.map(Int64.init),
-              free - (size - here) >= freeFloor else { throw OfficeInbox.Problem.noSpace }
+        guard let free = OffloadCenter.freeSpace(folder), free - (size - here) >= freeFloor else { throw OfficeInbox.Problem.noSpace }
         guard here == offset else {
             if here > offset { try? fm.removeItem(at: part) }
             throw OfficeInbox.Problem.mismatch
@@ -101,7 +100,7 @@ enum RemoteSendInto {
             throw OfficeInbox.Problem.mismatch
         }
         if let publish { return try publish(part).merging(["have": now]) { a, _ in a } }
-        let placed = try place(part, in: folder, name: name)
+        let placed = try place(part, in: folder, name: name) { same($0, size: size, modified: modified, sha256: sha256) }
         try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: modified)], ofItemAtPath: folder.appendingPathComponent(placed).path)
         return ["have": now, "name": placed]
     }
@@ -116,14 +115,19 @@ enum RemoteSendInto {
 
     /// The file under its name, or "Name 2.ext", "Name 3.ext"… : the name is taken with O_EXCL (never a file that's
     /// there, never through a link), then the partial is renamed onto that empty file of our own. Gives the name used.
-    nonisolated static func place(_ part: URL, in folder: URL, name: String) throws -> String {
+    /// `same`: a file there that is this very one (its answer was lost, so it came again) counts as placed; the partial goes.
+    nonisolated static func place(_ part: URL, in folder: URL, name: String, same: (URL) -> Bool = { _ in false }) throws -> String {
         let stem = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
         for n in 1...1000 {
             let candidate = n == 1 ? name : "\(stem) \(n)" + (ext.isEmpty ? "" : "." + ext)
             let target = folder.appendingPathComponent(candidate)
             let made = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
             if made < 0 {
-                if errno == EEXIST { continue }
+                if errno == EEXIST {
+                    guard same(target) else { continue }
+                    unlink(part.path)
+                    return candidate
+                }
                 throw OfficeInbox.Problem.badPath
             }
             close(made)
@@ -135,6 +139,15 @@ enum RemoteSendInto {
         }
         throw OfficeInbox.Problem.badPath
     }
+
+    /// Whether a file there is the one being sent: size and date (a NAS may keep it to 2 s) first, then its SHA-256.
+    nonisolated static func same(_ file: URL, size: Int64, modified: Double, sha256: String) -> Bool {
+        guard let there = RemoteDriveWriteHost.stamp(of: file), there.size == size, abs(there.modified - modified) <= 2 else { return false }
+        return (try? hash(file)) == sha256.lowercased()
+    }
+
+    /// How long the last piece may take: the office reads the whole file back off its NAS before it answers.
+    nonisolated static func lastTimeout(_ size: Int64) -> TimeInterval { 120 + Double(size) / 50_000_000 }
 
     // MARK: - The home Mac's side
 
@@ -162,8 +175,9 @@ enum RemoteSendInto {
                 var piece = file
                 piece["offset"] = have
                 piece["data"] = chunk.base64EncodedString()
-                if have + Int64(chunk.count) == size { piece["sha256"] = sha }
-                let answer = try await client.ask("sendInto", piece, timeout: 120)
+                let last = have + Int64(chunk.count) == size
+                if last { piece["sha256"] = sha }
+                let answer = try await client.ask("sendInto", piece, timeout: last ? lastTimeout(size) : 120)
                 have = (answer["have"] as? NSNumber)?.int64Value ?? have
                 placed = answer["name"] as? String
                 progress(url.lastPathComponent, size > 0 ? Double(have) / Double(size) : 1)

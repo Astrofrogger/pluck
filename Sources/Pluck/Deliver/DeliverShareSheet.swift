@@ -203,8 +203,10 @@ struct DeliverPublishSheet: View {
             ForEach(publish.publications.filter { $0.scope == scope }) { item in
                 HStack(spacing: 8) {
                     let host = publish.host(item.host)
-                    Circle().fill(publish.online[item.host] == false ? Design.Studio.textFaint : Design.Studio.good).frame(width: 7, height: 7)
-                    if let making = publish.hostState[item.id]?.making {
+                    Circle().fill(publish.online[item.host] == false || item.removing == true ? Design.Studio.textFaint : Design.Studio.good).frame(width: 7, height: 7)
+                    if item.removing == true {
+                        Text("Waiting for \(host?.name ?? "")").font(Design.Studio.body).foregroundStyle(Design.Studio.text)
+                    } else if let making = publish.hostState[item.id]?.making {
                         Text("Making review copies on the NAS… \(Int(making * 100))%").font(Design.Studio.body).foregroundStyle(Design.Studio.text)
                     } else {
                         Text("Live on \(host?.name ?? "")").font(Design.Studio.body).foregroundStyle(Design.Studio.text)

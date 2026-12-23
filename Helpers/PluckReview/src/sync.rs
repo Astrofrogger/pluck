@@ -135,10 +135,27 @@ impl Ctx {
     }
 }
 
+/// Listens on `at`, trying again until it works: at a restart the old process may still hold the port, or the network
+/// isn't up yet.
+pub async fn bind(at: &str, what: &str) -> TcpListener {
+    let mut told = false;
+    loop {
+        match TcpListener::bind(at).await {
+            Ok(l) => return l,
+            Err(e) if !told => {
+                report(json!({"error": format!("{what}: can't listen on {at}: {e}; trying again")}));
+                told = true;
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
 /// Serves the sync endpoint on `listen`. The pairing line (key + certificate fingerprint) is
 /// printed when the key is new, and is also in <data>/pairing.txt for the owner to read later.
 pub async fn serve(ctx: Arc<Ctx>, listen: String, new_key: bool) -> Result<()> {
-    let listener = TcpListener::bind(&listen).await.with_context(|| format!("can't listen on {listen}"))?;
+    let listener = bind(&listen, "sync endpoint").await;
     let pairing = ctx.pairing_line();
     let _ = read_or_make(&ctx.data.join("pairing.txt"), || format!("{pairing}\n").into_bytes());
     let mut info = json!({"listen": listener.local_addr()?.to_string(), "fingerprint": ctx.fp});
@@ -399,7 +416,10 @@ async fn ops<R: AsyncBufReadExt + Unpin, W: AsyncWrite + Unpin>(r: &mut R, w: &m
                 match name.as_str() {
                     "outage-list" => o.list(),
                     "outage-done" => o.done(op["id"].as_str().unwrap_or(""), op["path"].as_str()),
-                    "local-time" => o.set_offset(op["offset"].as_i64().unwrap_or(i64::MAX)),
+                    "local-time" => {
+                        to_host(ctx, op.clone()).await?; // (the daily mail's hour)
+                        o.set_offset(op["offset"].as_i64().unwrap_or(i64::MAX))
+                    }
                     _ => o.receive(&name, &op, r, ctx.uploads.as_deref(), &ctx.to_host).await?,
                 }
             }
@@ -617,6 +637,18 @@ impl Client {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_taken_port_is_tried_again() {
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = held.local_addr().unwrap().to_string();
+        let again = tokio::spawn({ let at = at.clone(); async move { bind(&at, "test").await } });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!again.is_finished());
+        drop(held);
+        let got = tokio::time::timeout(Duration::from_secs(10), again).await.unwrap().unwrap();
+        assert_eq!(got.local_addr().unwrap().to_string(), at);
+    }
 
     pub fn ctx(data: &Path, uploads: Option<Arc<UploadRoot>>) -> (Arc<Ctx>, mpsc::Receiver<host::Sync>) {
         let (tx, rx) = mpsc::channel(4);

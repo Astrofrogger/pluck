@@ -392,6 +392,7 @@ final class DeliverStore {
         guard found.versions.count < Self.versionLimit else { throw Deliver.Failure("limit") }
         let made = version(url, number: (found.versions.map(\.number).max() ?? 0) + 1)
         edit(project) { content in if let index = content.assets.firstIndex(where: { $0.id == asset }) { content.assets[index].versions.append(made) } }
+        notFinal(project)
         copyMaker?(asset, made.id)
         tell(.assetChanged(asset))
         return made
@@ -404,6 +405,7 @@ final class DeliverStore {
         guard found.versions.count < Self.versionLimit else { throw Deliver.Failure("limit") }
         let made = Deliver.Version(number: (found.versions.map(\.number).max() ?? 0) + 1, path: path, size: size)
         edit(project) { content in if let index = content.assets.firstIndex(where: { $0.id == asset }) { content.assets[index].versions.append(made) } }
+        notFinal(project)
         tell(.assetChanged(asset))
         return made
     }
@@ -490,7 +492,7 @@ final class DeliverStore {
     }
 
     /// The original, found again through its bookmark if it moved.
-    func original(_ version: Deliver.Version) -> URL? {
+    nonisolated func original(_ version: Deliver.Version) -> URL? {
         if FileManager.default.fileExists(atPath: version.path) { return URL(fileURLWithPath: version.path) }
         var stale = false
         return version.bookmark.flatMap { try? URL(resolvingBookmarkData: $0, bookmarkDataIsStale: &stale) }
@@ -683,11 +685,10 @@ final class DeliverStore {
         return approval
     }
 
-    /// Changes asked for after every asset was approved: `approvedFinal` comes out of the project's NAS file again (only
+    /// Changes asked for (or a new version) after every asset was approved: `approvedFinal` comes out of the project's NAS file again (only
     /// when it's there: no file is made for this).
     private func notFinal(_ project: UUID) {
-        guard let folder = DeliverProjectFile.folder(project, store: self), DeliverProjectFile.read(folder)["approvedFinal"] != nil else { return }
-        DeliverProjectFile.merge(["approvedFinal": nil], into: folder)
+        DeliverProjectFile.mark("approvedFinal", nil, project: project, store: self)
     }
 
     /// Fills in an approval's hash once it's known (the proof waits for it).

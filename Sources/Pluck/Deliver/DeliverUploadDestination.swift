@@ -747,7 +747,7 @@ extension DeliverUploadDestination {
         let project = offer.scope.project
         remember(folder, host: offer.host.id, project: project)
         for item in offer.items { await DeliverUploads.shared.uploadVersion(item.version, of: item.asset, folder: folder, host: offer.host, store: store) }
-        if let again = publish.publications.first(where: { $0.host == offer.host.id && $0.scope.project == project }) {
+        if let again = publish.publications.first(where: { $0.host == offer.host.id && $0.scope.project == project && $0.removing != true }) {
             await publish.publish(again.scope, to: offer.host)
         }
     }

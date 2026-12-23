@@ -10,6 +10,7 @@ final class SendSync {
     static let shared = SendSync()
     private static let foldersKey = "editAnywhereSendFolders"
     private static let filesKey = "editAnywhereSendFiles"
+    private static let namesKey = "editAnywhereSendNames"
     private static let officeKey = "editAnywhereSendOffice"
     /// The office Macs files go to, the paired one first (`officeKey` is the single one of builds before; still written).
     static let officesKey = "editAnywhereSendOffices"
@@ -26,15 +27,20 @@ final class SendSync {
         var sent: [String: Stamp] = [:]
         /// What each other office Mac it goes to has (by its id; nil in folders saved before).
         var sentTo: [String: [String: Stamp]]?
+        /// Its name at the office when an earlier folder has this one's ("Audio 2"; nil: its own name).
+        var name: String?
         var id: String { path }
 
         func sent(at office: UUID?, first: Bool) -> [String: Stamp] { first ? sent : sentTo?[office?.uuidString ?? ""] ?? [:] }
         var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
+        var remote: String { name ?? url.lastPathComponent }
     }
 
     private(set) var folders: [Folder] = []
     /// One-off files still to send.
     private(set) var files: [String] = []
+    /// Their names at the office, for those called like another one still to send (by path).
+    @ObservationIgnored private var names: [String: String] = [:]
     /// The file going up now, how far along, and how many wait.
     private(set) var sending: String?
     private(set) var fraction = 0.0
@@ -56,8 +62,9 @@ final class SendSync {
 
     private init() {
         let defaults = UserDefaults.standard
-        if let data = defaults.data(forKey: Self.foldersKey), let saved = try? JSONDecoder().decode([Folder].self, from: data) { folders = saved }
+        if let data = defaults.data(forKey: Self.foldersKey), let saved = try? JSONDecoder().decode([Folder].self, from: data) { folders = Self.named(saved) }
         files = defaults.stringArray(forKey: Self.filesKey) ?? []
+        names = defaults.dictionary(forKey: Self.namesKey) as? [String: String] ?? [:]
         offices = Self.offices(list: defaults.stringArray(forKey: Self.officesKey), single: defaults.string(forKey: Self.officeKey))
     }
 
@@ -66,9 +73,27 @@ final class SendSync {
         (list ?? single.map { [$0] } ?? []).compactMap(UUID.init(uuidString:))
     }
 
+    /// Each folder under a name of its own at the office: two called "Audio" would go over each other there. The first
+    /// keeps its name; one that shared it so far (builds before) is sent again under its new one.
+    nonisolated static func named(_ folders: [Folder]) -> [Folder] {
+        var taken = Set<String>()
+        return folders.map { folder in
+            var folder = folder
+            if taken.contains(folder.remote.lowercased()) {
+                folder.name = FileClash.freeName(folder.url.lastPathComponent, taken: taken)
+                folder.sent = [:]
+                folder.sentTo = nil
+            }
+            taken.insert(folder.remote.lowercased())
+            return folder
+        }
+    }
+
     private func save() {
         if let data = try? JSONEncoder().encode(folders) { UserDefaults.standard.set(data, forKey: Self.foldersKey) }
         UserDefaults.standard.set(files, forKey: Self.filesKey)
+        names = names.filter { files.contains($0.key) }
+        UserDefaults.standard.set(names, forKey: Self.namesKey)
         UserDefaults.standard.set(office?.uuidString, forKey: Self.officeKey)
         UserDefaults.standard.set(offices.map(\.uuidString), forKey: Self.officesKey)
     }
@@ -131,7 +156,7 @@ final class SendSync {
     func add(folder: URL) {
         guard !folders.contains(where: { $0.path == folder.path }) else { return }
         forgetHostIfIdle()
-        folders.append(Folder(path: folder.path))
+        folders = Self.named(folders + [Folder(path: folder.path)])
         bind()
         save()
         resume()
@@ -149,6 +174,8 @@ final class SendSync {
             if FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder), isFolder.boolValue {
                 add(folder: url)
             } else {
+                let taken = Set((files.map { names[$0] ?? ($0 as NSString).lastPathComponent } + folders.map(\.remote)).map { $0.lowercased() })
+                if taken.contains(url.lastPathComponent.lowercased()) { names[url.path] = FileClash.freeName(url.lastPathComponent, taken: taken) }
                 files.append(url.path)
             }
         }
@@ -190,7 +217,7 @@ final class SendSync {
             waiting = files.count - 1
             var all = true
             for target in targets {
-                do { try await upload(url, as: url.lastPathComponent, to: target) } catch {
+                do { try await upload(url, as: names[path] ?? url.lastPathComponent, to: target) } catch {
                     if needsConfirm { return }
                     problem = problem ?? error.localizedDescription
                     all = false
@@ -206,7 +233,7 @@ final class SendSync {
                 for (number, change) in changed.enumerated() {
                     waiting = changed.count - number - 1
                     do {
-                        try await upload(folder.url.appendingPathComponent(change.relative), as: folder.url.lastPathComponent + "/" + change.relative, to: target)
+                        try await upload(folder.url.appendingPathComponent(change.relative), as: folder.remote + "/" + change.relative, to: target)
                         if let index = folders.firstIndex(where: { $0.id == folder.id }) {
                             if place > 0, let target { folders[index].sentTo = folders[index].sentTo ?? [:]; folders[index].sentTo![target.uuidString, default: [:]][change.relative] = change.stamp }
                             else { folders[index].sent[change.relative] = change.stamp }

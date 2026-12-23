@@ -56,6 +56,7 @@ enum RemoteDriveWriteHost {
         // … plus {offset, data, sha256 (last piece), baseSize, baseModified (the office file it replaces)}
         //   → {have} or, placed: {have, name, size, modified, conflict}
         OfficeActions.register("driveWrite") { arguments, device in
+            RemoteKeepAwake.transferred()
             let place = try RemoteEditHost.share(arguments["share"])
             let (folder, name) = try target(arguments, device)
             let size = try OfficeActions.number(arguments["size"]), modified = RemoteSendInto.seconds(arguments["modified"])
@@ -67,7 +68,9 @@ enum RemoteDriveWriteHost {
             let base = stamp(arguments), mac = device.name, root = place.root
             return try await Task.detached {
                 try RemoteSendInto.receive(into: folder, name: name, size: size, modified: modified, offset: offset, data: data, sha256: sha) { part in
-                    try publish(part, root: root, folder: folder, name: name, modified: modified, base: base, mac: mac)
+                    try publish(part, root: root, folder: folder, name: name, modified: modified, base: base, mac: mac) { there in
+                        sha.map { RemoteSendInto.same(there, size: size, modified: modified, sha256: $0) } ?? false
+                    }
                 }
             }.value
         }
@@ -106,7 +109,8 @@ enum RemoteDriveWriteHost {
 
     /// Whether a path in a share is in its versions or trash folder (kept as they are: no editor plants files there).
     nonisolated static func inHidden(_ relative: String) -> Bool {
-        relative.split(separator: "/").first.map { $0 == versionsName || $0 == trashName } ?? false
+        // (Any case: a NAS doesn't tell it apart.)
+        relative.split(separator: "/").first.map { [versionsName, trashName].contains($0.lowercased()) } ?? false
     }
 
     nonisolated private static func stamp(_ arguments: [String: Any]) -> RemoteDriveOverlay.Stamp? {
@@ -142,17 +146,20 @@ enum RemoteDriveWriteHost {
     }
 
     /// The received file in place: over the office's file when it's the one this Mac replaces (kept in versions first),
-    /// else beside it as "Name (Mac).ext". A file that's gone at the office meanwhile is simply made again.
+    /// else beside it as "Name (Mac).ext". A file that's gone at the office meanwhile is simply made again; one there that
+    /// is this very file (`same`: its answer was lost, so it came again) counts as placed.
     nonisolated static func publish(_ part: URL, root: URL, folder: URL, name: String, modified: Double,
-                                    base: RemoteDriveOverlay.Stamp?, mac: String) throws -> [String: Any] {
+                                    base: RemoteDriveOverlay.Stamp?, mac: String, same: (URL) -> Bool = { _ in false }) throws -> [String: Any] {
         let target = folder.appendingPathComponent(name)
         var placed = name, conflict = false
-        if exists(target) {
+        if same(target) {
+            unlink(part.path)
+        } else if exists(target) {
             if let base, let now = stamp(of: target), now == base {
                 try stash(target, root: root, into: versionsName, stamped: true)
                 guard Darwin.rename(part.path, target.path) == 0 else { throw OfficeInbox.Problem.badPath }
             } else {
-                placed = try RemoteSendInto.place(part, in: folder, name: conflictName(name, mac: mac))
+                placed = try RemoteSendInto.place(part, in: folder, name: conflictName(name, mac: mac), same: same)
                 conflict = true
             }
         } else {
@@ -637,10 +644,37 @@ final class RemoteDriveOverlay: @unchecked Sendable {
         return try await fetch(remote, offset, Int(min(Int64(count), size - offset)))
     }
 
-    /// At Disconnect: sent files' copies here go (read back from the office if opened again).
-    func dropSentSpools() {
+    /// Whether a sent file at the office still has the size known here; if not, the item takes the new one.
+    /// shortcut: another file of the very same size isn't noticed, when fileData also answers the date.
+    func isSize(_ size: Int64, of remote: String) -> Bool {
+        let paths = lock.withLock { () -> [String] in
+            let paths = saved.items.filter { $0.value.remote == remote && $0.value.state == .sent && $0.value.spool == nil && $0.value.size != size }.map { $0.key }
+            // (Its base stays: saving over a file changed at the office still keeps both.)
+            for path in paths { saved.items[path]?.size = size; saved.items[path]?.modified = .now }
+            return paths
+        }
+        if !paths.isEmpty { save() }
+        return paths.isEmpty
+    }
+
+    /// At Disconnect: only where the office gives them back (originals allowed there, and it answers), tried once per folder;
+    /// else the copy here is the only one this Mac can open.
+    func dropReadableSpools() async {
+        let sent = lock.withLock { saved.items.values.filter { $0.state == .sent && !$0.folder && $0.spool != nil && $0.size > 0 }.compactMap(\.remote) }
+        var readable = Set<String>()
+        for (folder, remotes) in Dictionary(grouping: sent, by: Self.parent) {
+            guard let remote = remotes.first else { continue }
+            do { _ = try await fetch(remote, 0, 1); readable.insert(folder) }
+            catch OfficeLink.Failure.office { continue }
+            catch { break }
+        }
+        dropSentSpools(in: readable)
+    }
+
+    /// Sent files' copies here go (read back from the office if opened again); `folders`: only those of these office folders.
+    func dropSentSpools(in folders: Set<String>? = nil) {
         lock.withLock {
-            for (path, item) in saved.items where item.state == .sent && !item.folder {
+            for (path, item) in saved.items where item.state == .sent && !item.folder && folders?.contains(Self.parent(item.remote ?? path)) != false {
                 if let name = item.spool { try? FileManager.default.removeItem(at: spool.appendingPathComponent(name)) }
                 saved.items[path]?.spool = nil
             }
@@ -879,8 +913,11 @@ final class RemoteDriveWrites {
         overlay.askAccess = { folder in
             (try? await OfficeRenderClient.shared.ask("driveCanWrite", ["share": share, "path": folder], timeout: 20))?["can"] as? Bool
         }
-        overlay.fetch = { remote, offset, count in
-            try await OfficeRenderClient.shared.fileData(share: share, path: remote, kind: .original, offset: offset, length: count).data
+        overlay.fetch = { [weak overlay] remote, offset, count in
+            let piece = try await OfficeRenderClient.shared.fileData(share: share, path: remote, kind: .original, offset: offset, length: count)
+            // (Replaced at the office since: read again at its size now, never cut off at the old one.)
+            guard overlay?.isSize(piece.size, of: remote) != false else { throw RemoteDriveError.busy }
+            return piece.data
         }
         overlay.changed = { Task { @MainActor in RemoteDriveWrites.shared.refreshed(key); RemoteDriveWrites.shared.kick() } }
         refreshed(key)
@@ -1016,8 +1053,9 @@ final class RemoteDriveWrites {
             var piece = file.merging(base) { a, _ in a }
             piece["offset"] = have
             piece["data"] = chunk.base64EncodedString()
-            if have + Int64(chunk.count) == size { piece["sha256"] = sha }
-            let answer = try await client.ask("driveWrite", piece, timeout: 120)
+            let last = have + Int64(chunk.count) == size
+            if last { piece["sha256"] = sha }
+            let answer = try await client.ask("driveWrite", piece, timeout: last ? RemoteSendInto.lastTimeout(size) : 120)
             have = (answer["have"] as? NSNumber)?.int64Value ?? have
             if let name = answer["name"] as? String {
                 let folder = RemoteDriveOverlay.parent(remote)

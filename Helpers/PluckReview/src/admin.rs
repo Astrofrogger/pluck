@@ -11,11 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
     sync::{mpsc, oneshot},
 };
 use tokio_rustls::TlsAcceptor;
@@ -41,7 +40,7 @@ struct State {
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(data: PathBuf, at: String, acceptor: TlsAcceptor, fingerprint: String, key: Arc<std::sync::RwLock<Vec<u8>>>, roots: Arc<Roots>, to_host: mpsc::Sender<host::Sync>,
                    devices: Arc<crate::devices::Devices>) -> Result<()> {
-    let listener = TcpListener::bind(&at).await.with_context(|| format!("can't listen on {at}"))?;
+    let listener = crate::sync::bind(&at, "admin page").await;
     report(json!({"admin": {"listen": listener.local_addr()?.to_string()}}));
     let st = Arc::new(State { data, fingerprint, key, roots, to_host, devices, sessions: Mutex::default(), fails: Mutex::default() });
     loop {

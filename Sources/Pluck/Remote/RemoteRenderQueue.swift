@@ -191,7 +191,7 @@ final class RemoteRenderQueue {
                 update(id) { $0.state = .problems; $0.problems = problems }
                 return
             }
-            let target = try RemoteResolveProject.renderFolder(share: item.share ?? item.proxies.first?.share, project: item.projectName)
+            let target = try RemoteResolveProject.renderFolder(share: item.share ?? item.proxies.first?.share, project: item.projectName, for: device)
             let stamp = Date.now.formatted(.verbatim("\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)).\(minute: .twoDigits)",
                                                      timeZone: .current, calendar: .current))
             let answer = try await RemoteResolveScript.run(["action": "render", "name": name, "swaps": plan.swaps,

@@ -24,8 +24,13 @@ enum ArchiveSnapshots {
 
     /// A NAS address ("192.168.1.5", "nas.local") is the host a share is mounted from ("smb://user@nas.local/Footage").
     nonisolated static func sameNAS(_ address: String, remount: String) -> Bool {
-        guard let host = URL(string: remount)?.host?.lowercased(), !host.isEmpty else { return false }
-        return host == address.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        // (A remount from OfficeGroup.tidied has lost its .local.)
+        func plain(_ host: String) -> String {
+            let host = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            return host.hasSuffix(".local") ? String(host.dropLast(6)) : host
+        }
+        guard let host = URL(string: remount)?.host, !host.isEmpty else { return false }
+        return plain(host) == plain(address)
     }
 
     /// Self-tests: a share's days of their own.

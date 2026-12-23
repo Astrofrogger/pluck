@@ -11,7 +11,49 @@ extension EditSelfTest {
         await editing()
         resolveBake()
         await keyedExport(manager)
+        await smoothGradients(manager)
         await volumeAutomation(manager)
+    }
+
+    /// A smooth 10-bit gradient (200 shades) through the export's own drawing keeps them: at 8 bits only about 50 are left.
+    private static func smoothGradients(_ manager: DownloadManager) async {
+        guard let ffmpeg = manager.tool("ffmpeg") else { return check("smooth gradients: ffmpeg", false) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-gradient-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func run(_ arguments: [String]) -> Data {
+            let process = Process(), pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: ffmpeg)
+            process.arguments = ["-nostdin", "-y", "-v", "error"] + arguments
+            process.standardOutput = pipe
+            try? process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return data
+        }
+        /// The third frame's middle row, 10 bits.
+        func row(_ file: URL) -> [Int] {
+            let data = run(["-i", file.path, "-vf", "select=eq(n\\,2),extractplanes=y,format=gray10le,crop=1920:1:0:32", "-frames:v", "1", "-f", "rawvideo", "-"])
+            return data.withUnsafeBytes { $0.bindMemory(to: UInt16.self).map { Int(UInt16(littleEndian: $0)) } }
+        }
+        let source = folder.appendingPathComponent("source.mov"), size = CGSize(width: 1920, height: 64)
+        _ = run(["-f", "lavfi", "-i", "nullsrc=s=1920x64:r=25:d=0.4,format=yuv422p10le,geq=lum='400+X*200/1920':cb=512:cr=512", "-c:v", "prores_ks",
+                 "-profile:v", "3", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", source.path])
+        let before = row(source)
+        var clip = ProjectClip(path: source.path, start: 0, end: 0.4)
+        clip.look = ClipLook()
+        let blended = folder.appendingPathComponent("blended.mov"), placed = folder.appendingPathComponent("placed.mov")
+        let drawn = [
+            ("a transition", blended, await ProjectTransitionRender.blend(source, source, to: blended, ProjectTransition(kind: .dissolve, length: 0.4, easing: .easeIn),
+                                                                         frames: 10, size: size, fps: 25)),
+            ("a keyframed clip", placed, await ProjectKeyframeRender.place(source, to: placed, clip: clip, before: 0, frames: 10, size: size, fps: 25, main: true)),
+        ]
+        for (name, file, made) in drawn {
+            let after = made ? row(file) : []
+            let shades = Set(after).count, apart = zip(before, after).map { abs($0 - $1) }.max() ?? 999
+            check("smooth gradients: \(name) keeps a 10-bit gradient's shades", before.count == 1920 && after.count == 1920 && shades >= 180 && apart <= 4,
+                  "\(shades) shades of \(Set(before).count), at most \(apart) of 1023 off")
+        }
     }
 
     // MARK: - Maths

@@ -16,17 +16,32 @@ enum DeliverProjectFile {
     /// The project's client as Archive names it (the share's first folder), when its folder is known.
     static func client(_ project: UUID, store: DeliverStore = .shared) -> String? { place(project, store: store)?.client }
 
+    /// The clients of these projects, looked up off the main thread (a NAS that's asleep or gone takes seconds to answer).
+    static func clients(_ projects: [UUID], store: DeliverStore = .shared) async -> [UUID: String] {
+        let asked = projects.map { ($0, versions($0, store: store)) }
+        return await Task.detached {
+            asked.reduce(into: [UUID: String]()) { found, project in found[project.0] = place(project.1, store: store)?.client }
+        }.value
+    }
+
     private static func place(_ project: UUID, store: DeliverStore) -> (client: String, folder: String)? {
-        let found = Set(store.content(project).assets.flatMap(\.versions).compactMap { version -> [String]? in
+        place(versions(project, store: store), store: store)
+    }
+
+    static func versions(_ project: UUID, store: DeliverStore) -> [Deliver.Version] { store.content(project).assets.flatMap(\.versions) }
+
+    nonisolated static func place(_ versions: [Deliver.Version], store: DeliverStore) -> (client: String, folder: String)? {
+        let rules = ShrinkFolders.Rules.load()   // (the owner's corrections, as Archive reads them)
+        let found = Set(versions.compactMap { version -> [String]? in
             guard let url = store.original(version), onShare(url),
-                  let place = ShrinkFolders.detect(url.path, share: ShrinkFolders.shareRoot(of: url.deletingLastPathComponent())) else { return nil }
+                  let place = ShrinkFolders.detect(url.path, share: ShrinkFolders.shareRoot(of: url.deletingLastPathComponent()), rules: rules) else { return nil }
             return [place.client, place.folder]
         })
         return found.count == 1 ? (found.first![0], found.first![1]) : nil
     }
 
     /// On a network volume (or a self-test's stand-in for one), never this Mac's own disk.
-    static func onShare(_ url: URL) -> Bool {
+    nonisolated static func onShare(_ url: URL) -> Bool {
         let path = url.standardizedFileURL.path
         if OfficeGroup.testVolumes.contains(where: { path.hasPrefix($0.prefix + "/") }) { return true }
         return (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == false
@@ -41,11 +56,24 @@ enum DeliverProjectFile {
 
     nonisolated static func read(_ folder: URL) -> [String: Any] { ArchiveProject.json(folder.path) ?? [:] }
 
-    /// One of Deliver's dates for a project, when its folder is known (a key already there is left: the first date counts).
+    private static let queue = DispatchQueue(label: "pluck.deliver.projectfile", qos: .utility)
+
+    /// Work on a project's file: off the main thread, one after the other (a self-test's own store: at once).
+    // shortcut: what still waits for a NAS that doesn't answer is lost when Pluck quits; keep a list on disk if that matters.
+    static func run(_ store: DeliverStore, _ work: @escaping @Sendable () -> Void) {
+        if store === DeliverStore.shared { queue.async(execute: work) } else { work() }
+    }
+
+    /// One of Deliver's dates for a project, when its folder is known (a key already there is left: the first date counts;
+    /// taking one out never makes a file).
     static func mark(_ key: String, _ date: Date?, project: UUID, store: DeliverStore = .shared, replace: Bool = false) {
-        guard let folder = folder(project, store: store) else { return }
-        if !replace, date != nil, read(folder)[key] != nil { return }
-        merge([key: date.map { DeliverProof.iso($0) }], into: folder)
+        let versions = versions(project, store: store), value = date.map { DeliverProof.iso($0) }
+        run(store) {
+            guard let place = place(versions, store: store) else { return }
+            let folder = URL(fileURLWithPath: place.folder, isDirectory: true), there = read(folder)[key] != nil
+            if value == nil ? !there : !replace && there { return }
+            merge([key: value], into: folder)
+        }
     }
 
     /// Every asset of the project approved: `approvedFinal` (once).

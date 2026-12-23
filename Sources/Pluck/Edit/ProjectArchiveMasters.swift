@@ -90,6 +90,8 @@ extension ProjectArchive {
         var channels = 0
         var sampleRate = 0
         var pixelFormat = ""
+        /// ffprobe's field order ("" or "progressive", else interlaced: "tt", "bb", "tb", "bt").
+        var fieldOrder = ""
         var audioCodecs: [String] = []
         /// Primaries, transfer, matrix, range ("unknown" when not stated).
         var colour: [String] = []
@@ -104,6 +106,13 @@ extension ProjectArchive {
         var kinds: [String] = []
         /// Bits per component, from the pixel format.
         var bits: Int { pixelFormat.contains("16") || pixelFormat.hasPrefix("rgb48") ? 16 : pixelFormat.contains("12") ? 12 : pixelFormat.contains("10") || pixelFormat.hasPrefix("p010") || pixelFormat.hasPrefix("p210") ? 10 : pixelFormat.isEmpty ? 0 : 8 }
+        /// What a master can't keep of this picture, so its clip is left as it is (nil: nothing).
+        var unkeepable: String? {
+            if pixelFormat.range(of: "^(yuva|ayuv|vuya|rgba|bgra|argb|abgr|gbrap|ya)", options: .regularExpression) != nil {
+                return String(localized: "Has transparency a master can’t keep")
+            }
+            return ["tt", "bb", "tb", "bt"].contains(fieldOrder) ? String(localized: "Interlaced: a master can’t keep its fields") : nil
+        }
     }
 
     /// A master and how its check went.
@@ -138,7 +147,7 @@ extension ProjectArchive {
     /// `count`: frames counted (reads the whole file); otherwise from the header.
     static func streams(_ path: String, ffprobe: String, count: Bool = true) -> Streams {
         let out = run(ffprobe, ["-v", "error"] + (count ? ["-count_packets"] : []) + ["-show_entries",
-                                "format=duration:format_tags:stream=codec_type,codec_name,codec_tag_string,nb_read_packets,nb_frames,duration,channels,channel_layout,sample_rate,avg_frame_rate,width,height,pix_fmt,sample_aspect_ratio,color_primaries,color_transfer,color_space,color_range:stream_tags=timecode,reel_name:stream_side_data=rotation",
+                                "format=duration:format_tags:stream=codec_type,codec_name,codec_tag_string,nb_read_packets,nb_frames,duration,channels,channel_layout,sample_rate,avg_frame_rate,width,height,pix_fmt,field_order,sample_aspect_ratio,color_primaries,color_transfer,color_space,color_range:stream_tags=timecode,reel_name:stream_side_data=rotation",
                                 "-of", "json", path]).output
         var result = Streams()
         guard let json = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any] else { return result }
@@ -160,6 +169,7 @@ extension ProjectArchive {
                 result.width = stream["width"] as? Int ?? 0
                 result.height = stream["height"] as? Int ?? 0
                 result.pixelFormat = stream["pix_fmt"] as? String ?? ""
+                result.fieldOrder = stream["field_order"] as? String ?? ""
                 result.codec = stream["codec_name"] as? String ?? ""
                 result.colour = ["color_primaries", "color_transfer", "color_space", "color_range"].map { stream[$0] as? String ?? "unknown" }
                 result.sar = stream["sample_aspect_ratio"] as? String ?? ""
@@ -405,6 +415,7 @@ extension ProjectArchive {
         if got.rotation != original.rotation { problems.append(String(localized: "The rotation differs")) }
         func aspect(_ text: String) -> String { ["", "0:1", "N/A"].contains(text) ? "1:1" : text }
         if !original.sar.isEmpty, aspect(got.sar) != aspect(original.sar) { problems.append(String(localized: "The pixel aspect ratio differs")) }
+        if let lost = original.unkeepable { problems.append(lost) }
         if original.bits >= 10, got.bits < 10 { problems.append(String(localized: "Fewer bits than the original")) }
         if !original.layouts.isEmpty, original.layouts.contains(where: { !$0.isEmpty }), got.layouts != original.layouts {
             problems.append(String(localized: "The sound’s channel layout differs"))

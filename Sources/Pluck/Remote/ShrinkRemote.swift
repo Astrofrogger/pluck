@@ -113,7 +113,8 @@ enum ShrinkRemote {
                     Task { await center.resume(run.id, ffmpeg: ffmpeg, ffprobe: ffprobe) }
                 }
             }
-            answer["working"] = center.active == run.id
+            // (Its checks and second copies too: the other Mac brings those in before it moves the proxies.)
+            answer["working"] = center.active == run.id || center.resuming == run.id
             if center.active == run.id, let left = center.timeLeft { answer["left"] = left }
         }
         return answer
@@ -144,7 +145,8 @@ enum ShrinkRemote {
                        months: arguments["months"] as? Int)
             // Where the asking Mac wants each project's second copies (a target this Mac can't reach: that Mac makes them).
             let copies = (arguments["copies"] as? [String: String] ?? [:]).reduce(into: [String: String]()) { found, pair in
-                if let project = local(pair.key), let target = local(pair.value) { found[project] = target }
+                // (One this Mac can't reach is kept as such: its originals aren't safe until that Mac made the copy.)
+                if let project = local(pair.key) { found[project] = local(pair.value) ?? ShrinkFolders.otherMacsDisk + "/" + (pair.value as NSString).lastPathComponent }
             }
             if !copies.isEmpty { center.update(id) { $0.copyTargets = copies } }
             if run, let ffmpeg = AppDelegate.shared?.manager.tool("ffmpeg"), let ffprobe = AppDelegate.shared?.manager.tool("ffprobe") {
@@ -187,7 +189,7 @@ enum ShrinkRemote {
         let rules = ShrinkFolders.Rules.load()
         var copies: [String: String] = [:]
         for file in files where !file.project.isEmpty && copies[file.project] == nil {
-            if case .target(let target) = ShrinkFolders.decision(file, rules: rules), let project = place(file.project), let there = place(target) { copies[project] = there }
+            if case .target(let target) = ShrinkFolders.decision(file, rules: rules), let project = place(file.project) { copies[project] = place(target) ?? target }
         }
         if !copies.isEmpty { arguments["copies"] = copies }
         if let destination = run.destination {
@@ -229,16 +231,20 @@ enum ShrinkRemote {
         guard let run = center.run(id) else { return }
         for remote in files where [.done, .skipped, .failed, .restored].contains(remote.state) {
             guard let mine = run.files.first(where: { $0.path == remote.path }) else { continue }
-            // A second copy it made of a master this Mac has too: kept here.
-            if mine.state == .done, remote.state == .done, mine.copied == nil, let copy = remote.copied, remote.masterHash == mine.masterHash, mine.masterHash != nil {
-                var mine = mine
-                mine.copied = copy
-                center.set(mine, in: id)
+            // Of a master this Mac has too: the second copy it made and its Check Before Deleting are kept here.
+            if mine.state == .done, remote.state == .done, remote.masterHash == mine.masterHash, mine.masterHash != nil {
+                var known = mine
+                if known.copied == nil { known.copied = remote.copied }
+                if let checked = remote.checked, checked > known.checked ?? .distantPast, let stamp = sameStamp(remote) {
+                    (known.checked, known.checkProblems, known.masterStamp) = (checked, remote.checkProblems, stamp)
+                }
+                if known != mine { center.set(known, in: id) }
                 continue
             }
             let open = mine.state == .elsewhere || mine.state == .pending
             guard open || (remote.state == .done && ![.done, .restored, .working].contains(mine.state)) else { continue }
             var remote = remote
+            if remote.checked != nil, let stamp = sameStamp(remote) { remote.masterStamp = stamp }
             // (An older always-on Mac drops the parts it can't find any more: the clip's parts are the ones this Mac found.)
             if remote.parts.count < mine.parts.count { remote.parts = mine.parts }
             // (Where it belongs is this Mac's own.)
@@ -247,6 +253,13 @@ enum ShrinkRemote {
             remote.projectName = mine.projectName
             center.set(remote, in: id)
         }
+    }
+
+    /// This Mac's stamp of a master the always-on Mac checked, when it's the same file (its number can differ per Mac): nil, it isn't.
+    nonisolated static func sameStamp(_ file: ShrinkFolders.File) -> ShrinkFolders.Stamp? {
+        guard let there = file.masterStamp, let master = file.master, let here = ShrinkFolders.stamp(master),
+              here.size == there.size, abs(here.modified - there.modified) < 2 else { return nil }
+        return here
     }
 
     /// While a run is partly on the always-on Mac: its results brought in, and it told to wait while
@@ -266,6 +279,6 @@ enum ShrinkRemote {
         }
         if held == true { _ = try? await OfficeRenderClient.shared.ask("shrinkHold", ["hold": false], timeout: 20) }
         // (Its proxies wait until the office Mac is done with the project too.)
-        center.wrapUp(id)
+        await center.wrapUp(id)
     }
 }

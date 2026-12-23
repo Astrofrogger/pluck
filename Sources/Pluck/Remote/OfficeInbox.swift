@@ -117,8 +117,7 @@ final class OfficeInbox {
     }
 
     static func room(in folder: URL, rest: Int64) throws {
-        guard let free = (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage,
-              free - rest >= freeFloor else { throw Problem.noSpace }
+        guard let free = OffloadCenter.freeSpace(folder), free - rest >= freeFloor else { throw Problem.noSpace }
     }
 
     /// The bytes in a Mac's inbox folder.

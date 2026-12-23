@@ -159,6 +159,28 @@ final class OfficeRenderClient {
     func forget() {
         if let account {
             OfficeLink.Keychain.delete(account)
+        }
+        forgetGroup()
+        office = nil
+        jobs = []
+        // Off the private network too: joining again takes a new invitation.
+        Tunnel.home.stop()
+        Tunnel.irohHome.stop()
+        // (Never from a test copy: the folder belongs to the Pluck that's really running.)
+        if ScreenshotMode.scene == nil {
+            try? FileManager.default.removeItem(at: PrivateNetwork.folder.appendingPathComponent("home", isDirectory: true))
+        }
+    }
+
+    /// Whether `key` (an office Mac's, kept with a pull or a pin) is of the office paired now or its group. Unknown on either side: yes.
+    func isPaired(_ key: Data?) -> Bool {
+        guard let key, let mine = office?.officeKey else { return true }
+        return key == mine || members.contains { $0.key == key }
+    }
+
+    /// What was learnt of the paired office's group (forgotten, or another office paired in its place).
+    private func forgetGroup() {
+        if let account {
             OfficeLink.Keychain.delete(account + "-members")
             OfficeLink.Keychain.delete(account + "-revoked")
         }
@@ -174,16 +196,9 @@ final class OfficeRenderClient {
         memberStates = [:]
         memberClients.values.forEach { $0.dropKept(); $0.irohTunnel.stop() }
         memberClients = [:]
+        shareOwners = [:]
+        renderHost = nil
         dropKept()
-        office = nil
-        jobs = []
-        // Off the private network too: joining again takes a new invitation.
-        Tunnel.home.stop()
-        Tunnel.irohHome.stop()
-        // (Never from a test copy: the folder belongs to the Pluck that's really running.)
-        if ScreenshotMode.scene == nil {
-            try? FileManager.default.removeItem(at: PrivateNetwork.folder.appendingPathComponent("home", isDirectory: true))
-        }
     }
 
     // MARK: - Pairing
@@ -278,6 +293,8 @@ final class OfficeRenderClient {
                             name: answer["office"] as? String ?? "Mac", device: device, secret: secret,
                             officeKey: (answer["key"] as? String).flatMap { Data(base64Encoded: $0) },
                             identity: Curve25519.KeyAgreement.PrivateKey().rawRepresentation)
+        // (Paired again without Forget: the office before's Macs aren't asked in the new one's name.)
+        forgetGroup()
         save(office)
         return answer
     }
@@ -744,6 +761,10 @@ extension OfficeRenderClient {
                 return answer
             } catch is NoRoute {
                 memberStates[id, default: MemberState(online: false)].online = false
+            } catch OfficeLink.Failure.refused where !Self.pinned(action) && action != "render" {
+                // Turned away unanswered (it was removed, or hasn't heard of this Mac yet): another one may know it.
+                memberStates[id, default: MemberState(online: false)].online = false
+                last = OfficeLink.Failure.refused
             } catch OfficeLink.Failure.unreachable where Self.retryable.contains(action) {
                 memberStates[id, default: MemberState(online: false)].online = false
                 last = OfficeLink.Failure.unreachable

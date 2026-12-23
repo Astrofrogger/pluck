@@ -122,9 +122,14 @@ final class OfficeAccess {
 
     // MARK: - Changing
 
+    /// When a change made now counts from: always after the one it replaces, which a Mac with its clock ahead may have dated
+    /// in the future (the newest wins in the group, so a No Access set now would otherwise be lost).
+    nonisolated static func after(_ replaced: Date?) -> Date { max(.now, replaced?.addingTimeInterval(0.001) ?? .now) }
+
     /// Sets (or with nil takes away) a person's role, or a person's or Mac's role in a folder.
     func set(subject: String, folder: String?, role: Role?, name: String? = nil) {
-        let grant = Grant(subject: subject, folder: folder, role: role?.rawValue, changed: .now, name: name)
+        var grant = Grant(subject: subject, folder: folder, role: role?.rawValue, changed: .now, name: name)
+        grant.changed = Self.after(grants.first { $0.id == grant.id }?.changed)
         grants.removeAll { $0.id == grant.id }
         grants.append(grant)
         save()

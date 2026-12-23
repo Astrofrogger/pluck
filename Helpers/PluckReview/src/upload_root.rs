@@ -245,7 +245,7 @@ impl UploadRoot {
             }
             // Space first: on a full disk even the empty partial file can't be made.
             let free = free_space(&self.partial()).unwrap_or(0); // can't tell: refuse (fails closed)
-            if free < (size - have).saturating_add(self.reserve) {
+            if free < (size - have).saturating_add(self.coming(&id)).saturating_add(self.reserve) {
                 self.release(&id);
                 return Err("space");
             }
@@ -266,6 +266,15 @@ impl UploadRoot {
             Ok(json!({"upload": id, "path": path, "have": have}))
         })();
         r.unwrap_or_else(|c| json!({"error": c}))
+    }
+
+    /// What the other uploads going on still have to bring (their size is in their id: "<sha>-<size>-<to>").
+    fn coming(&self, except: &str) -> u64 {
+        let ids: Vec<String> = self.active.lock().unwrap().keys().filter(|k| *k != except).cloned().collect();
+        ids.iter().fold(0, |n, id| {
+            let size: u64 = id.split('-').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            n.saturating_add(size.saturating_sub(std::fs::symlink_metadata(self.files(id).0).map_or(0, |m| m.len())))
+        })
     }
 
     pub fn meta(&self, id: &str) -> Option<Value> {
@@ -356,11 +365,12 @@ impl UploadRoot {
         self.busy.root_uploads.store(a.len(), Ordering::Relaxed);
     }
 
-    /// Partials untouched for 7 days go.
+    /// Partials untouched for 7 days go (never those of an upload going on).
     pub fn sweep(&self) {
         let cutoff = SystemTime::now() - KEEP_PARTIAL;
         for e in std::fs::read_dir(self.partial()).into_iter().flatten().flatten() {
-            if e.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|t| t < cutoff) {
+            let going = e.path().file_stem().and_then(|s| s.to_str()).is_some_and(|id| self.active.lock().unwrap().contains_key(id));
+            if !going && e.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|t| t < cutoff) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -416,6 +426,14 @@ mod tests {
         let mut big = root();
         big.reserve = u64::MAX / 2;
         assert_eq!(big.begin(&json!({"path": "renders/y.mov", "size": 5, "sha256": hex(b"abcde")}), "D1"), json!({"error": "space"}));
+        // What another upload still has to bring counts; one resumed doesn't count itself. A sweep leaves both alone.
+        let two = root();
+        let v = |n: u64, c: &str| json!({"path": format!("renders/{c}.mov"), "size": n, "sha256": c.repeat(64)});
+        let first = two.begin(&v(1000, "a"), "D1")["upload"].as_str().unwrap().to_owned();
+        put(&two, &first, 0, &[0; 300]).await;
+        assert_eq!((two.coming(""), two.coming(&first)), (700, 0));
+        two.release(&first);
+        assert_eq!(two.coming(""), 0, "one that's cut off no longer counts");
         assert!(big.dir.join(PARTIAL).read_dir().map_or(true, |mut d| d.next().is_none()), "a refused upload makes no partial file (a full disk can't)");
         assert!(r.dir.join(PARTIAL).read_dir().unwrap().next().is_none(), "no partials left");
     }

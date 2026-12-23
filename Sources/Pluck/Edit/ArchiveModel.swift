@@ -567,6 +567,14 @@ final class ArchiveModel {
             var uncopied: [String: Set<String>] = [:]
             let rules = ShrinkFolders.Rules.load()
             func size(_ path: String) -> Int64? { (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int64 }
+            var holds: [String: String?] = [:]
+            func heldNow(_ file: File) -> String? {
+                let project = file.project.isEmpty ? file.folder : file.project
+                if let known = holds[project] { return known }
+                let why = ArchiveProject.heldNow(project)
+                holds[project] = .some(why)
+                return why
+            }
             for file in runs.flatMap(\.files) { if let original = file.moved, let (root, below) = key(original) { originals[root, default: []].insert(below) } }
             for (run, file) in runs.flatMap({ run in run.files.filter { ($0.state == .done || $0.state == .working) && $0.moved != nil }.map { (run, $0) } }) {
                 guard let original = file.moved else { continue }
@@ -576,6 +584,8 @@ final class ArchiveModel {
                 let intact = !whole.contains { $0 == nil } && whole.reduce(Int64(0)) { $0 + ($1 ?? 0) } == file.size
                 var why = file.notSafe(), good = file.safeNow()
                 if good, !intact { good = false; why = String(localized: "The original changed") }
+                // (Put on hold after its originals moved: they wait too.)
+                if good, let held = heldNow(file) { good = false; why = held }
                 // (Second copy on for its project: checked isn't enough until the copy is there.)
                 // (The run's own choice first, as the always-on Mac made it: every Mac says the same.)
                 let copyMissing = good && !ShrinkFolders.copyOK(file, center.copyTarget(file, in: run, rules: rules).map { .target($0) } ?? .none)
@@ -678,6 +688,7 @@ final class ArchiveModel {
                     // (The run's own choice first, as the always-on Mac made it: every Mac says the same.)
                     line.decision = center.copyTarget(first, in: run, rules: rules).map { .target($0) } ?? .none
                 }
+                if !line.folder.isEmpty, let why = ArchiveProject.heldNow(line.folder) { line.problems.append(why) }
                 line.copied = done.filter(ShrinkFolders.copyThere).count
                 line.copyProblem = done.compactMap(\.copyProblem).first
                 return line
@@ -766,7 +777,26 @@ final class ArchiveModel {
         }
     }
 
-    func putBack(_ run: ShrinkFolders.Run) { Task { await center.putBack(run.id); forgetMeasures(run); await refreshSpace() } }
+    /// (The always-on Mac stopped first when it works on the run: it would archive again what's put back here.)
+    func putBack(_ run: ShrinkFolders.Run) {
+        Task {
+            if following.contains(run.id) || run.files.contains(where: { $0.state == .elsewhere }) {
+                do {
+                    _ = try await OfficeRenderClient.shared.ask("shrinkStop", ["id": run.id.uuidString], timeout: 20)
+                    var tries = 0
+                    while await ShrinkRemote.poll(run.id, center: center) {
+                        tries += 1
+                        guard tries < 30 else { problems = [String(localized: "The always-on Mac is still working on this run: try again in a minute")]; return }
+                        try await Task.sleep(for: .seconds(2))
+                    }
+                } catch { problems = [ShrinkRemote.reason(error)]; return }
+                center.reclaim(run.id)
+            }
+            await center.putBack(run.id)
+            forgetMeasures(run)
+            await refreshSpace()
+        }
+    }
 
     /// Originals Pluck moved out of the folders to delete aren't "deleted": their shares measured again from now.
     private func forgetMeasures(_ run: ShrinkFolders.Run) {

@@ -160,6 +160,7 @@ enum RemoteMissing {
         // {path (in the LUT folder), size} → {have}; plus {offset, data, sha256 (last piece)} → {have, placed}
         OfficeActions.register("resolveLUT") { arguments, device in
             try OfficeActions.require(\.render, device)
+            RemoteKeepAwake.transferred()
             let relative = try OfficeActions.text(arguments["path"], 600), size = try OfficeActions.number(arguments["size"])
             guard size <= lutLargest else { throw OfficeInbox.Problem.tooBig }
             let root = lutFolder
@@ -264,16 +265,20 @@ enum RemoteMissing {
               let size = (file["size"] as? NSNumber)?.int64Value, let place = try? RemoteEditHost.share(file["share"]) else { return nil }
         let parent = (path as NSString).deletingLastPathComponent, name = (path as NSString).lastPathComponent
         guard let folder = try? OfficeActions.require(\.browse, device, share: place, path: parent) else { return nil }
+        // (The sender's date, from a home Mac that says it: sent files keep theirs.)
+        let modified = (file["modified"] as? NSNumber)?.doubleValue
         return await Task.detached { () -> String? in
             let stem = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
             for n in 1...copies {
                 let candidate = n == 1 ? name : "\(stem) \(n)" + (ext.isEmpty ? "" : "." + ext)
                 let url = folder.appendingPathComponent(candidate)
                 guard let stamp = RemoteDriveWriteHost.stamp(of: url) else { if n > 1 { break } else { continue } }
-                // (A NAS reads ~100 MB/s: a hash that would end past the deadline isn't started.)
-                if stamp.size == size, Date.now.addingTimeInterval(Double(size) / 100_000_000) < deadline, (try? RemoteSendInto.hash(url)) == sha {
-                    return (parent.isEmpty ? "" : parent + "/") + candidate
-                }
+                guard stamp.size == size else { continue }
+                // (A NAS reads ~100 MB/s: a hash that would end past the deadline isn't started. A file that big counts as sent
+                // by its size and date, or it would go again on every render.)
+                let same = Date.now.addingTimeInterval(Double(size) / 100_000_000) < deadline ? (try? RemoteSendInto.hash(url)) == sha
+                    : modified.map { abs($0 - stamp.modified) <= 2 } ?? false
+                if same { return (parent.isEmpty ? "" : parent + "/") + candidate }
             }
             return nil
         }.value
@@ -467,7 +472,10 @@ enum RemoteMissing {
             hashes[url] = try await Task.detached { try RemoteSendInto.hash(url) }.value
         }
         let asked = files.map { file -> [String: Any] in
-            ["share": target.share, "path": folder(file) + "/" + file.name, "size": file.size, "sha256": hashes[URL(fileURLWithPath: file.path)] ?? ""]
+            var item: [String: Any] = ["share": target.share, "path": folder(file) + "/" + file.name, "size": file.size,
+                                       "sha256": hashes[URL(fileURLWithPath: file.path)] ?? ""]
+            if let stamp = RemoteDriveWriteHost.stamp(of: URL(fileURLWithPath: file.path)) { item["modified"] = stamp.modified.rounded() }
+            return item
         }
         let present = (try await client.ask("resolveMissing", ["files": asked], timeout: 600))["present"] as? [String] ?? []
         var made = Set<String>(), map: [RemoteRenderQueue.Proxy] = []
@@ -525,8 +533,9 @@ enum RemoteMissing {
                 var piece = file
                 piece["offset"] = have
                 piece["data"] = chunk.base64EncodedString()
-                if have + Int64(chunk.count) == item.file.size { piece["sha256"] = sha }
-                let answer = try await client.ask("resolveLUT", piece, timeout: 120)
+                let last = have + Int64(chunk.count) == item.file.size
+                if last { piece["sha256"] = sha }
+                let answer = try await client.ask("resolveLUT", piece, timeout: last ? RemoteSendInto.lastTimeout(item.file.size) : 120)
                 have = (answer["have"] as? NSNumber)?.int64Value ?? have
                 progress(item.file.name, item.file.size > 0 ? Double(have) / Double(item.file.size) : 1)
                 if answer["placed"] as? Bool == true { break }

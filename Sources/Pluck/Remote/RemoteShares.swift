@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import os
 
@@ -51,6 +52,8 @@ final class RemoteShares {
     private(set) var states: [String: State] = [:]
     /// Snapshot scenes only: states given instead of read (by path).
     @ObservationIgnored private var sampleStates: [String: State]?
+
+    @ObservationIgnored private var mountWatch: (any NSObjectProtocol)?
 
     private init() {
         // Shares saved before ids were kept keep the id their path gave them.
@@ -144,8 +147,11 @@ final class RemoteShares {
         // Which NAS folder each is (a group's office Macs match shares by it).
         var nasChanged = false
         for folder in archive.folders {
-            let found = await Self.withTimeout(folder.path + "#nas", nil) { OfficeGroup.nasKey(folder) }
-            guard let found, share(folder)?.nas != found else { continue }
+            // ("": on a local disk. A NAS that's unmounted or slow says nothing: its key stays, and with it its folder roles.)
+            let answer = await Self.withTimeout(folder.path + "#nas", nil) { OfficeGroup.nasKey(folder) ?? (Self.isLocal(folder) ? "" : nil) }
+            guard let key = answer ?? nil else { continue }
+            let found = key.isEmpty ? nil : key
+            guard share(folder)?.nas != found else { continue }
             // Its folder roles move with the key (else a No Access folder would fall back to the base role).
             let local = "local:" + OfficeProxies.id(folder)
             OfficeAccess.shared.rekey(share(folder)?.nas ?? local, found ?? local)
@@ -174,6 +180,20 @@ final class RemoteShares {
             save()
             archive.remove(old)
             archive.add(URL(fileURLWithPath: url.path, isDirectory: true))
+        }
+    }
+
+    /// Whether a folder is there and on a local disk (not a NAS's empty mount point left in /Volumes on the start-up disk).
+    nonisolated static func isLocal(_ folder: URL) -> Bool {
+        guard let values = try? folder.resourceValues(forKeys: [.volumeIsLocalKey, .volumeURLKey]), values.volumeIsLocal == true else { return false }
+        return !folder.path.hasPrefix("/Volumes/") || values.volume?.path.hasPrefix("/Volumes/") == true
+    }
+
+    /// A drive or NAS mounted while Pluck runs: its shares are looked at again (their NAS key, a new mount name).
+    func watchMounts() {
+        guard mountWatch == nil else { return }
+        mountWatch = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in await RemoteShares.shared.sync() }
         }
     }
 

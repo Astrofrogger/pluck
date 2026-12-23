@@ -160,6 +160,24 @@ fn clear_bad(data: &Path, v: &str) {
     }
 }
 
+/// Versions that ran past their first minute here: an early exit after that isn't the version's (a port still taken, a
+/// disk not mounted yet), so it isn't rolled back at once.
+fn ran_path(data: &Path) -> PathBuf {
+    home(data).join("ran.json")
+}
+
+fn ran_well(data: &Path, v: &str) -> bool {
+    read_json(&ran_path(data)).get(plain(v)).is_some()
+}
+
+fn mark_ran(data: &Path, v: &str) {
+    if !ran_well(data, v) {
+        let mut r = read_json(&ran_path(data));
+        r[plain(v)] = json!(host::now_iso());
+        write_json(&ran_path(data), &r);
+    }
+}
+
 // ---- a kept version ----
 
 /// The program at `bin` runs here and says `pluck-review <v> …` within 10 s.
@@ -306,7 +324,7 @@ pub async fn supervise(data: PathBuf, builtin: PathBuf, builtin_v: String, args:
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         }
-        if kept.is_some() && !stopped(code) && start.elapsed() < early {
+        if kept.is_some() && !stopped(code) && start.elapsed() < early && !ran_well(&data, &v) {
             mark_bad(&data, &v, &format!("exited ({code}) {} s after starting", start.elapsed().as_secs()));
             log(format!("supervisor: rolled back from {v}"));
             continue;
@@ -622,6 +640,7 @@ pub async fn run(data: PathBuf, trust: Trust, to_host: mpsc::Sender<host::Sync>)
     let (started, mut pruned, mut retry) = (Instant::now(), false, None);
     loop {
         if !pruned && started.elapsed() > EARLY {
+            mark_ran(&data, VERSION);
             prune(&data, VERSION);
             pruned = true;
         }
@@ -756,6 +775,10 @@ mod tests {
         keep(&d, "4.0.9", "sleep 1; exit 4");
         assert_eq!(supervise(d.clone(), builtin, "4.0.7".into(), vec![], key.clone(), Duration::from_millis(300)).await, 4);
         assert!(!is_bad(&d, "4.0.9"));
+        // one that ran well before and now exits early (a port still taken): not marked bad
+        mark_ran(&d, "4.0.9");
+        assert_eq!(supervise(d.clone(), d.join("builtin"), "4.0.7".into(), vec![], key.clone(), Duration::from_secs(5)).await, 4);
+        assert!(!is_bad(&d, "4.0.9") && ran_well(&d, "v4.0.9") && !ran_well(&d, "4.0.8"));
         // stopped by SIGTERM (systemd stopping the service) within `early`: not marked bad
         keep(&d, "4.0.10", "kill -TERM $$");
         assert_eq!(supervise(d.clone(), d.join("builtin"), "4.0.7".into(), vec![], key.clone(), Duration::from_secs(5)).await, 143);

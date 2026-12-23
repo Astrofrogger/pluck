@@ -830,9 +830,20 @@ enum ShrinkFolders {
         if openElsewhere(file.path) { return skip(String(localized: "Open in another app")) }
         guard let master = given ?? masterPath(file.path) else { return skip(String(localized: "A clip with the master’s name is already there")) }
         if given != nil, FileManager.default.fileExists(atPath: master) { return skip(String(localized: "Already there")) }
+        // In place: the original's name in the folder to delete is free (a file there would stop the run once the master's made).
+        if given == nil {
+            let target = (movedPath(file.path, holding: holding) as NSString).deletingLastPathComponent
+            for piece in [file.path] + file.parts {
+                let there = (target as NSString).appendingPathComponent((piece as NSString).lastPathComponent)
+                if FileManager.default.fileExists(atPath: there), !placeholder(there) {
+                    return skip(String(localized: "Something else is where the original goes in the folder to delete"))
+                }
+            }
+        }
         let folder = URL(fileURLWithPath: master).deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard FileManager.default.isWritableFile(atPath: folder.path) else { return fail(String(localized: "Read-only: no permission to write here")) }
+        if let why = cannotReadBack(folder.path) { return fail(why) }
         if !room(for: file, settings: settings, free: freeSpace(folder), capacity: capacity(folder)) {
             return fail(String(localized: "Not enough free space for the master"))
         }
@@ -844,6 +855,7 @@ enum ShrinkFolders {
         // (MXF and the like don't say their frame count in the header: counted then.)
         if original.frames == 0, !isRaw { original = ProjectArchive.streams(file.path, ffprobe: ffprobe) }
         guard original.frames > 0 else { return fail(String(localized: "Can’t be read")) }
+        if let why = original.unkeepable { return skip(why) }
         file.originalHead = headHash(file.path)
         let temp = chosen ?? temporary(master)
         file.temp = temp
@@ -888,11 +900,12 @@ enum ShrinkFolders {
     /// The folder to delete only gets an original whose master is checked and goes in; when anything
     /// fails after the original moved, it's moved back. `stillOurs`: this Mac's claim is still its own
     /// (no: nothing is touched).
-    static func finish(_ file: File, settings: Settings, inventory: URL? = nil, stillOurs: () -> Bool = { true }) -> File {
-        do { return try finishing(file, settings: settings, inventory: inventory, stillOurs: stillOurs) } catch { return file }
+    /// (`held`: why its project may not be touched now, asked right before the original moves.)
+    static func finish(_ file: File, settings: Settings, inventory: URL? = nil, stillOurs: () -> Bool = { true }, held: () -> String? = { nil }) -> File {
+        do { return try finishing(file, settings: settings, inventory: inventory, stillOurs: stillOurs, held: held) } catch { return file }
     }
 
-    private static func finishing(_ file: File, settings: Settings, inventory: URL?, stillOurs: () -> Bool) throws -> File {
+    private static func finishing(_ file: File, settings: Settings, inventory: URL?, stillOurs: () -> Bool, held: () -> String?) throws -> File {
         var file = file
         let fm = FileManager.default
         guard let master = file.master else { file.state = .failed; file.note = String(localized: "The master is gone"); return file }
@@ -942,6 +955,10 @@ enum ShrinkFolders {
             file.problem = file.note
             return file
         }
+        /// A master already in under a new name set aside again, as it was made (only this very master).
+        func unplace() {
+            if master != file.path, !ready(temp), ready(master), let hash = file.masterHash, readBack(master).hash == hash { _ = rename(master, temp) }
+        }
         /// Something failed after the original (or a part of it) moved: all of it back under its name, and only
         /// once it's there whole the master goes (one under a new name set aside first, as it was made).
         func restore(_ why: String) -> File {
@@ -949,7 +966,7 @@ enum ShrinkFolders {
             back.forEach { clear($0.1) }
             if let problem = moveAll(back) { return stuck(why, problem) }
             guard whole() else { return stuck(why, String(localized: "The original isn’t all there")) }
-            if master != file.path, !ready(temp), ready(master), let hash = file.masterHash, readBack(master).hash == hash { _ = rename(master, temp) }
+            unplace()
             drop()
             file.problem = nil
             return fail(why + " · " + String(localized: "The original is back in its place"))
@@ -973,6 +990,15 @@ enum ShrinkFolders {
             let strays = parts.filter { !fm.fileExists(atPath: $0.0) && fm.fileExists(atPath: $0.1) }.map { ($0.1, $0.0) }
             strays.forEach { clear($0.1) }
             if let problem = moveAll(strays) { return stuck(String(localized: "The original isn’t all there"), problem) }
+            // (Maybe days after the master was made: put on hold, or replaced by another file, since: it stays, its master goes.)
+            if let why = held() ?? stillTheSame(file, quiet: 0) {
+                unplace()
+                drop()
+                file.state = .skipped
+                (file.note, file.problem) = (why, nil)
+                (file.master, file.masterSize, file.masterHash, file.moved, file.temp) = (nil, nil, nil, nil, nil)
+                return file
+            }
             let current = file
             if master != file.path {
                 // (Pluck stopped right after the master went in: it's this master, so it isn't made again.)
@@ -1041,6 +1067,20 @@ enum ShrinkFolders {
         return nil
     }
 
+    /// A moved original that's at its own place again (not the master, which can have the same name).
+    static func originalBack(_ file: File) -> Bool {
+        guard let moved = file.moved, !FileManager.default.fileExists(atPath: moved), let master = file.master,
+              let size = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? Int64 else { return false }
+        // (Its size first: the head is read from the NAS.)
+        return master != file.path || size != file.masterSize && size <= file.size && file.originalHead != nil && headHash(file.path) == file.originalHead
+    }
+
+    /// A folder whose files this Mac can't read back from the drive itself (an rclone or FUSE mount answers from its cache): why, or nil.
+    static func cannotReadBack(_ folder: String) -> String? {
+        guard let system = fileSystem(folder), uncheckable(system) else { return nil }
+        return String(localized: "\((shareRoot(of: URL(fileURLWithPath: folder)) as NSString).lastPathComponent) is an rclone or FUSE mount: a copy there can’t be read back from the drive to check it. Choose a NAS share or a disk")
+    }
+
     /// Back as it was. In place: the master set aside (hidden beside it, never into the folder to delete),
     /// the original and its parts moved back, then the master to the Trash (or left hidden, said). When the
     /// original can't go back, the master goes back to its name and the file says why. In a destination:
@@ -1050,6 +1090,12 @@ enum ShrinkFolders {
         var file = file
         let fm = FileManager.default
         guard file.state == .done, let master = file.master else { return file }
+        // (Pluck quit between moving a destination run's original and saving it: it's in the folder to delete all the same.)
+        if file.moved == nil, !fm.fileExists(atPath: file.path) {
+            let there = movedPath(file.path, holding: holding(for: URL(fileURLWithPath: file.folder)))
+            if fm.fileExists(atPath: there) { file.moved = there }
+        }
+        func bytes(_ path: String) -> Int64? { (try? fm.attributesOfItem(atPath: path))?[.size] as? Int64 }
         let folder = (master as NSString).deletingLastPathComponent, name = (master as NSString).lastPathComponent
         let hidden = (folder as NSString).appendingPathComponent(".pluck-removed-" + name)
         func setAside() -> (String?, String?) {
@@ -1070,20 +1116,21 @@ enum ShrinkFolders {
             }
         }
         if let moved = file.moved {
-            guard fm.fileExists(atPath: moved) else { file.note = String(localized: "The original isn’t in the originals’ folder"); return file }
+            // (Back at its place already when an earlier Put Back was cut short by a quit.)
+            let back = originalBack(file)
+            guard back || fm.fileExists(atPath: moved) else { file.note = String(localized: "The original isn’t in the originals’ folder"); return file }
             // All of the original first (each part in the folder to delete, or back at its place already), its size as found: else the master stays.
             let target = (moved as NSString).deletingLastPathComponent
-            func bytes(_ path: String) -> Int64? { (try? fm.attributesOfItem(atPath: path))?[.size] as? Int64 }
             let pieces = file.parts.map { ((target as NSString).appendingPathComponent(($0 as NSString).lastPathComponent), $0) }
-            let sizes = [bytes(moved)] + pieces.map { bytes($0.0) ?? ($0.1 == master ? nil : bytes($0.1)) }
+            let sizes = [back ? bytes(file.path) : bytes(moved)] + pieces.map { bytes($0.0) ?? ($0.1 == master ? nil : bytes($0.1)) }
             guard !sizes.contains(where: { $0 == nil }), sizes.reduce(Int64(0), { $0 + ($1 ?? 0) }) == file.size else {
                 file.problem = String(localized: "Not all of the original is in the folder to delete: the master stays")
                 return file
             }
-            let (aside, problem) = setAside()
+            // (The original's back under the master's name: the master is the hidden one.)
+            let (aside, problem) = back && master == file.path ? (fm.fileExists(atPath: hidden) ? hidden : nil, nil) : setAside()
             if let problem { file.problem = problem; return file }
-            let back = [(moved, file.path)] + pieces.filter { fm.fileExists(atPath: $0.0) }
-            if let why = moveAll(back) {
+            if let why = moveAll((back ? [] : [(moved, file.path)]) + pieces.filter { fm.fileExists(atPath: $0.0) }) {
                 if let aside, rename(aside, master) != nil {
                     file.problem = String(localized: "Couldn’t put the original back: \(why). The master is hidden next to it as \((aside as NSString).lastPathComponent)")
                 } else {
@@ -1095,6 +1142,12 @@ enum ShrinkFolders {
             file.problem = nil
             toTrash(aside)
         } else {
+            // (The original, whole at its own place, first: without it the master is the only one left.)
+            let sizes = ([file.path] + file.parts).map(bytes)
+            guard !sizes.contains(where: { $0 == nil }), sizes.reduce(Int64(0), { $0 + ($1 ?? 0) }) == file.size else {
+                file.problem = String(localized: "The original isn’t all there: the master stays")
+                return file
+            }
             let (aside, problem) = setAside()
             if let problem { file.problem = problem; return file }
             file.state = .restored
@@ -1123,6 +1176,7 @@ enum ShrinkFolders {
         if (master.reel ?? "") != reel { problems.append(String(localized: "The reel name differs")) }
         if original.fps > 0, abs(master.fps - original.fps) > 0.01 { problems.append(String(localized: "The frame rate differs")) }
         if master.channels != original.channels { problems.append(String(localized: "The sound channels differ")) }
+        if let lost = original.unkeepable { problems.append(lost) }
         return problems
     }
 
@@ -1142,6 +1196,7 @@ enum ShrinkFolders {
         if !tag.contains("shrink") { problems.append(String(localized: "The master isn’t Pluck’s")) }
         let read = readBack(master)
         if let problem = read.problem { problems.append(problem) }
+        if let why = cannotReadBack((master as NSString).deletingLastPathComponent) { problems.append(why) }
         if let stored = file.masterHash {
             if read.hash != nil, read.hash != stored { problems.append(String(localized: "The master’s checksum differs")) }
         } else if let reference = ProjectArchive.reference(original, ffprobe: ffprobe, open: open), reference.frames > 0 {
@@ -1225,6 +1280,57 @@ enum ShrinkFolders {
 
 
 extension ShrinkFolders {
+    /// A run with its proxy folders moved into the folder to delete (ShrinkCenter.moveProxies), and why any stayed.
+    static func movedProxies(_ given: Run) -> Run {
+        var run = given
+        let projects = Set(run.files.filter { $0.state == .done && $0.moved != nil }.map(\.project))
+        let kinds = ProjectArchive.videoKinds.union(ProjectArchive.rawMasterKinds)
+        for project in projects {
+            // (Held: never touched.)
+            if ArchiveProject.heldNow(project) != nil { continue }
+            let clips = run.files.filter { $0.project == project }
+            let proxyFolders = run.proxyFolders[project] ?? []
+            // Every video of the project now (its proxy folders aside): a proxy named like one that isn't a checked master stays.
+            let masters = Set(clips.filter { $0.safeNow() }.compactMap(\.master))
+            let videos = (FileManager.default.enumerator(at: URL(fileURLWithPath: project), includingPropertiesForKeys: [.isRegularFileKey],
+                                                         options: [.skipsHiddenFiles], errorHandler: { _, _ in true })?.allObjects as? [URL] ?? [])
+                .map(\.path).filter { path in kinds.contains((path as NSString).pathExtension.lowercased()) && !proxyFolders.contains { path.hasPrefix($0 + "/") }
+                    && !path.contains("/" + ShrinkFolders.holdingName + "/") }
+            for folder in proxyFolders where run.movedFolders[folder] == nil && FileManager.default.fileExists(atPath: folder) {
+                guard let file = clips.first else { continue }
+                let inside = (FileManager.default.enumerator(atPath: folder)?.allObjects as? [String] ?? []).filter { name in
+                        var isFolder: ObjCBool = false
+                        let last = (name as NSString).lastPathComponent
+                        return FileManager.default.fileExists(atPath: (folder as NSString).appendingPathComponent(name), isDirectory: &isFolder) && !isFolder.boolValue
+                            && last != ".DS_Store" && !last.hasPrefix("._")
+                    }
+                // Every file: a proxy of a checked master, or a cache Resolve makes again (CacheClip, OptimizedMedia; never
+                // .gallery: its stills can't be made again).
+                let unkept = inside.first { proxy in
+                    let places = ((folder as NSString).lastPathComponent + "/" + proxy).lowercased().split(separator: "/")
+                    if places.contains(".gallery") { return true }
+                    if places.contains(where: { ["cacheclip", "optimizedmedia", "optimized media"].contains($0) }) { return false }
+                    guard kinds.contains((proxy as NSString).pathExtension.lowercased()) else { return true }
+                    let stem = (((proxy as NSString).lastPathComponent as NSString).deletingPathExtension).lowercased()
+                    func of(_ path: String) -> Bool {
+                        let name = (((path as NSString).lastPathComponent as NSString).deletingPathExtension).lowercased()
+                        return stem == name || stem.hasPrefix(name + "_") || stem.hasPrefix(name + " ") || stem.hasPrefix(name + ".")
+                    }
+                    let named = videos.filter(of)
+                    return named.isEmpty || !named.allSatisfy(masters.contains) || !clips.filter({ of($0.path) }).allSatisfy { $0.safeNow() }
+                }
+                if let unkept {
+                    run.proxyNotes = (run.proxyNotes ?? [:]).merging([folder: String(localized: "Left: \((unkept as NSString).lastPathComponent) isn’t a proxy of a checked master or a cache")]) { $1 }
+                    continue
+                }
+                var holder = ShrinkFolders.File(path: folder, folder: file.folder, size: 0, modified: .now)
+                let target = ShrinkFolders.movedPath(folder, holding: ShrinkFolders.holding(for: URL(fileURLWithPath: file.folder)))
+                if ShrinkFolders.moveOriginal(&holder, to: target) == nil { run.movedFolders[folder] = target; run.proxyNotes?[folder] = nil }
+            }
+        }
+        return run
+    }
+
     /// Each project (the first folder below the chosen one) of a run: files, bytes before and after.
     static func projects(_ run: Run) -> [(name: String, files: Int, before: Int64, after: Int64)] {
         var found: [String: (Int, Int64, Int64)] = [:]
@@ -1376,6 +1482,7 @@ final class ShrinkCenter {
             try? install.write(to: idFile, atomically: true, encoding: .utf8)
         }
         load()
+        _ = owned()
     }
 
     /// The runs kept. A runs.json that can't be read (all or part) is kept aside as runs.json.unreadable-<date>
@@ -1395,17 +1502,49 @@ final class ShrinkCenter {
     }
 
     /// Written to a new file and renamed over runs.json (never half written); the one before stays as runs.json.bak.
-    private func save() {
+    /// (`durable`: on this Mac's disk for good before it returns. false: it couldn't be written, or another copy of Pluck has the runs.)
+    @discardableResult
+    private func save(durable: Bool = false) -> Bool {
+        guard owned() else { return false }
         try? FileManager.default.createDirectory(at: store.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(runs) else { return }
+        guard let data = try? JSONEncoder().encode(runs) else { return false }
         let saving = store.path + ".saving", backup = store.path + ".bak"
-        guard (try? data.write(to: URL(fileURLWithPath: saving))) != nil else { return }
+        guard (try? data.write(to: URL(fileURLWithPath: saving))) != nil, !durable || ShrinkFolders.flushNow(saving) else { return false }
         if FileManager.default.fileExists(atPath: store.path) {
             unlink(backup)
             if link(store.path, backup) != 0 { try? FileManager.default.copyItem(atPath: store.path, toPath: backup) }
         }
-        _ = rename(saving, store.path)
+        return rename(saving, store.path) == 0
     }
+
+    /// The runs files this Pluck holds (their open lock files, kept until it quits).
+    private static var locks: [String: Int32] = [:]
+
+    /// Only one copy of Pluck on this Mac works with the runs (a lock beside runs.json): two would take each other's
+    /// claims for their own and save over each other. Once the other copy quits, what it saved is read before anything else.
+    func owned() -> Bool {
+        let path = store.path + ".lock"
+        if Self.locks[path] != nil { return true }
+        try? FileManager.default.createDirectory(at: store.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let handle = Darwin.open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard handle >= 0 else { return true }
+        guard flock(handle, LOCK_EX | LOCK_NB) == 0 else {
+            let taken = errno == EWOULDBLOCK
+            close(handle)
+            if taken { shut = true }
+            return !taken
+        }
+        Self.locks[path] = handle
+        if shut {
+            let mine = runs
+            load()
+            runs = mine.filter { run in !runs.contains { $0.id == run.id } } + runs
+            shut = false
+        }
+        return true
+    }
+    /// Another copy of Pluck had the runs when they were last asked for.
+    @ObservationIgnored private var shut = false
 
     var running: Bool { active != nil }
 
@@ -1428,8 +1567,16 @@ final class ShrinkCenter {
     /// A run with files still to do (paused, or Pluck quit), here or on the always-on Mac.
     func unfinished(_ run: ShrinkFolders.Run) -> Bool { run.files.contains { $0.state == .pending || $0.state == .working || $0.state == .elsewhere } }
 
-    /// A run done here and on the always-on Mac: its proxies moved, unless it's working.
-    func wrapUp(_ id: UUID) { if active != id { moveProxies(id) } }
+    /// A run done here and on the always-on Mac: its proxies moved, once this Mac isn't working.
+    func wrapUp(_ id: UUID) async {
+        while active != nil || resuming != nil { try? await Task.sleep(for: .seconds(5)) }
+        await moveProxies(id)
+        // (Second copies only this Mac can make, on a disk of its own.)
+        await secondCopies(id, retry: false)
+    }
+
+    /// The run `resume` is busy with, its checks and second copies after the masters included (the other Mac waits for those too).
+    @ObservationIgnored private(set) var resuming: UUID?
 
     /// Seconds left for the active run, once one file is done.
     var timeLeft: Double? {
@@ -1475,12 +1622,14 @@ final class ShrinkCenter {
     func resume(_ id: UUID, ffmpeg: String, ffprobe: String) async {
         guard active == nil else { return }
         guard mounted(id) else { return }
+        resuming = id
+        defer { resuming = nil }
         await work(id, ffmpeg: ffmpeg, ffprobe: ffprobe)
         await Task.detached(priority: .utility) { ShrinkFolders.reportsWritten() }.value
         if !stopping, !ShrinkFolders.killed, let run = run(id), !run.files.contains(where: { $0.state == .pending || $0.state == .working }) {
             await check(id, onlyNew: true, ffmpeg: ffmpeg, ffprobe: ffprobe)
             // (Proxies only once their clips' masters are checked.)
-            moveProxies(id)
+            await moveProxies(id)
             // Then the originals' second copies, where their projects' go.
             await secondCopies(id, retry: false)
             await catalogue(id, ffmpeg: ffmpeg)
@@ -1490,7 +1639,12 @@ final class ShrinkCenter {
     /// Every share a run touches is mounted, and is the same share: one mounted at another path is found there
     /// (every path of the run moved to it); one not mounted pauses the run saying so (nothing fails or is forgotten).
     func mounted(_ id: UUID) -> Bool {
+        let mine = owned()
         guard let r = runs.firstIndex(where: { $0.id == id }) else { return false }
+        guard mine else {
+            runs[r].paused = String(localized: "Another copy of Pluck is open on this Mac: quit it first")
+            return false
+        }
         func same(_ path: String, _ share: String, _ place: String) -> Bool {
             guard let kept = runs[r].shareIDs?[share] else { return true }
             return ShrinkFolders.shareID(path, place: place, create: false) == kept
@@ -1536,7 +1690,8 @@ final class ShrinkCenter {
             let destination = run.destination.map { URL(fileURLWithPath: $0) }
             var file = run.files[f]
             let gateFolder = file.project.isEmpty ? file.folder : file.project, months = keep[file.client]
-            let gateNow = { await Task.detached(priority: .utility) { ArchiveProject.gate(ArchiveProject.read(gateFolder), months: months) }.value }
+            let held: @Sendable () -> String? = { ArchiveProject.gateNow(gateFolder, months: months).reason }
+            let gateNow = { await Task.detached(priority: .utility) { ArchiveProject.gateNow(gateFolder, months: months) }.value }
             var gate: (reason: String?, ripe: Bool) = (nil, false)
             if file.state == .pending {
                 gate = await gateNow()
@@ -1607,7 +1762,7 @@ final class ShrinkCenter {
             ShrinkFolders.killed = false
             if file.state == .working {
                 // Stopped halfway through putting the master in place: finished from what's there.
-                file = await Task.detached { ShrinkFolders.finish(file, settings: settings, inventory: destination, stillOurs: stillOurs) }.value
+                file = await Task.detached { ShrinkFolders.finish(file, settings: settings, inventory: destination, stillOurs: stillOurs, held: held) }.value
             } else {
                 // The hidden master's name has this claim in it: saved first, so only this Mac ever removes it.
                 let temp = ShrinkFolders.temporary(target, token: String((claim?.token ?? UUID().uuidString).prefix(8)))
@@ -1649,9 +1804,15 @@ final class ShrinkCenter {
                     file.state = .skipped
                     file.note = why
                 } else if file.state == .working {
-                    // Saved before anything moves, so a quit in between is picked up again.
-                    set(file, in: id)
-                    file = await Task.detached { ShrinkFolders.finish(file, settings: settings, inventory: destination, stillOurs: stillOurs) }.value
+                    // Saved before anything moves, so a quit in between is picked up again (not saved: nothing moves).
+                    guard set(file, in: id, durable: true) else {
+                        try? FileManager.default.removeItem(atPath: temp)
+                        set(before, in: id)
+                        runs[r].paused = String(localized: "This Mac’s disk is full or can’t be written: nothing was moved")
+                        save()
+                        break
+                    }
+                    file = await Task.detached { ShrinkFolders.finish(file, settings: settings, inventory: destination, stillOurs: stillOurs, held: held) }.value
                 }
             }
             if ShrinkFolders.killed { stopping = true; break }
@@ -1727,56 +1888,14 @@ final class ShrinkCenter {
     /// Once a run is through and checked: the proxy and cache folders of each project with a master made moved
     /// into the folder to delete, at their share path (renamed on the same drive) — only a folder whose every
     /// clip is a proxy of a clip whose master passed Check Before Deleting; any other stays, saying why.
-    private func moveProxies(_ id: UUID) {
-        guard let r = runs.firstIndex(where: { $0.id == id }), !unfinished(runs[r]) else { return }
-        let projects = Set(runs[r].files.filter { $0.state == .done && $0.moved != nil }.map(\.project))
-        let kinds = ProjectArchive.videoKinds.union(ProjectArchive.rawMasterKinds)
-        for project in projects {
-            // (Held: never touched.)
-            if ArchiveProject.heldNow(project) != nil { continue }
-            let clips = runs[r].files.filter { $0.project == project }
-            let proxyFolders = runs[r].proxyFolders[project] ?? []
-            // Every video of the project now (its proxy folders aside): a proxy named like one that isn't a checked master stays.
-            let masters = Set(clips.filter { $0.safeNow() }.compactMap(\.master))
-            let videos = (FileManager.default.enumerator(at: URL(fileURLWithPath: project), includingPropertiesForKeys: [.isRegularFileKey],
-                                                         options: [.skipsHiddenFiles], errorHandler: { _, _ in true })?.allObjects as? [URL] ?? [])
-                .map(\.path).filter { path in kinds.contains((path as NSString).pathExtension.lowercased()) && !proxyFolders.contains { path.hasPrefix($0 + "/") }
-                    && !path.contains("/" + ShrinkFolders.holdingName + "/") }
-            for folder in proxyFolders where runs[r].movedFolders[folder] == nil && FileManager.default.fileExists(atPath: folder) {
-                guard let file = clips.first else { continue }
-                let inside = (FileManager.default.enumerator(atPath: folder)?.allObjects as? [String] ?? []).filter { name in
-                        var isFolder: ObjCBool = false
-                        let last = (name as NSString).lastPathComponent
-                        return FileManager.default.fileExists(atPath: (folder as NSString).appendingPathComponent(name), isDirectory: &isFolder) && !isFolder.boolValue
-                            && last != ".DS_Store" && !last.hasPrefix("._")
-                    }
-                // Every file: a proxy of a checked master, or a cache Resolve makes again (CacheClip, OptimizedMedia; never
-                // .gallery: its stills can't be made again).
-                let unkept = inside.first { proxy in
-                    let places = ((folder as NSString).lastPathComponent + "/" + proxy).lowercased().split(separator: "/")
-                    if places.contains(".gallery") { return true }
-                    if places.contains(where: { ["cacheclip", "optimizedmedia", "optimized media"].contains($0) }) { return false }
-                    guard kinds.contains((proxy as NSString).pathExtension.lowercased()) else { return true }
-                    let stem = (((proxy as NSString).lastPathComponent as NSString).deletingPathExtension).lowercased()
-                    func of(_ path: String) -> Bool {
-                        let name = (((path as NSString).lastPathComponent as NSString).deletingPathExtension).lowercased()
-                        return stem == name || stem.hasPrefix(name + "_") || stem.hasPrefix(name + " ") || stem.hasPrefix(name + ".")
-                    }
-                    let named = videos.filter(of)
-                    return named.isEmpty || !named.allSatisfy(masters.contains) || !clips.filter({ of($0.path) }).allSatisfy { $0.safeNow() }
-                }
-                if let unkept {
-                    runs[r].proxyNotes = (runs[r].proxyNotes ?? [:]).merging([folder: String(localized: "Left: \((unkept as NSString).lastPathComponent) isn’t a proxy of a checked master or a cache")]) { $1 }
-                    continue
-                }
-                var holder = ShrinkFolders.File(path: folder, folder: file.folder, size: 0, modified: .now)
-                let target = ShrinkFolders.movedPath(folder, holding: ShrinkFolders.holding(for: URL(fileURLWithPath: file.folder)))
-                if ShrinkFolders.moveOriginal(&holder, to: target) == nil { runs[r].movedFolders[folder] = target; runs[r].proxyNotes?[folder] = nil }
-            }
-        }
-        save()
+    private func moveProxies(_ id: UUID) async {
+        guard active == nil, let run = run(id), !unfinished(run), owned() else { return }
+        active = id
+        defer { active = nil }
+        // (Whole projects are walked on the NAS: off the main thread.)
+        let made = await Task.detached(priority: .utility) { ShrinkFolders.movedProxies(run) }.value
+        update(id) { ($0.movedFolders, $0.proxyNotes) = (made.movedFolders, made.proxyNotes) }
     }
-
     /// Stops after the file now (the master being made is stopped and dropped).
     func pause() {
         stopping = true
@@ -1798,7 +1917,7 @@ final class ShrinkCenter {
     /// Whether a run can still be undone: its masters there and (in place) its originals in their folder.
     nonisolated func canPutBack(_ run: ShrinkFolders.Run) -> Bool {
         run.files.contains { file in
-            file.state == .done && (file.moved ?? file.master).map { FileManager.default.fileExists(atPath: $0) } == true
+            file.state == .done && ((file.moved ?? file.master).map { FileManager.default.fileExists(atPath: $0) } == true || ShrinkFolders.originalBack(file))
         }
     }
 
@@ -1816,7 +1935,7 @@ final class ShrinkCenter {
 
     /// (Never while second copies or a restore run: they read the originals where they are.)
     func putBack(_ id: UUID) async {
-        guard active == nil, copying == nil, let run = run(id) else { return }
+        guard active == nil, copying == nil, mounted(id), let run = run(id) else { return }
         active = id
         defer { active = nil; if let run = self.run(id) { ShrinkFolders.writeReportLater(run) } }
         let settings = run.settings, inventory = run.destination.map { URL(fileURLWithPath: $0) }, trash = trash
@@ -1846,12 +1965,14 @@ final class ShrinkCenter {
     /// once its master is there and passes Check Before Deleting.
     @discardableResult
     func moveOriginals(_ id: UUID, ffmpeg: String, ffprobe: String) async -> [String] {
-        guard active == nil, copying == nil, let run = run(id) else { return [] }
+        guard active == nil, copying == nil, run(id) != nil else { return [] }
+        guard mounted(id), let run = run(id) else { return [self.run(id)?.paused].compactMap { $0 } }
         active = id
         defer { active = nil; if let run = self.run(id) { ShrinkFolders.writeReportLater(run) } }
         var problems: [String] = []
-        let settings = run.settings
-        for file in readyToDelete(run) {
+        let settings = run.settings, keep = ShrinkFolders.Rules.load().keep ?? [:]
+        for file in await Task.detached(operation: { self.readyToDelete(run) }).value {
+            let months = keep[file.client]
             let holding = ShrinkFolders.holding(for: URL(fileURLWithPath: file.folder))
             let moved: ShrinkFolders.File = await Task.detached {
                 var file = file
@@ -1863,7 +1984,7 @@ final class ShrinkCenter {
                 guard found.isEmpty else { file.note = found.joined(separator: ", "); return file }
                 // Right before it moves: its project not held (on hold from any Mac, or a file that can't be read).
                 let project = file.project.isEmpty ? file.folder : file.project
-                if let why = ArchiveProject.heldNow(project) { file.note = why; return file }
+                if let why = ArchiveProject.gateNow(project, months: months).reason { file.note = why; return file }
                 if let why = ShrinkFolders.moveOriginal(&file, to: ShrinkFolders.movedPath(file.path, holding: holding)) { file.note = why }
                 else { ShrinkFolders.record(file, settings: settings, check: "checked, original moved") }
                 return file
@@ -1918,7 +2039,7 @@ final class ShrinkCenter {
     func markRelinked(_ id: UUID, projects: [String], back: Bool) {
         guard let r = runs.firstIndex(where: { $0.id == id }) else { return }
         if back {
-            guard var kept = runs[r].relinkedProjects else { return save() }
+            guard var kept = runs[r].relinkedProjects else { save(); return }
             kept.removeAll(where: projects.contains)
             runs[r].relinkedProjects = kept
             if kept.isEmpty { runs[r].relinked = nil }
@@ -1946,10 +2067,11 @@ final class ShrinkCenter {
     }
 
     /// Changes a file of a run (the always-on Mac's results come in through here).
-    func set(_ file: ShrinkFolders.File, in id: UUID) {
-        guard let r = runs.firstIndex(where: { $0.id == id }), let f = runs[r].files.firstIndex(where: { $0.path == file.path }) else { return }
+    @discardableResult
+    func set(_ file: ShrinkFolders.File, in id: UUID, durable: Bool = false) -> Bool {
+        guard let r = runs.firstIndex(where: { $0.id == id }), let f = runs[r].files.firstIndex(where: { $0.path == file.path }) else { return false }
         runs[r].files[f] = file
-        save()
+        return save(durable: durable)
     }
 }
 

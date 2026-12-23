@@ -175,9 +175,12 @@ enum RelaySetup {
         guard ScreenshotMode.scene == nil, let setup = saved, setup.kind == .truenas, TrueNASKeychain.load(setup.address) != nil else { return }
         pushing?.cancel()
         pushing = Task {
-            try? await Task.sleep(for: .seconds(20))
-            guard !Task.isCancelled, let setup = saved, allowlist() != setup.pushed else { return }
-            try? await deploy(setup, key: nil, dnsToken: nil)
+            // (A NAS that's away or restarting: tried again for a few hours, or a new Mac would stay locked out of the relay.)
+            for wait in [20, 60, 300, 900, 3600, 3600, 3600] {
+                try? await Task.sleep(for: .seconds(wait))
+                guard !Task.isCancelled, let setup = saved, allowlist() != setup.pushed else { return }
+                try? await deploy(setup, key: nil, dnsToken: nil)
+            }
         }
     }
 

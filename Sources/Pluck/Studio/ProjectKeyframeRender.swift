@@ -74,9 +74,8 @@ enum ProjectKeyframeRender {
 
     /// Each frame of `source` placed by the clip's look at its moment (frame i is i / fps into the
     /// file, `before` seconds ahead of the clip's start), written as ProRes (with alpha for an item).
-    // shortcut: 8 bits a channel, as the viewer and the transitions; upgrade with them if 10-bit exports band.
     static func place(_ source: URL, to out: URL, clip: ProjectClip, before: Double, frames: Int, size: CGSize, fps: Double, main: Bool) async -> Bool {
-        let format: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        let format = ProjectTransitionRender.frameFormat
         let asset = AVURLAsset(url: source)
         guard let track = try? await asset.loadTracks(withMediaType: .video).first, let reader = try? AVAssetReader(asset: asset) else { return false }
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: format)
@@ -112,6 +111,7 @@ enum ProjectKeyframeRender {
             let at = Double(made) / fps - before
             let progress = min(max(at / max(clip.length, 0.001), 0), 1)
             var picture = ClipLook.place(frame, look: look.resolved(at: at), progress: progress, in: size, onBlack: main)
+            picture = ProjectTransitionRender.clipped(picture)
             // ProRes keeps its alpha straight.
             if !main { picture = picture.unpremultiplyingAlpha() }
             while !input.isReadyForMoreMediaData, writer.status == .writing, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }

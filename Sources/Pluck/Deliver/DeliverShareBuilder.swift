@@ -110,7 +110,12 @@ struct DeliverShareBuilderView: View {
             // wf-deliver: the record of who approved what, and archiving the share into the project's folder.
             Button("Sign-off Sheet…") { DeliverSignOff.save(title: link.title, approvals: DeliverSignOff.approvals(link: link.id, store: store)) }
             if let client = clients[link.project] {
-                Button("Sign-off Sheet for \(client)…") { DeliverSignOff.save(title: client, approvals: DeliverSignOff.approvals(client: client, store: store)) }
+                Button("Sign-off Sheet for \(client)…") {
+                    Task {
+                        let clients = await DeliverProjectFile.clients(store.projects.map(\.id), store: store)
+                        DeliverSignOff.save(title: client, approvals: DeliverSignOff.approvals(client: client, clients: clients, store: store))
+                    }
+                }
             }
             if link.archived != nil { Button("Reopen") { DeliverShareArchive.reopen(link.id) } }
             else { Button("Archive…") { DeliverShareArchive.ask(link.id) } }
@@ -118,8 +123,9 @@ struct DeliverShareBuilderView: View {
             Button("Turn Off", role: .destructive) { store.revoke(link.id) }
         } label: { Image(systemName: "ellipsis.circle").foregroundStyle(Design.Studio.textQuiet) }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-            // shortcut: still on the main actor (DeliverProjectFile is), once per project; move off it with that file.
-            .task(id: link.project) { if clients[link.project] == nil { clients[link.project] = DeliverProjectFile.client(link.project, store: store) } }
+            .task(id: link.project) {
+                if clients[link.project] == nil { clients[link.project] = await DeliverProjectFile.clients([link.project], store: store)[link.project] }
+            }
     }
 
     private func update() {

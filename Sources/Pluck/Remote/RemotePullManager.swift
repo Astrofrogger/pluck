@@ -87,6 +87,8 @@ final class RemotePullManager {
         var originals: [RemoteManifestEntry]?
         /// "Also copy to": the same place on a second drive; each file is copied there from here and checked (never pulled twice).
         var also: String?
+        /// The office Mac it's from (its key; nil: a pull from before): never carried on from another office paired since.
+        var office: Data?
         var id: String { share + "|" + format.rawValue + "|" + paths.joined(separator: "\n") }
     }
 
@@ -267,8 +269,14 @@ final class RemotePullManager {
 
     /// A piece not cut yet: asked of the office Mac, its entry in the pull made exact (or whole, with the reason kept).
     private func prepared(_ entry: RemoteManifestEntry, of job: Job) async throws -> RemoteManifestEntry {
-        guard let range = entry.range, range.count == 2, entry.checksum == nil else { return entry }
         var ready = entry
+        // (A whole original whose size wasn't known: asked now, or it would be an empty file here.)
+        if job.originals != nil, entry.range == nil, entry.size == 0 {
+            ready.size = try await client.fileData(share: job.share, path: entry.path, kind: .original, offset: 0, length: 1).size
+            keep(ready, of: job)
+            return ready
+        }
+        guard let range = entry.range, range.count == 2, entry.checksum == nil else { return entry }
         let answer = try await RemotePullClient.piece(share: job.share, path: entry.path, first: range[0], last: range[1])
         if let piece = answer.piece {
             ready.size = piece.size
@@ -280,18 +288,25 @@ final class RemotePullManager {
             ready.size = try await client.fileData(share: job.share, path: entry.path, kind: .original, offset: 0, length: 1).size
             progress[job.id]?.note = String(localized: "Some clips come as whole files: \(answer.whole ?? "")")
         }
-        if let index = jobs.firstIndex(where: { $0.id == job.id }), var originals = jobs[index].originals,
-           let at = originals.firstIndex(where: { $0.path == entry.path }) {
-            originals[at] = ready
-            jobs[index].originals = originals
-            save()
-        }
+        keep(ready, of: job)
         return ready
+    }
+
+    /// An original's entry in its pull, as it is now (its size or piece may have changed since the pass began).
+    private func kept(_ entry: RemoteManifestEntry, of job: Job) -> RemoteManifestEntry {
+        jobs.first { $0.id == job.id }?.originals?.first { $0.proxy == entry.proxy } ?? entry
+    }
+
+    private func keep(_ entry: RemoteManifestEntry, of job: Job) {
+        guard let index = jobs.firstIndex(where: { $0.id == job.id }), let at = jobs[index].originals?.firstIndex(where: { $0.proxy == entry.proxy }) else { return }
+        jobs[index].originals?[at] = entry
+        save()
     }
 
     private func add(_ job: Job) {
         var job = job
         job.also = mirror(job)
+        job.office = client.office?.officeKey
         jobs.removeAll { $0.id == job.id }
         jobs.append(job)
         progress[job.id] = nil
@@ -347,6 +362,11 @@ final class RemotePullManager {
     func pass(_ job: Job) async -> Bool {
         var state = progress[job.id] ?? Progress()
         state.problem = nil
+        guard client.isPaired(job.office) else {
+            state.problem = OfficeLink.Failure.unreachable.localizedDescription
+            progress[job.id] = state
+            return true
+        }
         let entries: [RemoteManifestEntry], pending: Int
         if let originals = job.originals {
             (entries, pending) = (originals.filter { ProxySync.isSafe($0.proxy) }, 0)
@@ -418,12 +438,17 @@ final class RemotePullManager {
         defer { progress[job.id]?.current.remove(entry.proxy) }
         for attempt in 1...Self.tries {
             do {
-                let entry = try await prepared(entry, of: job)
+                let entry = try await prepared(kept(entry, of: job), of: job)
                 guard try await fetch(entry, of: job, to: root.appendingPathComponent(entry.proxy)) else { return }
                 progress[job.id]?.failed[entry.proxy] = nil
                 progress[job.id]?.filesHere += 1
                 return
             } catch {
+                // A piece the office doesn't have as it was (cleared there, or its original changed): cut again at the next try.
+                if case OfficeLink.Failure.office = error, job.originals != nil, case var piece = kept(entry, of: job), piece.range != nil, piece.checksum != nil {
+                    piece.checksum = nil
+                    keep(piece, of: job)
+                }
                 progress[job.id]?.failed[entry.proxy] = error.localizedDescription
                 if attempt == Self.tries || !isRunning(job) { return }
             }
@@ -456,6 +481,12 @@ final class RemotePullManager {
             guard piece.size == entry.size else {
                 try handle.truncate(atOffset: 0)
                 progress[job.id]?.bytesHere -= offset
+                // (An original has no manifest to say its new size: noted here, or every try would stop at the old one.)
+                if job.originals != nil, entry.range == nil {
+                    var changed = entry
+                    changed.size = piece.size
+                    keep(changed, of: job)
+                }
                 throw OfficeLink.Failure.office(String(localized: "The file changed on the host Mac."))
             }
             guard !piece.data.isEmpty else { throw OfficeLink.Failure.garbled }

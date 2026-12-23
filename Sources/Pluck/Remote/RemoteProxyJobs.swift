@@ -107,7 +107,9 @@ final class RemoteProxyJobs {
         }
         OfficeActions.register("shareManifest") { arguments, device in
             let (root, id) = try RemoteEditHost.share(arguments["share"])
-            let folder = try OfficeActions.require(\.proxies, device, share: (root, id), path: try OfficeActions.text(arguments["path"] ?? "", empty: true))
+            let folder = try RemoteEditHost.resolve(try OfficeActions.text(arguments["path"] ?? "", empty: true), in: root)
+            // (A role in a folder below is enough to ask: only that folder's clips are in the answer.)
+            guard OfficeActions.allowedWithin(\.proxies, device, share: (root, id), relative: RemoteEditHost.relative(folder, in: root)) else { throw OfficeActions.refused() }
             // (Clips in folders this Mac may not have proxies of are left out: OfficeAccess folder roles.)
             let entries = try await shared.manifest(root: root, share: id, under: folder, format: try format(arguments["format"]))
                 .filter { OfficeActions.allowed(\.proxies, device, share: (root, id), relative: $0.path) }
@@ -129,6 +131,7 @@ final class RemoteProxyJobs {
         RemotePieces.register()
         RemoteKeepAwake.start()
         shared.startWatching()
+        RemoteShares.shared.watchMounts()
         Task { await RemoteShares.shared.sync() }
     }
 

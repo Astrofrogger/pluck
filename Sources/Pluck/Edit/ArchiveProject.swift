@@ -85,9 +85,21 @@ enum ArchiveProject {
     }
 
     /// Why a project is held now, read from its folder ("On hold", "Project file can't be read"); nil: it isn't.
+    /// (A folder above it held counts too: another Mac's project corrections can make that one the project.)
     static func heldNow(_ folder: String) -> String? {
-        guard let info = read(folder), info.held else { return nil }
-        return label(info)
+        let top = ShrinkFolders.shareRoot(of: URL(fileURLWithPath: folder))
+        var path = folder
+        while true {
+            if let info = read(path), info.held { return label(info) }
+            guard path != top, path.hasPrefix(top + "/") else { return nil }
+            path = (path as NSString).deletingLastPathComponent
+        }
+    }
+
+    /// `gate` as read from the drive now, a hold above the project included.
+    static func gateNow(_ folder: String, months: Int?) -> (reason: String?, ripe: Bool) {
+        if let why = heldNow(folder) { return (why, false) }
+        return gate(read(folder), months: months)
     }
 
     /// Some keys changed (Archive's, or Deliver's through DeliverProjectFile.merge), the rest kept as they are. false: it

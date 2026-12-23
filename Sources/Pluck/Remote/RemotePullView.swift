@@ -69,7 +69,7 @@ struct RemoteFilesPane<Legacy: View>: View {
             if busy { StudioChip(text: Text("Rendering"), symbol: "film").help("The host Mac is rendering: browsing and pulls are slower meanwhile") }
             Spacer(minLength: 8)
             if let local {
-                if let free = try? local.base.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage {
+                if let free = OffloadCenter.freeSpace(local.base) {
                     Text("\(ByteCountFormatter.string(fromByteCount: free, countStyle: .file)) free").font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
                 }
             } else if let share {

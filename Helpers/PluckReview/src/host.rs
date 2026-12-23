@@ -135,6 +135,7 @@ pub struct Host {
     pub devices: Option<Arc<crate::devices::Devices>>, // the paired Macs: admins count for the last-admin guard (roles)
     pub mail: crate::mail::Mail, // email settings, subscribers and the queue (host_mail.rs)
     pub drops: HashMap<String, PathBuf>, // media root id → where clients' uploads may be written into it (--drop)
+    unlogged: Vec<Value>, // finished uploads whose log line couldn't be written, or was cut off by a restart: tried every 30 s
     downloads_heard: HashMap<String, i64>, // "link:asset:version:name" → the day the team last heard it (one webhook and mail a day)
 }
 
@@ -403,7 +404,7 @@ impl Host {
             ident: Ident { id: "host".into(), name: "Pluck host".into(), backup: false }, busy: Default::default(), replica: None, outage: None, back: None, added: vec![], superseded: 0,
             accounts: crate::accounts::Accounts::load(data), acct_begins: VecDeque::new(), upload_root: None, root_ups: HashMap::new(), placing: HashMap::new(), downloads_heard: HashMap::new(), devices: None,
             mail: crate::mail::Mail::load(data),
-            drops: HashMap::new(),
+            drops: HashMap::new(), unlogged: vec![],
         };
         let _ = std::fs::create_dir_all(&h.dir);
         h.sweep_tmp(Duration::ZERO); // nothing is in flight yet: stills, proofs and link-upload partials of the last run go
@@ -417,6 +418,9 @@ impl Host {
                 h.apply(&e);
                 h.entries.push(e);
             }
+        }
+        for f in std::fs::read_dir(h.pending_dir()).into_iter().flatten().flatten() {
+            h.unlogged.extend(std::fs::read(f.path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()));
         }
         h.compact();
         h.reload();
@@ -757,7 +761,8 @@ impl Host {
     fn prepare_update(&mut self) -> Value {
         let copies = self.jobs.values().filter(|j| j["state"] == "queued" || j["state"] == "making").count()
             + self.replica.as_ref().map_or(0, |r| r.making());
-        crate::update::prepare(&self.busy, self.uploads.len(), copies)
+        // (a mail being sent counts too: cut off now, it would go twice)
+        crate::update::prepare(&self.busy, self.uploads.len() + self.mail.sending as usize, copies)
     }
 
     // ---- the LAN admin page (admin.rs checks the session; these are its operations) ----
@@ -1453,7 +1458,7 @@ impl Host {
                         self.fan_synced(k, &entry[k], before.as_ref());
                         if op["op"] == "append" {
                             match k {
-                                "comment" => self.mail_comment(before.as_ref(), &entry[k]),
+                                "comment" => self.mail_comment(before.as_ref(), &entry[k], op["person"].as_str()),
                                 "approval" => self.mail_approval(&entry[k]),
                                 _ => {}
                             }
@@ -1509,6 +1514,18 @@ impl Host {
             "publish" => self.publish(&op["manifest"], &op["remove"]),
             "changes" => crate::store::changes(&self.raw, op["since"].as_u64().unwrap_or(0), op["limit"].as_u64().unwrap_or(500) as usize),
             "prepare-update" => self.prepare_update(),
+            // The owner's UTC offset, as Pluck last said (summer time): the daily mail goes at their hour.
+            "local-time" => {
+                let min = op["offset"].as_i64().unwrap_or(i64::MAX) / 60;
+                if !(-840..=840).contains(&min) {
+                    return json!({"error": "invalid"});
+                }
+                if self.mail.cfg["tzOffset"].as_i64().is_some_and(|m| m != min) {
+                    self.mail.cfg["tzOffset"] = json!(min);
+                    self.mail.save_cfg();
+                }
+                json!({"ok": true})
+            }
             "cancel-update" => {
                 self.busy.preparing.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.queue_copies();
@@ -2516,7 +2533,7 @@ impl Host {
             return Err("internal");
         }
         match t {
-            "comment-add" | "reply-add" => self.mail_comment(before.as_ref(), &entry["comment"]),
+            "comment-add" | "reply-add" => self.mail_comment(before.as_ref(), &entry["comment"], None),
             "approve" => self.mail_approval(&entry["approval"]),
             _ => {}
         }
@@ -2598,6 +2615,7 @@ impl Host {
             return Err("internal");
         }
         if approval {
+            self.mail_approval(&entry["approval"]);
             self.activity(peer, "approved", a["id"].clone(), version, json!({"decision": entry["approval"]["decision"]}));
         }
         let aid = a["id"].as_str().unwrap_or("").to_owned();
@@ -2768,7 +2786,9 @@ impl Host {
             let dir = self.data.join("uploads").join(".partial");
             std::fs::create_dir_all(&dir).map_err(|_| "internal")?;
             // 10 GB stay free for comments.jsonl and the manifest; can't tell = refuse.
-            if crate::upload_root::free_space(&dir).unwrap_or(0) < size.saturating_add(LINK_UPLOAD_RESERVE) {
+            // shortcut: what's still to come of the uploads into the uploads root isn't counted; count it per disk if they share one that fills up.
+            let coming = self.uploads.values().fold(0u64, |n, u| n.saturating_add(u.size.saturating_sub(std::fs::metadata(&u.part).map_or(0, |m| m.len()))));
+            if crate::upload_root::free_space(&dir).unwrap_or(0) < size.saturating_add(coming).saturating_add(LINK_UPLOAD_RESERVE) {
                 return Err("limit");
             }
             Ok((uid, HUp { link: lid, name, ext, kind: mime.into(), size, attachment, part: dir.join(format!("{}.part", uuid())), sha: None, end: None, into }))
@@ -2807,14 +2827,16 @@ impl Host {
         let fid = uuid();
         let rel = format!("uploads/{}/{fid}.{}", u.link, u.ext);
         let dest = self.data.join(&rel);
-        let moved = dest.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::rename(&u.part, &dest));
-        if moved.is_err() {
-            let _ = std::fs::remove_file(&u.part);
-            return self.err(peer, &id, "internal");
-        }
         let by = self.peers.get(peer).map(|p| p.name.clone()).unwrap_or_default();
         let mut entry = json!({"id": fid, "link": u.link, "name": u.name, "path": rel, "size": u.size, "sha256": theirs, "type": u.kind,
             "for": if u.attachment { "attachment" } else { "asset" }, "by": by, "at": now_iso()});
+        // Noted before it moves: a restart before its log line (a copy into its folder can take long) then still finds it.
+        let _ = std::fs::create_dir_all(self.pending_dir()).and_then(|_| std::fs::write(self.pending_dir().join(&fid), entry.to_string()));
+        let moved = dest.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::rename(&u.part, &dest));
+        if moved.is_err() {
+            let _ = (std::fs::remove_file(&u.part), std::fs::remove_file(self.pending_dir().join(&fid)));
+            return self.err(peer, &id, "internal");
+        }
         if !u.into.is_null() {
             entry["into"] = u.into.clone();
             if let Some((dir, name)) = self.place_target(&u, &fid) {
@@ -2850,20 +2872,50 @@ impl Host {
         entry
     }
 
-    /// A finished upload's entry logged, the browser answered.
-    fn record_upload(&mut self, peer: &str, id: &Value, entry: Value, u: HUp) {
-        let (fid, rel, by) = (entry["id"].clone(), entry["path"].clone(), entry["by"].clone());
-        if !self.append(json!({"upload": entry.clone()})) {
-            if entry["placed"].is_string() {
-                log(format!("host: upload {fid} is in its folder but not logged")); // a retry would only make "Name 2"
-            } else {
-                return self.err(peer, id, "internal");
-            }
+    fn pending_dir(&self) -> PathBuf {
+        self.data.join("uploads-pending")
+    }
+
+    /// A finished upload's log line (and on a backup its item for the main). False: not written.
+    fn log_upload(&mut self, e: &Value) -> bool {
+        if !self.append(json!({"upload": e})) {
+            return false;
         }
+        let _ = e["id"].as_str().map(|id| std::fs::remove_file(self.pending_dir().join(id)));
         if let Some(o) = self.outage.as_ref().filter(|_| self.ident.backup) {
             // Waits here for the main (outage.rs pushes it when it's back), under the same id.
-            o.add(json!({"id": fid, "kind": if u.attachment { "attachment" } else { "asset" }, "file": rel, "name": u.name, "size": u.size,
-                "sha256": entry["sha256"], "type": u.kind, "link": u.link, "by": by, "at": entry["at"]}));
+            o.add(json!({"id": e["id"], "kind": e["for"], "file": e["path"], "name": e["name"], "size": e["size"],
+                "sha256": e["sha256"], "type": e["type"], "link": e["link"], "by": e["by"], "at": e["at"]}));
+        }
+        true
+    }
+
+    /// Uploads that are here but not in the log yet (record_upload, or found at start): the editor's Pluck only hears of
+    /// them through it.
+    fn log_waiting(&mut self) {
+        for e in std::mem::take(&mut self.unlogged) {
+            let known = self.entries.iter().any(|x| x["upload"]["id"] == e["id"]);
+            let here = e["placed"].is_string() || e["path"].as_str().and_then(safe_rel).is_some_and(|p| self.data.join(p).is_file());
+            if known || !here {
+                let _ = e["id"].as_str().and_then(|id| safe_rel(id)).map(|id| std::fs::remove_file(self.pending_dir().join(id)));
+            } else if !self.log_upload(&e) {
+                self.unlogged.push(e);
+            }
+        }
+    }
+
+    /// A finished upload's entry logged, the browser answered.
+    fn record_upload(&mut self, peer: &str, id: &Value, entry: Value, u: HUp) {
+        let fid = entry["id"].clone();
+        if !self.log_upload(&entry) {
+            if entry["placed"].is_string() {
+                log(format!("host: upload {fid} is in its folder but not logged yet")); // a retry would only make "Name 2"
+                let _ = fid.as_str().map(|id| std::fs::write(self.pending_dir().join(id), entry.to_string()));
+                self.unlogged.push(entry);
+            } else {
+                let _ = fid.as_str().map(|id| std::fs::remove_file(self.pending_dir().join(id)));
+                return self.err(peer, id, "internal");
+            }
         }
         self.activity(peer, "uploaded", Value::Null, Value::Null, json!({"name": u.name, "size": u.size}));
         let item = json!({"id": fid, "name": u.name, "size": u.size, "type": u.kind});
@@ -2930,10 +2982,13 @@ pub async fn run(mut host: Host, mut tap: mpsc::UnboundedReceiver<Value>, mut sy
                     let _ = s.reply.send(r);
                 }
             }
-            _ = tick.tick() => { host.check_links(); host.sweep_tmp(Duration::from_secs(600)); host.mail_tick(); }
+            _ = tick.tick() => { host.check_links(); host.sweep_tmp(Duration::from_secs(600)); host.log_waiting(); host.mail_tick(); }
             // An expiry or deadline due before the next 30 s check: cut its viewers off on the second (H3).
             _ = second.tick(), if host.ends_soon() => host.check_links(),
-            _ = daily.tick() => host.compact(), // activity older than the retention setting goes
+            _ = daily.tick() => {
+                host.compact(); // activity older than the retention setting goes
+                if let Some(u) = &host.upload_root { u.sweep(); }
+            }
         }
     }
 }
@@ -4437,6 +4492,95 @@ mod tests {
         assert_eq!(h.mail.queue.len(), 1, "in the ledger: never queued again");
         h.mail_back("sent", json!({"ids": ["q2"], "error": {"code": "connect", "detail": "timed out"}}));
         assert!(h.mail.queue.len() == 1 && h.mail.backoff >= 60 && h.mail.retry_at > now_secs(), "kept for the retry");
+        let (all, at) = (h.mail.backoff, h.mail.retry_at);
+        h.mail_back("sent", json!({"ids": ["q2"], "error": {"code": "busy", "detail": "450 4.2.0 greylisted"}}));
+        assert!(h.mail.queue[0]["retry"].as_i64().unwrap() > now_secs() && (h.mail.backoff, h.mail.retry_at) == (all, at), "this one waits, not the others");
+    }
+
+    /// A host with mail on, the team person "ed", and `links`.
+    fn mail_host(links: Value) -> (Host, mpsc::UnboundedReceiver<Ev>) {
+        let (mut h, rx) = test_host();
+        h.publish(&sample(links), &json!({}));
+        h.mail.set(&json!({"enabled": true, "server": "smtp.example.com", "port": 587, "security": "starttls", "user": "u",
+            "from": "studio@example.com", "replyTo": null, "digestHour": 8, "tzOffset": 60, "lang": "en"}), Some("pw"));
+        h.accounts.v = json!({"team": {"id": "T", "room": {"roomID": "TR"}}, "people": [{"id": "ed", "name": "Editor", "email": "ed@example.com", "role": "editor"}]});
+        (h, rx)
+    }
+
+    fn mail_link(id: &str, room: &str, root: Value, to: &str) -> Value {
+        let mut l = link(id, room, root);
+        l["notify"] = json!({"email": true, "recipientEmail": to, "mailCode": "KEYCODE.PUB"});
+        l
+    }
+
+    /// A personal link that gets another recipient stops mailing the first one; an unsubscribe survives a change back and
+    /// a "remove"; the team's rows can't be removed into being made again with mail on.
+    #[test]
+    fn mail_rows_follow_the_links_recipient() {
+        let root = json!({"kind": "project", "id": "P"});
+        let (mut h, _rx) = mail_host(json!([mail_link("LC", "RC", root.clone(), "one@example.com")]));
+        let rows = |h: &mut Host| -> Vec<(String, String)> {
+            let st = h.sync(&json!({"op": "mail-state"}));
+            st["subscribers"].as_array().unwrap().iter().filter(|r| r["kind"] == "client")
+                .map(|r| (r["email"].as_str().unwrap().to_owned(), r["mode"].as_str().unwrap().to_owned())).collect()
+        };
+        let to = |h: &mut Host, e: &str| h.publish(&sample(json!([mail_link("LC", "RC", root.clone(), e)])), &json!({}));
+        let row = |e: &str, m: &str| (e.to_owned(), m.to_owned());
+        assert_eq!(rows(&mut h), [row("one@example.com", "instant")]);
+        to(&mut h, "two@example.com");
+        assert_eq!(rows(&mut h), [row("two@example.com", "instant")]);
+        to(&mut h, " Two@Example.com ");
+        assert_eq!(rows(&mut h), [row("two@example.com", "instant")], "the same address");
+        let id = h.mail.subs.iter().find(|r| r["kind"] == "client").unwrap()["id"].clone();
+        assert_eq!(h.sync(&json!({"op": "subscriber-remove", "id": id}))["ok"], true);
+        assert_eq!(rows(&mut h), [row("two@example.com", "off")], "off, not back with mail on");
+        to(&mut h, "one@example.com");
+        to(&mut h, "two@example.com");
+        assert_eq!(rows(&mut h), [row("two@example.com", "off")], "still unsubscribed");
+        let ed = h.mail.subs.iter().find(|r| r["person"] == "ed").unwrap()["id"].clone();
+        h.sync(&json!({"op": "subscriber-remove", "id": ed}));
+        h.sync(&json!({"op": "mail-state"}));
+        assert_eq!(h.mail.subs.iter().find(|r| r["person"] == "ed").unwrap()["mode"], "off");
+        h.sync(&json!({"op": "subscriber-set", "kind": "client", "email": "x@example.com", "link": "LC", "author": "tok", "mode": "instant"}));
+        let own = h.mail.subs.iter().find(|r| r["author"] == "tok").unwrap()["id"].clone();
+        h.sync(&json!({"op": "subscriber-remove", "id": own}));
+        assert!(h.mail.subs.iter().all(|r| r["author"].is_null()), "a browser's own row is really gone");
+    }
+
+    /// A comment written in Pluck doesn't mail its writer; a client hears only of files their own link shows; a status set
+    /// from the page is an approval mail as `approve` is; `local-time` moves the daily mail's hour.
+    #[test]
+    fn mail_goes_to_the_right_people() {
+        let mut one = mail_link("L1", "R1", json!({"kind": "asset", "id": "A"}), "one@example.com");
+        one["featuredField"] = json!("status");
+        let (mut h, mut rx) = mail_host(json!([one, mail_link("L2", "R2", json!({"kind": "asset", "id": "B"}), "")]));
+        h.sync(&json!({"op": "subscriber-set", "kind": "client", "email": "b@example.com", "link": "L2", "author": "tokB", "mode": "instant"}));
+        let tok = h.mail.subs.iter().find(|r| r["author"] == "tokB").unwrap()["confirm"].clone();
+        h.sync(&json!({"op": "subscribe-confirm", "token": tok}));
+        h.mail.queue.clear();
+        let comment = |id: &str, asset: &str, version: &str| json!([{"comment": {"id": id, "asset": asset, "version": version, "frame": 1, "text": "t", "author": "Editor",
+            "replies": [], "created": now_iso(), "rev": 1, "mentions": [crate::mail::mention_id("tokB")]}}]);
+        h.sync(&json!({"op": "append", "entries": comment("C1", "A", "V"), "person": "ed"}));
+        assert!(h.mail.queue.is_empty(), "not to the writer, and not to a client whose link doesn't show A: {:?}", h.mail.queue);
+        h.sync(&json!({"op": "append", "entries": comment("C2", "A", "V")}));
+        assert_eq!(h.mail.queue.len(), 1, "a 4.1.5 Mac doesn't say who: the team hears, as before");
+        h.mail.queue.clear();
+        h.sync(&json!({"op": "append", "entries": comment("C3", "B", "W"), "person": "ed"}));
+        assert_eq!(h.mail.queue.iter().map(|q| q["event"].clone()).collect::<Vec<_>>(), [json!("mention")], "their link shows B");
+        let row = h.mail.subs.iter().find(|r| r["author"] == "tokB").unwrap().clone();
+        let mut item = h.mail.queue[0].clone();
+        assert!(h.compose(&row, &[item.clone()]).is_none(), "written on no link: nothing to open");
+        (item["comment"], item["link"]) = (json!("C1"), json!("L1"));
+        assert!(h.compose(&row, &[item]).is_none(), "checked again when it's sent");
+        h.mail.queue.clear();
+        named_peer(&mut h, "p1", "R1", "t1", "Client");
+        h.request("p1", &json!({"id": 1, "t": "field-set", "asset": "A", "version": "V", "field": "status", "value": "approved"}));
+        assert!(answer(&mut rx, "p1", 1)["error"].is_null());
+        assert_eq!(h.mail.queue.iter().map(|q| q["event"].clone()).collect::<Vec<_>>(), [json!("approval")]);
+        assert_eq!((h.sync(&json!({"op": "local-time", "offset": 7200}))["ok"].clone(), h.mail.cfg["tzOffset"].clone()), (json!(true), json!(120)));
+        assert_eq!(h.sync(&json!({"op": "local-time", "offset": 7200 * 60}))["error"], "invalid");
+        h.mail.sending = true;
+        assert_eq!(h.sync(&json!({"op": "prepare-update"}))["busy"], true, "a mail going out is waited for");
     }
 
     /// Assignment reminders by mail (4.0.7): to the teammate's row only, once per asset and day, never a client.
@@ -4513,6 +4657,45 @@ mod tests {
             ask_link(&mut h, &mut rx, into.clone());
             assert_eq!(upload(&mut h, &mut rx, 1, "a.mov", b"x")["error"], "scope", "{into}");
         }
+    }
+
+    /// A finished upload whose log line can't be written, or that a restart cut off before it, is logged later: the
+    /// editor's Pluck hears of it. What's still coming of the others counts as used space.
+    #[test]
+    fn uploads_are_never_forgotten() {
+        let (mut h, mut rx, media) = drop_host(true);
+        ask_link(&mut h, &mut rx, json!({"root": "m1", "folder": "Clients"}));
+        upload(&mut h, &mut rx, 1, "First.mov", b"1");
+        assert!(std::fs::read_dir(h.pending_dir()).unwrap().next().is_none(), "nothing left to log");
+        let (log_path, kept) = (h.log_path.clone(), h.dir.join("kept"));
+        std::fs::rename(&log_path, &kept).unwrap();
+        std::fs::create_dir(&log_path).unwrap(); // the log can't be written
+        let n = h.entries.len();
+        upload(&mut h, &mut rx, 2, "Hero.mov", b"hello");
+        assert!(media.join("Clients/Hero.mov").is_file() && h.entries.len() == n);
+        h.log_waiting();
+        assert_eq!((h.unlogged.len(), h.entries.len()), (1, n));
+        std::fs::remove_dir(&log_path).unwrap();
+        std::fs::rename(&kept, &log_path).unwrap();
+        // Restarted before it could be logged, with another one that only got as far as the quarantine.
+        let data = h.data.clone();
+        std::fs::write(data.join("uploads/L1/F9.mov"), b"x").unwrap();
+        std::fs::write(h.pending_dir().join("F9"), json!({"id": "F9", "link": "L1", "name": "Late.mov", "path": "uploads/L1/F9.mov", "size": 1, "for": "asset"}).to_string()).unwrap();
+        std::fs::write(h.pending_dir().join("F8"), json!({"id": "F8", "link": "L1", "name": "Gone.mov", "path": "uploads/L1/F8.mov", "size": 1, "for": "asset"}).to_string()).unwrap();
+        drop(h);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut h = Host::new(&data, Arc::new(Roots(vec![])), tx, None);
+        h.log_waiting();
+        h.log_waiting();
+        let mut names: Vec<&str> = h.entries.iter().filter_map(|e| e["upload"]["name"].as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["First.mov", "Hero.mov", "Late.mov"], "each once; a file that isn't there isn't told");
+        assert!(std::fs::read_dir(h.pending_dir()).unwrap().next().is_none());
+        let (mut h, mut rx, _) = drop_host(false);
+        ask_link(&mut h, &mut rx, Value::Null);
+        h.uploads.insert(("p0".into(), 1), HUp { link: "L0".into(), name: "x".into(), ext: "mov".into(), kind: String::new(), size: u64::MAX / 2,
+            attachment: false, part: h.data.join("none"), sha: None, end: None, into: Value::Null });
+        assert_eq!(upload(&mut h, &mut rx, 1, "a.mov", b"x")["error"], "limit", "no room beside what's still coming");
     }
 
     #[test]
@@ -4660,7 +4843,7 @@ mod tests {
             "from": "Studio <studio@example.com>", "replyTo": null, "digestHour": 8, "tzOffset": 60, "lang": "en"}), Some("pw"))["ok"], true);
         assert_eq!(h.sync(&json!({"op": "subscriber-set", "kind": "team", "email": "owner@example.com", "mode": "instant"}))["ok"], true);
         let mut row = crate::mail::Mail::new_row("client");
-        (row["email"], row["link"]) = (json!("client@example.com"), json!("LD"));
+        (row["email"], row["link"], row["author"]) = (json!("client@example.com"), json!("LD"), json!("t1"));
         h.mail.subs.push(row);
         h.mail_download("c1", &json!("A"), &json!("V"));
         h.mail_download("c1", &json!("A"), &json!("V")); // the same master again (a retry, a second browser): no second mail

@@ -76,6 +76,23 @@ enum OfficeActions {
         OfficeAccess.shared.rights(for: device, place: OfficeAccess.folderKey(root: share.root, share: share.id, relative: relative))[keyPath: right]
     }
 
+    /// The same, or in some folder below it: a folder role may give more there than the Mac has here.
+    static func allowedWithin(_ right: KeyPath<OfficeRenderServer.Device.Rights, Bool>, _ device: OfficeRenderServer.Device,
+                              share: (root: URL, id: String), relative: String = "") -> Bool {
+        if allowed(right, device, share: share, relative: relative) { return true }
+        let below = OfficeAccess.folderKey(root: share.root, share: share.id, relative: relative) + "/"
+        return OfficeAccess.shared.grants.contains { grant in
+            guard let folder = grant.folder, grant.live != nil, folder.hasPrefix(below) else { return false }
+            return OfficeAccess.shared.rights(for: device, place: folder)[keyPath: right]
+        }
+    }
+
+    /// Whether a Mac may know of a share at all: anything allowed in it, or in a folder of it.
+    static func sees(_ share: (root: URL, id: String), _ device: OfficeRenderServer.Device) -> Bool {
+        let rights: [KeyPath<OfficeRenderServer.Device.Rights, Bool>] = [\.browse, \.proxies, \.originals, \.render]
+        return rights.contains { allowedWithin($0, device, share: share) }
+    }
+
     static func refused() -> OfficeLink.Failure {
         OfficeLink.Failure.office(String(localized: "The host Mac doesn’t allow this Mac to do that."))
     }

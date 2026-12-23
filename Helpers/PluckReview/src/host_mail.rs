@@ -123,10 +123,18 @@ impl Host {
                 }
             }
         }
+        // A personal link that now names someone else: its former recipient's row goes (one they switched off stays:
+        // that still counts if the link comes back to them).
+        let same = |a: &Value, b: &Value| a.as_str().unwrap_or("").trim().eq_ignore_ascii_case(b.as_str().unwrap_or("").trim());
+        let old: HashSet<Value> = self.mail.subs.iter().filter(|r| r["kind"] == "client" && r["author"].is_null() && r["mode"] != "off")
+            .filter(|r| self.links().any(|l| l["id"] == r["link"] && Self::mail_code(l).is_some() && !same(&l["notify"]["recipientEmail"], &r["email"])))
+            .map(|r| r["id"].clone()).collect();
+        changed |= !old.is_empty();
+        self.mail.subs.retain(|r| !old.contains(&r["id"]));
         let recipients: Vec<(Value, String, Value)> = self.links().filter(|l| Self::mail_code(l).is_some())
             .filter_map(|l| Some((l["id"].clone(), l["notify"]["recipientEmail"].as_str().filter(|e| valid_email(e))?.trim().to_owned(), l["recipient"].clone()))).collect();
         for (link, email, name) in recipients {
-            if !self.mail.subs.iter().any(|r| r["kind"] == "client" && r["link"] == link && r["author"].is_null() && r["email"] == email.as_str()) {
+            if !self.mail.subs.iter().any(|r| r["kind"] == "client" && r["link"] == link && r["author"].is_null() && same(&r["email"], &json!(email))) {
                 let mut r = Mail::new_row("client");
                 (r["link"], r["email"], r["name"]) = (link, json!(email), name);
                 self.mail.subs.push(r);
@@ -267,8 +275,9 @@ impl Host {
     }
 
     /// A comment written here or pushed by sync: `before` is the comment as it was (None: new). Queues comment, reply
-    /// and mention mails, and posts the webhook. Internal ones never reach a client row.
-    pub(super) fn mail_comment(&mut self, before: Option<&Value>, c: &Value) {
+    /// and mention mails, and posts the webhook. Internal ones never reach a client row. `person`: who sent it from their
+    /// Pluck (a comment written there has no author token); not mailed their own.
+    pub(super) fn mail_comment(&mut self, before: Option<&Value>, c: &Value, person: Option<&str>) {
         if self.ident.backup {
             return;
         }
@@ -276,7 +285,8 @@ impl Host {
         // (id of the reply or Null, author token, internal, mentions, author name, text)
         let mut events: Vec<(Value, Option<String>, bool, Vec<String>, String, String)> = vec![];
         let ments = |x: &Value| x["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
-        let tok = |x: &Value| x["authorToken"].as_str().map(str::to_owned);
+        let writer = person.map(|p| accounts::account_token(&self.team_id(), p));
+        let tok = |x: &Value| x["authorToken"].as_str().map(str::to_owned).or(writer.clone());
         let s = |x: &Value, k: &str| x[k].as_str().unwrap_or("").to_owned();
         match before {
             None if created(c) => events.push((Value::Null, tok(c), is(c, "internal"), ments(c), s(c, "author"), s(c, "text"))),
@@ -311,6 +321,9 @@ impl Host {
                 if client && *internal {
                     continue; // never to a client: not the text, not that it exists
                 }
+                if client && !self.row_sees(&r, c) {
+                    continue; // their link doesn't show this file (or is off)
+                }
                 let me = if client { r["author"].as_str().map(str::to_owned) } else { r["person"].as_str().map(|p| accounts::account_token(&tid, p)) };
                 let (link_row, personal) = (client && r["link"] == c["link"], client && r["author"].is_null());
                 if author.is_some() && author == &me || personal && link_row && author.is_some() && !thread_by_team(&tid, author, &self.accounts.v) {
@@ -330,6 +343,11 @@ impl Host {
             }
         }
         self.mail.push(items);
+    }
+
+    /// Does a client row's own link show this comment (live, the file in its scope, not internal)?
+    fn row_sees(&self, r: &Value, c: &Value) -> bool {
+        self.links().any(|l| l["id"] == r["link"] && self.live(l).is_ok() && Self::visible(l, c) && self.sees(l, c["asset"].as_str().unwrap_or(""), &c["version"]))
     }
 
     /// An approval or "needs changes": the team hears.
@@ -399,7 +417,7 @@ impl Host {
 
     /// Every 30 s: deadline reminders 24 h ahead, then what's due goes out (one SMTP session in the background).
     pub(super) fn mail_tick(&mut self) {
-        if !self.mail_on() {
+        if !self.mail_on() || self.busy.preparing() { // (a switch waits: what's due goes from the next version)
             return;
         }
         let now = now_secs();
@@ -441,8 +459,8 @@ impl Host {
         tokio::spawn(async move {
             for (ids, msg) in batches {
                 let r = mail::send(&cfg, &pw, std::slice::from_ref(&msg), None).await;
-                // A refused address (5xx on RCPT/DATA) is that batch's alone: the next ones still go.
-                let stop = r.as_ref().is_err_and(|e| e.code != "rejected");
+                // A refusal on RCPT/DATA is that batch's alone: the next ones still go.
+                let stop = r.as_ref().is_err_and(|e| e.code != "rejected" && e.code != "busy");
                 let _ = back.send(("mail:sent".into(), json!({"ids": ids, "error": r.err().map(|e| json!({"code": e.code, "detail": e.detail}))})));
                 if stop {
                     break; // the rest stays queued for the retry
@@ -472,14 +490,21 @@ impl Host {
                     self.mail.done(&ids);
                     self.mail.cfg["lastError"] = json!({"code": e["code"], "detail": e["detail"], "at": super::now_iso()});
                     self.mail.save_cfg();
-                    log(format!("host: mail refused, {} dropped: {}", ids.len(), e["detail"]));
+                    log(format!("host: mail refused, {} dropped: {}", ids.len(), no_addresses(&e["detail"])));
+                }
+                Some(e) if e["code"] == "busy" => {
+                    let ids: Vec<String> = v["ids"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_owned)).collect();
+                    let dropped = self.mail.later(&ids, now_secs());
+                    self.mail.cfg["lastError"] = json!({"code": e["code"], "detail": e["detail"], "at": super::now_iso()});
+                    self.mail.save_cfg();
+                    log(format!("host: mail refused for now, {} wait, {dropped} given up: {}", ids.len() - dropped, no_addresses(&e["detail"])));
                 }
                 Some(e) => {
                     self.mail.backoff = (self.mail.backoff * 2).clamp(60, 3600);
                     self.mail.retry_at = now_secs() + self.mail.backoff;
                     self.mail.cfg["lastError"] = json!({"code": e["code"], "detail": e["detail"], "at": super::now_iso()});
                     self.mail.save_cfg();
-                    log(format!("host: mail not sent ({}): {}; again in {} s", e["code"], e["detail"], self.mail.backoff));
+                    log(format!("host: mail not sent ({}): {}; again in {} s", e["code"], no_addresses(&e["detail"]), self.mail.backoff));
                 }
             },
             _ => self.mail.sending = false,
@@ -506,7 +531,7 @@ impl Host {
             let (Some(token), true) = (row["confirm"].as_str(), row["pending"] == true) else { return None };
             let (base, _) = self.urls(row, None)?;
             let body = format!("{}\n{base}/c/{token}\n\n{}\n", mail::text(lang, "confirmBody", &[]), mail::text(lang, "confirmIgnore", &[]));
-            return Some(mail::Msg { to: row["email"].as_str()?.to_owned(), subject: mail::text(lang, "confirm", &[]), body, unsubscribe: false });
+            return Some(mail::Msg { to: row["email"].as_str()?.to_owned(), subject: mail::text(lang, "confirm", &[]), body, unsubscribe: false, id: message_id(items) });
         }
         let asset_name = |a: &Value| self.manifest["projects"].as_array().into_iter().flatten().flat_map(|p| Self::arr(p, "assets"))
             .find(|x| x["id"] == *a).and_then(|x| x["name"].as_str()).unwrap_or("").to_owned();
@@ -523,7 +548,7 @@ impl Host {
                     let Some(c) = self.comments.iter().find(|c| c["id"] == q["comment"]) else { continue };
                     let x = if q["reply"].is_null() { Some(c) } else { c["replies"].as_array().into_iter().flatten().find(|r| r["id"] == q["reply"]) };
                     let Some(x) = x else { continue };
-                    if client && (is(c, "internal") || is(x, "internal")) {
+                    if client && (is(c, "internal") || is(x, "internal") || !self.row_sees(row, c)) {
                         continue;
                     }
                     (x["author"].as_str().unwrap_or("").to_owned(), x["text"].as_str().map(str::to_owned))
@@ -550,7 +575,7 @@ impl Host {
             return None; // a client mail without a working link is no use
         }
         let (subject, body) = mail::compose(lang, &title, &lines, urls.as_ref().map(|u| u.0.as_str()), urls.as_ref().map(|u| u.1.as_str()));
-        Some(mail::Msg { to: row["email"].as_str()?.to_owned(), subject, body, unsubscribe: true })
+        Some(mail::Msg { to: row["email"].as_str()?.to_owned(), subject, body, unsubscribe: true, id: message_id(items) })
     }
 
     // ---- the webhook ----
@@ -615,7 +640,12 @@ impl Host {
             "subscribe-confirm" => self.confirm_sub(op["token"].as_str().unwrap_or("")),
             "mail-remind" => self.mail_remind(op),
             "subscriber-remove" => {
-                self.mail.subs.retain(|r| r["id"] != op["id"]);
+                // A teammate's or a personal link's row would come straight back with mail on (sync_rows): it goes off instead.
+                let returns = |r: &Value| if r["kind"] == "team" { !r["person"].is_null() } else { r["author"].is_null() };
+                for r in self.mail.subs.iter_mut().filter(|r| r["id"] == op["id"] && returns(r)) {
+                    r["mode"] = json!("off");
+                }
+                self.mail.subs.retain(|r| r["id"] != op["id"] || returns(r));
                 if self.mail.save_subs() { json!({"ok": true}) } else { json!({"error": {"code": "write"}}) }
             }
             "subscriber-set" => {
@@ -734,9 +764,19 @@ impl Host {
         let to = op["to"].as_str().filter(|t| valid_email(t)).ok_or_else(|| json!({"error": {"code": "invalid"}}))?;
         let pw = self.mail.password().filter(|_| self.mail.cfg["server"].is_string()).ok_or_else(|| json!({"error": {"code": "off"}}))?;
         let lang = self.mail.cfg["lang"].as_str().unwrap_or("en");
-        let msg = mail::Msg { to: to.trim().to_owned(), subject: mail::text(lang, "test", &[]), body: mail::text(lang, "testBody", &[]), unsubscribe: false };
+        let msg = mail::Msg { to: to.trim().to_owned(), subject: mail::text(lang, "test", &[]), body: mail::text(lang, "testBody", &[]), unsubscribe: false, id: uuid() };
         Ok((self.mail.cfg.clone(), pw, msg))
     }
+}
+
+/// The same for the same queued items, so a batch that's sent again (its answer got lost) is the same mail.
+fn message_id(items: &[Value]) -> String {
+    crate::keys::sha256_b64(items.iter().filter_map(|q| q["id"].as_str()).collect::<Vec<_>>().join("\n").as_bytes())
+}
+
+/// A server's answer for the log: without the addresses in it.
+fn no_addresses(detail: &Value) -> String {
+    detail.as_str().unwrap_or("").split_whitespace().filter(|w| !w.contains('@')).collect::<Vec<_>>().join(" ")
 }
 
 /// Did a team member (an account token) write it?

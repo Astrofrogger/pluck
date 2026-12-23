@@ -20,8 +20,9 @@ enum DeliverSignOff {
     }
 
     /// Every approval in the projects of a client (Archive's client, from each project's NAS folder), oldest first.
-    static func approvals(client: String, store: DeliverStore) -> [Deliver.Approval] {
-        store.projects.filter { DeliverProjectFile.client($0.id, store: store) == client }
+    /// `clients`: looked up before, off the main thread (DeliverProjectFile.clients).
+    static func approvals(client: String, clients: [UUID: String]? = nil, store: DeliverStore) -> [Deliver.Approval] {
+        store.projects.filter { project in (clients.map { $0[project.id] } ?? DeliverProjectFile.client(project.id, store: store)) == client }
             .flatMap { store.approvals($0.id) }.sorted { $0.created < $1.created }
     }
 

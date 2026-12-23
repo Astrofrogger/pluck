@@ -197,12 +197,21 @@ extension ShrinkFolders {
                 continue
             }
             let temp = (folder as NSString).appendingPathComponent(".pluck-copying-\(token)-\(name)")
-            let copied = copyPiece(piece, to: temp, stop: stop)
-            if copied.stopped { file.copyProblem = nil; return (file, true) }
-            guard let hash = copied.hash else { return fail(copied.problem ?? String(localized: "The second copy couldn’t be made")) }
-            copyWritten?(temp)
-            // Read back from the target, not this Mac's cache: only the same bytes go in.
-            guard readBack(temp).hash == hash else {
+            /// Failed because a share dropped, not the copy: carried on next time.
+            func gone() -> Bool { !shareMounted(piece) || !shareMounted(temp) || !fm.fileExists(atPath: target.path) }
+            var copied = copyPiece(piece, to: temp, stop: stop), same = false
+            for attempt in 1...2 {
+                if copied.stopped { file.copyProblem = nil; return (file, true) }
+                guard let hash = copied.hash else { return fail(copied.problem ?? String(localized: "The second copy couldn’t be made"), stopped: gone()) }
+                copyWritten?(temp)
+                // Read back from the target, not this Mac's cache: only the same bytes go in. (Damaged on the way: made again once.)
+                same = readBack(temp).hash == hash
+                if same || attempt == 2 { break }
+                if gone() { return fail(String(localized: "The second copy couldn’t be made"), stopped: true) }
+                unlink(temp)
+                copied = copyPiece(piece, to: temp, stop: stop)
+            }
+            guard same, let hash = copied.hash else {
                 unlink(temp)
                 return fail(String(localized: "The second copy of \(name) read back differently: it’s made again next time"))
             }
@@ -304,6 +313,11 @@ extension ShrinkFolders {
     }
 }
 
+extension ShrinkFolders {
+    /// Before a second copy's target only the Mac that sent the run can reach: it's still to be made (by that Mac), never safe without it.
+    static let otherMacsDisk = "/.pluck-other-mac"
+}
+
 extension ShrinkCenter {
     /// Where a file's second copy goes now (nil: none, or not decided).
     nonisolated func copyTarget(_ file: ShrinkFolders.File, in run: ShrinkFolders.Run, rules: ShrinkFolders.Rules) -> String? {
@@ -332,7 +346,7 @@ extension ShrinkCenter {
             Set(run.files.filter { $0.state == .done && (project == nil || $0.project == project) && (retry || $0.copyProblem == nil) && !ShrinkFolders.copyThere($0) }.map(\.path))
         }.value
         for file in run.files where wanted.contains(file.path) {
-            guard let target = given ?? copyTarget(file, in: run, rules: rules) else { continue }
+            guard let target = given ?? copyTarget(file, in: run, rules: rules), !target.hasPrefix(ShrinkFolders.otherMacsDisk) else { continue }
             let projectFolder = file.project.isEmpty ? file.folder : file.project
             if await Task.detached(priority: .utility, operation: { ArchiveProject.heldNow(projectFolder) != nil }).value { continue }
             let place = (ShrinkFolders.copyFolder(file.path, folder: file.folder, target: URL(fileURLWithPath: target)) as NSString)

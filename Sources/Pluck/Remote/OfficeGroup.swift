@@ -350,6 +350,8 @@ final class OfficeGroup {
         state?.removedDevices.append(device)
         state?.devices.removeAll { $0.id == device }
         save()
+        // (The others let it in until they hear: now, as with a role.)
+        OfficeAccess.shared.changed()
     }
 
     // MARK: - Syncing
@@ -538,7 +540,7 @@ final class OfficeGroup {
     /// The owner chose where proxies go: a NAS folder is the group's from now on (each Mac finds it on its own mount).
     func proxyFolderChosen(_ folder: URL?) {
         guard isGrouped, let folder, let place = Self.place(folder) else { return }
-        state?.proxyFolder = Place(remount: place.remount, path: place.path, changed: .now)
+        state?.proxyFolder = Place(remount: place.remount, path: place.path, changed: OfficeAccess.after(state?.proxyFolder?.changed))
         adoptedFolder = state?.proxyFolder?.changed
         problem = nil
         save()

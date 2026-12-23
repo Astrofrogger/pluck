@@ -155,7 +155,7 @@ case "$arch" in amd64|arm64) ;; *) finish "failed" "unsupported architecture $ar
 TARBALL="pluck-review-host-linux-$arch.tar.gz"
 D="$WORK/dl"; mkdir -p "$D"
 for f in host-release.json host-release.json.sig "$TARBALL"; do
-  fetch "$BASE/$TAG/$f" "$D/$f" || finish "failed" "download failed: $f" 1
+  fetch "$BASE/$TAG/$f" "$D/$f" || finish "failed" "download failed: $f" 0   # (the network, not the release: tried again next time)
 done
 base64 -d < "$D/host-release.json.sig" > "$D/sig.bin" 2>/dev/null || finish "failed" "signature is not base64" 1
 [ "$(wc -c < "$D/sig.bin" | tr -d ' ')" = 64 ] || finish "failed" "signature has the wrong length" 1
@@ -181,7 +181,7 @@ fi
 # --- 3. unpack
 REL="$OPT/releases/$TAG"
 rm -rf "$REL.partial"; mkdir "$REL.partial"
-tar -xzf "$D/$TARBALL" -C "$REL.partial" --no-same-owner || finish "failed" "could not unpack the tarball" 1
+tar -xzf "$D/$TARBALL" -C "$REL.partial" --no-same-owner || finish "failed" "could not unpack the tarball" 0   # (its hash was right: this disk; tried again)
 [ -x "$REL.partial/pluck-review" ] && "$REL.partial/pluck-review" --version >/dev/null 2>&1 \
   || { rm -rf "$REL.partial"; finish "failed" "the new pluck-review does not run here" 1; }
 rm -rf "$REL"; mv "$REL.partial" "$REL"

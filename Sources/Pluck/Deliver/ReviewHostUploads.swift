@@ -20,7 +20,7 @@ enum ReviewHostUploads {
         }
     }
 
-    /// {path ("uploads/…"), step: info → {size, sha256} or {gone} | data {offset, length} → bytes, size | delete}.
+    /// {path ("uploads/…"), step: info → {size, sha256 (not for a `quick` one)} or {gone} | data {offset, length} → bytes, size | delete}.
     static func answer(_ arguments: [String: Any], in folder: URL) async throws -> [String: Any] {
         guard let file = file(arguments["path"], in: folder) else {
             if arguments["step"] as? String == "info" { return ["gone": true] }
@@ -28,6 +28,7 @@ enum ReviewHostUploads {
         }
         switch arguments["step"] as? String {
         case "info":
+            if arguments["quick"] as? Bool == true { return RemotePullManager.size(of: file).map { ["size": $0] } ?? ["gone": true] }
             return try await Task.detached { () -> [String: Any] in
                 guard let size = RemotePullManager.size(of: file), let sum = RemotePullManager.sha256(file) else { return ["gone": true] }
                 return ["size": size, "sha256": sum]
@@ -61,18 +62,23 @@ enum ReviewHostUploads {
 
     // MARK: The editor's Mac
 
-    /// One upload to `target` (a free name): in pieces, checked, then moved in place. Throws Gone when it isn't there.
-    static func fetch(bundle: String, path: String, to target: URL, expected: Int64) async throws {
-        let info = try await ask(action, ["bundle": bundle, "path": path, "step": "info"])
-        if info["gone"] as? Bool == true { throw Gone() }
-        guard let size = (info["size"] as? NSNumber)?.int64Value, let sum = (info["sha256"] as? String)?.lowercased(),
-              expected <= 0 || size == expected else { throw OfficeLink.Failure.garbled }
-        guard HostSession.fits(size, limit: expected > 0 ? expected : nil, in: target.deletingLastPathComponent()) else { throw Deliver.Failure("tooLarge") }
+    /// One upload to `part`, in pieces, then checked; what an earlier try that was cut off left there is kept and carried on
+    /// from. `known`: its SHA-256 from the host's log, so that Mac needn't read a big file through first. Throws Gone when it isn't there.
+    static func fetch(bundle: String, path: String, to part: URL, expected: Int64, sum known: String? = nil) async throws {
         let fm = FileManager.default
-        let part = target.appendingPathExtension("part")
-        guard fm.createFile(atPath: part.path, contents: nil), let handle = FileHandle(forWritingAtPath: part.path) else { throw Deliver.Failure("internal") }
-        defer { try? handle.close(); try? fm.removeItem(at: part) }
-        var offset: Int64 = 0
+        var question: [String: Any] = ["bundle": bundle, "path": path, "step": "info"]
+        if known != nil { question["quick"] = true }
+        let info = try await ask(action, question)
+        if info["gone"] as? Bool == true { try? fm.removeItem(at: part); throw Gone() }
+        guard let size = (info["size"] as? NSNumber)?.int64Value, let sum = known ?? (info["sha256"] as? String)?.lowercased(),
+              expected <= 0 || size == expected else { throw OfficeLink.Failure.garbled }
+        var offset = RemotePullManager.size(of: part) ?? 0
+        if offset > size { try? fm.removeItem(at: part); offset = 0 }
+        guard HostSession.fits(size - offset, limit: expected > 0 ? expected : nil, in: part.deletingLastPathComponent()) else { throw Deliver.Failure("tooLarge") }
+        guard fm.fileExists(atPath: part.path) || fm.createFile(atPath: part.path, contents: nil),
+              let handle = FileHandle(forWritingAtPath: part.path) else { throw Deliver.Failure("internal") }
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(offset))
         while offset < size {
             let piece = try await ask(action, ["bundle": bundle, "path": path, "step": "data", "offset": offset, "length": OfficeLink.fileChunk])
             guard let data = piece[OfficeActions.bytesKey] as? Data, !data.isEmpty, (piece["size"] as? NSNumber)?.int64Value == size,
@@ -81,8 +87,18 @@ enum ReviewHostUploads {
             offset += Int64(data.count)
         }
         try handle.synchronize()
-        guard await Task.detached(operation: { RemotePullManager.sha256(part) }).value == sum else { throw OfficeLink.Failure.garbled }
-        try fm.moveItem(at: part, to: target) // (fails rather than replace a file that's there)
+        guard await Task.detached(operation: { RemotePullManager.sha256(part) }).value == sum else {
+            try? fm.removeItem(at: part)
+            throw OfficeLink.Failure.garbled
+        }
+    }
+
+    /// A SHA-256 as hex, from hex or the base64url form the host logs a browser's upload with.
+    nonisolated static func hexSum(_ value: Any?) -> String? {
+        guard let text = value as? String else { return nil }
+        if text.count == 64, text.allSatisfy(\.isHexDigit) { return text.lowercased() }
+        guard let data = DeliverKeys.data(base64url: text), data.count == 32 else { return nil }
+        return data.map { String(format: "%02x", $0) }.joined()
     }
 
     static func delete(bundle: String, path: String) async {

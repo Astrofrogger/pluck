@@ -46,7 +46,8 @@ enum DeliverShareArchive {
         }
         try DeliverSignOff.write(title: link.title, approvals: approvals, into: folder, store: store, exclusive: true)
         store.updateLink(id) { $0.archived = now }
-        DeliverProjectFile.merge(["reviewArchived": DeliverProof.iso(now)], into: project)
+        let date = DeliverProof.iso(now)
+        DeliverProjectFile.run(store) { DeliverProjectFile.merge(["reviewArchived": date], into: project) }
         return folder
     }
 
@@ -130,7 +131,15 @@ enum DeliverShareArchive {
     /// Asks before archiving (and where, when the project's NAS folder isn't known), then shows the folder.
     static func ask(_ id: UUID, store: DeliverStore = .shared) {
         guard let link = store.link(id) else { return }
-        var folder = DeliverProjectFile.folder(link.project, store: store)
+        let versions = DeliverProjectFile.versions(link.project, store: store)
+        Task {   // (the lookup reads the NAS: not on the main thread)
+            let place = await Task.detached { DeliverProjectFile.place(versions, store: store) }.value
+            ask(link, folder: place.map { URL(fileURLWithPath: $0.folder, isDirectory: true) }, store: store)
+        }
+    }
+
+    private static func ask(_ link: Deliver.ShareLink, folder: URL?, store: DeliverStore) {
+        var folder = folder
         if folder == nil {
             let panel = NSOpenPanel()
             panel.canChooseFiles = false
@@ -149,7 +158,7 @@ enum DeliverShareArchive {
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
         do {
-            NSWorkspace.shared.activateFileViewerSelecting([try archive(id, projectFolder: folder, store: store)])
+            NSWorkspace.shared.activateFileViewerSelecting([try archive(link.id, projectFolder: folder, store: store)])
         } catch {
             let alert = NSAlert()
             alert.messageText = String(localized: "Couldn’t archive “\(link.title)”")

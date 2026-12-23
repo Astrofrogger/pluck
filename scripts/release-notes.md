@@ -8,6 +8,6 @@ Pick one of the two files below, open it and drag Pluck into Applications.
 
 You can switch between them any time in Settings → General; your downloads, Library and settings stay.
 
-The first time you open it, macOS will say it can't verify the developer. Go to **System Settings → Privacy & Security** and click **Open Anyway**. You only need to do this once; later updates install from inside the app.
+Pluck is notarized by Apple: the first time you open it, click **Open**. Later updates install from inside the app.
 
 Nothing else to install: Pluck downloads yt-dlp, ffmpeg and Deno on first launch and keeps them up to date.

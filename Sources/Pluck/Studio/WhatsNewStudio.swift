@@ -7,6 +7,12 @@ import SwiftUI
 extension WhatsNew {
     static var studioReleases: [Release] {
         [
+            Release(version: "4.1.6", items: [
+                Item(symbol: "checkmark.seal", title: String(localized: "Checked by Apple"),
+                     detail: String(localized: "Pluck now opens without a warning. This once, macOS may ask again for your password and for access to your disk and folders.")),
+                Item(symbol: "lock.shield", title: String(localized: "Safer with your files"),
+                     detail: String(localized: "Put Originals Back never removes the only copy left, a file sent to the office lands there once, and client links you remove are confirmed to be offline.")),
+            ]),
             Release(version: "4.1.5", items: [
                 Item(symbol: "checkmark.seal", title: String(localized: "Ready for notarized updates"),
                      detail: String(localized: "Pluck can now update itself to versions checked by Apple, which macOS opens without a warning.")),

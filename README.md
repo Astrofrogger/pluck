@@ -112,7 +112,7 @@ One window, six pages along the bottom: **Home, Library, Edit, Photo, Search and
 </p>
 
 ## Install
-Download **[Pluck-Studio.dmg](https://github.com/Astrofrogger/pluck/releases/latest/download/Pluck-Studio.dmg)** (or **[Pluck.dmg](https://github.com/Astrofrogger/pluck/releases/latest/download/Pluck.dmg)** for just the downloader), open it, and drag the app into Applications. The first time you open it, go to System Settings → Privacy & Security and click **Open Anyway**, because the app isn't signed with an Apple Developer ID. After that, Pluck checks GitHub for its own updates and installs them when you click **Install & Relaunch**.
+Download **[Pluck-Studio.dmg](https://github.com/Astrofrogger/pluck/releases/latest/download/Pluck-Studio.dmg)** (or **[Pluck.dmg](https://github.com/Astrofrogger/pluck/releases/latest/download/Pluck.dmg)** for just the downloader), open it, and drag the app into Applications. Pluck is notarized by Apple, so the first time you open it you only click **Open**. After that, Pluck checks GitHub for its own updates and installs them when you click **Install & Relaunch**.
 
 ## Pluck Studio
 

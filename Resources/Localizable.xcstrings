@@ -4791,6 +4791,64 @@
         }
       }
     },
+    "%@ hasn’t confirmed that what’s published there is down, so clients may still see it. Remove it from Pluck anyway?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ hat nicht bestätigt, dass das dort Veröffentlichte offline ist. Kunden sehen es also vielleicht noch. Trotzdem aus Pluck entfernen?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ no ha confirmado que lo publicado allí esté retirado, así que los clientes quizá aún lo vean. ¿Quitarlo de Pluck de todos modos?"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ n’a pas confirmé que ce qui y est publié est hors ligne : vos clients le voient peut-être encore. Le retirer de Pluck quand même ?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ non ha confermato che ciò che è pubblicato lì sia offline, quindi i clienti potrebbero ancora vederlo. Rimuoverlo comunque da Pluck?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@で公開中のものが取り下げられたことを確認できていません。クライアントにはまだ見えている可能性があります。それでもPluckから削除しますか？"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에 게시된 항목이 내려갔는지 확인되지 않아 클라이언트에게 아직 보일 수 있습니다. 그래도 Pluck에서 제거할까요?"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ heeft niet bevestigd dat wat daar gepubliceerd is offline is, dus klanten zien het misschien nog. Toch uit Pluck verwijderen?"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ não confirmou que o que está publicado lá saiu do ar, então os clientes ainda podem ver. Remover do Pluck mesmo assim?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 尚未确认那里发布的内容已下线，客户可能仍能看到。仍要从 Pluck 中移除吗？"
+          }
+        }
+      }
+    },
     "%@ installs when you quit" : {
       "localizations" : {
         "de" : {
@@ -44028,6 +44086,64 @@
         }
       }
     },
+    "Another copy of Pluck is open on this Mac: quit it first" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf diesem Mac ist noch ein Pluck geöffnet: Beende es zuerst"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hay otra copia de Pluck abierta en este Mac: ciérrala primero"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un autre exemplaire de Pluck est ouvert sur ce Mac : quittez-le d’abord"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un’altra copia di Pluck è aperta su questo Mac: chiudila prima"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このMacで別のPluckが開いています。先に終了してください"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 Mac에서 다른 Pluck이 열려 있습니다. 먼저 종료하세요"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Er is nog een exemplaar van Pluck open op deze Mac: sluit dat eerst"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Outra cópia do Pluck está aberta neste Mac: encerre-a primeiro"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台 Mac 上还打开着另一个 Pluck：请先退出它"
+          }
+        }
+      }
+    },
     "Another file named “%@” is on the office Mac. It wasn’t replaced." : {
       "localizations" : {
         "de" : {
@@ -68378,6 +68494,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@检查过"
+          }
+        }
+      }
+    },
+    "Checked by Apple" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Von Apple geprüft"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revisado por Apple"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vérifié par Apple"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controllato da Apple"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple による確認済み"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple의 확인을 받았습니다"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gecontroleerd door Apple"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verificado pela Apple"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已通过 Apple 检查"
           }
         }
       }
@@ -144515,6 +144689,64 @@
         }
       }
     },
+    "Has transparency a master can’t keep" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hat Transparenz, die ein Master nicht behalten kann"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tiene transparencia que un máster no puede conservar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contient une transparence qu’un master ne peut pas conserver"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ha una trasparenza che un master non può conservare"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "マスターでは保持できない透明部分があります"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "마스터가 유지할 수 없는 투명도가 있습니다"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Heeft transparantie die een master niet kan behouden"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tem transparência que um master não consegue manter"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "含有母版无法保留的透明度"
+          }
+        }
+      }
+    },
     "Haze" : {
       "localizations" : {
         "de" : {
@@ -152828,6 +153060,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "渲染方法"
+          }
+        }
+      }
+    },
+    "Interlaced: a master can’t keep its fields" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Interlaced: Ein Master kann die Halbbilder nicht behalten"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entrelazado: un máster no puede conservar sus campos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entrelacé : un master ne peut pas conserver ses trames"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Interlacciato: un master non può conservarne i campi"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "インターレース：マスターではフィールドを保持できません"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "인터레이스: 마스터가 필드를 유지할 수 없습니다"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Interlaced: een master kan de velden niet behouden"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entrelaçado: um master não consegue manter os campos"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "隔行扫描：母版无法保留其场"
           }
         }
       }
@@ -241895,6 +242185,64 @@
         }
       }
     },
+    "Pluck now opens without a warning. This once, macOS may ask again for your password and for access to your disk and folders." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck öffnet sich jetzt ohne Warnung. Dieses eine Mal fragt macOS eventuell erneut nach deinem Passwort und nach dem Zugriff auf Festplatte und Ordner."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck ahora se abre sin advertencias. Solo esta vez, macOS puede volver a pedirte la contraseña y el acceso al disco y las carpetas."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck s’ouvre désormais sans avertissement. Pour cette fois seulement, macOS peut redemander votre mot de passe et l’accès à votre disque et à vos dossiers."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ora Pluck si apre senza avvisi. Solo per questa volta, macOS potrebbe chiedere di nuovo la password e l’accesso al disco e alle cartelle."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck は警告なしで開くようになりました。今回に限り、macOS がパスワードと、ディスクやフォルダへのアクセスの許可をもう一度求めることがあります。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이제 Pluck이 경고 없이 열립니다. 이번 한 번만 macOS가 암호와 디스크 및 폴더 접근 권한을 다시 요청할 수 있습니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck opent nu zonder waarschuwing. Eenmalig kan macOS opnieuw om je wachtwoord en om toegang tot je schijf en mappen vragen."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Agora o Pluck abre sem avisos. Só desta vez, o macOS pode pedir novamente sua senha e o acesso ao disco e às pastas."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pluck 现在打开时不再出现警告。仅此一次，macOS 可能会再次要求输入密码，并请求访问磁盘和文件夹的权限。"
+          }
+        }
+      }
+    },
     "Pluck picks the best frames and adds a title in the brand’s style." : {
       "localizations" : {
         "de" : {
@@ -249877,6 +250225,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "放回原始文件"
+          }
+        }
+      }
+    },
+    "Put Originals Back never removes the only copy left, a file sent to the office lands there once, and client links you remove are confirmed to be offline." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„Originale zurücklegen“ entfernt nie die letzte vorhandene Kopie, eine ans Büro gesendete Datei kommt dort nur einmal an, und für entfernte Kundenlinks wird bestätigt, dass sie offline sind."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Devolver los originales nunca elimina la única copia que queda, un archivo enviado a la oficina llega una sola vez y se confirma que los enlaces de clientes que quitas ya no están en línea."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remettre les originaux ne supprime jamais la seule copie restante, un fichier envoyé au bureau n’y arrive qu’une fois, et la mise hors ligne des liens clients retirés est confirmée."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimetti gli originali non rimuove mai l’unica copia rimasta, un file inviato in ufficio arriva una sola volta e viene confermato che i link dei clienti rimossi sono offline."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「オリジナルを戻す」が唯一残ったコピーを削除することはありません。オフィスに送ったファイルは一度だけ届き、削除したクライアント用リンクはオフラインになったことが確認されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "‘원본 되돌리기’는 마지막 남은 사본을 절대 삭제하지 않습니다. 사무실로 보낸 파일은 한 번만 저장되고, 제거한 클라이언트 링크는 오프라인 상태인지 확인됩니다."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Originelen terugzetten verwijdert nooit het enige exemplaar dat nog over is, een bestand dat je naar kantoor stuurt komt daar één keer aan, en van klantlinks die je verwijdert wordt bevestigd dat ze offline zijn."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Devolver os originais nunca remove a única cópia que resta, um arquivo enviado ao escritório chega lá uma só vez, e é confirmado que os links de clientes removidos estão fora do ar."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“放回原始文件”绝不会删除仅剩的副本，发送到办公室的文件只会存入一次，移除的客户链接会确认已下线。"
           }
         }
       }
@@ -270179,6 +270585,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "更安全的卸载"
+          }
+        }
+      }
+    },
+    "Safer with your files" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sicherer mit deinen Dateien"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Más seguro con tus archivos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Plus sûr avec vos fichiers"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Più sicuro con i tuoi file"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ファイルをより安全に"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "파일을 더 안전하게"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Veiliger met je bestanden"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mais seguro com seus arquivos"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更安全地处理你的文件"
           }
         }
       }
@@ -319088,6 +319552,64 @@
         }
       }
     },
+    "The always-on Mac is still working on this run: try again in a minute" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der dauerhaft laufende Mac arbeitet noch an diesem Durchgang: Versuche es in einer Minute erneut"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El Mac siempre encendido sigue trabajando en esta tanda: inténtalo de nuevo en un minuto"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le Mac toujours allumé travaille encore sur ce lot : réessayez dans une minute"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il Mac sempre acceso sta ancora lavorando su questa esecuzione: riprova tra un minuto"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "常時稼働のMacがまだこの処理を実行中です。1分後にもう一度お試しください"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "항상 켜져 있는 Mac이 아직 이 작업을 처리 중입니다. 1분 후 다시 시도하세요"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De altijd-aan-Mac is nog met deze ronde bezig: probeer het over een minuut opnieuw"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Mac sempre ligado ainda está trabalhando nesta execução: tente de novo em um minuto"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "常开的 Mac 仍在处理这次任务：请一分钟后再试"
+          }
+        }
+      }
+    },
     "The always-on Mac needs a newer Pluck" : {
       "localizations" : {
         "de" : {
@@ -328328,6 +328850,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "原始文件不完整"
+          }
+        }
+      }
+    },
+    "The original isn’t all there: the master stays" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Original ist nicht vollständig vorhanden: Der Master bleibt"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El original no está completo: el máster se queda"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’original n’est pas complet : le master reste"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’originale non è completo: il master resta"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "オリジナルが完全には揃っていません。マスターは残します"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "원본이 모두 있지 않습니다. 마스터는 그대로 둡니다"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Het origineel is niet volledig aanwezig: de master blijft staan"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O original não está completo: o master fica"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原始文件不完整：保留母版"
           }
         }
       }
@@ -339309,6 +339889,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "这台 Mac 的以太网地址会与办公室 Mac 共享。"
+          }
+        }
+      }
+    },
+    "This Mac’s disk is full or can’t be written: nothing was moved" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Laufwerk dieses Mac ist voll oder nicht beschreibbar: Es wurde nichts bewegt"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El disco de este Mac está lleno o no se puede escribir en él: no se ha movido nada"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le disque de ce Mac est plein ou protégé en écriture : rien n’a été déplacé"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il disco di questo Mac è pieno o non scrivibile: non è stato spostato nulla"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このMacのディスクがいっぱいか、書き込めません。何も移動していません"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 Mac의 디스크가 가득 찼거나 쓸 수 없습니다. 아무것도 이동하지 않았습니다"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De schijf van deze Mac is vol of niet beschrijfbaar: er is niets verplaatst"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O disco deste Mac está cheio ou não pode ser gravado: nada foi movido"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台 Mac 的磁盘已满或无法写入：没有移动任何文件"
           }
         }
       }

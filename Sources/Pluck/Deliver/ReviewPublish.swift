@@ -58,6 +58,8 @@ extension Deliver {
         var outage: OutageRoute? = nil
         /// What its hello said of §13.25 (`"outage": 1`, 4.0.4): it takes a backup's pushes and serves clients' uploads by reference.
         var outageLevel: Int? = nil
+        /// Removed here, but it hasn't confirmed yet that what's published there is off: it goes once it has (takeOff).
+        var leaving: Bool? = nil
         /// What its hello said of accounts (`"accounts": 1`, 4.0.4): People can be managed on it (accounts plan §1.8).
         var accounts: Int? = nil
         /// Roles (4.0.5, `"roles": 1`): its Macs are admins or editors, and `access` is this Mac's ("admin" | "editor").
@@ -80,6 +82,12 @@ extension Deliver {
         var host: UUID
         var published = Date()
         var lastPull: Date?
+        /// To come off the host, which hasn't confirmed it yet (it may still be live there): each pull tries again.
+        var removing: Bool?
+        /// An always-on Mac: its files are still on their way, or that Mac hasn't said it hosts them (tellWhenSent).
+        var unsent: Bool?
+        /// An always-on Mac, while `removing`: its links are off and what clients sent is here, so only its folder is left to delete.
+        var emptied: Bool?
     }
 }
 
@@ -103,9 +111,13 @@ final class ReviewPublish {
     @ObservationIgnored private var seqs: [String: Int] = [:]
     /// The owner's own comment changes still to append on hosts, per data folder.
     @ObservationIgnored private var outbox: [String: [[String: Any]]] = [:]
-    /// Per link, a Mac host's uploads not fetched yet (that Mac was away, needs a newer Pluck, or there was no room here),
-    /// kept in the support folder: tried again at the next pull, one with a lasting problem once an hour ("retryAfter").
-    private var waitingFile: URL { store.root.appendingPathComponent("waiting-uploads.json") }
+    /// Per link, a host's uploads not fetched yet (it was away, needs a newer Pluck, or there was no room here), kept in
+    /// the support folder: tried again at the next pull, one with a lasting problem once an hour ("retryAfter").
+    private func waitingFile(_ host: Deliver.Host) -> URL {
+        store.root.appendingPathComponent(host.kind == .mac ? "waiting-uploads.json" : "waiting-uploads-\(host.id.uuidString).json")
+    }
+    /// The data folders (dataName) whose uploads are being fetched now.
+    @ObservationIgnored private var fetching: Set<String> = []
     /// (A test sets the clock for retries.)
     @ObservationIgnored var uploadsNow: () -> Date = { .now }
     @ObservationIgnored private var merging = false
@@ -147,13 +159,13 @@ final class ReviewPublish {
     /// it by itself. The data NAS gets it through sync; this is for the others.
     private func newVersions(_ asset: UUID) {
         guard let (project, found) = store.find(asset) else { return }
-        for publication in publications(asset: asset) where !Self.isDataHost(publication.host) {
+        for publication in publications(asset: asset) where publication.removing != true && !Self.isDataHost(publication.host) {
             guard let host = host(publication.host), found.versions.contains(where: { !sentVersions.contains($0.id) && goes($0, to: host) }) else { continue }
             versionUpdate[project]?.cancel()
             versionUpdate[project] = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled, let self else { return }
-                for publication in self.publications(asset: asset) where !Self.isDataHost(publication.host) {
+                for publication in self.publications(asset: asset) where publication.removing != true && !Self.isDataHost(publication.host) {
                     if let host = self.host(publication.host) { await self.publish(publication.scope, to: host) }
                 }
             }
@@ -164,7 +176,7 @@ final class ReviewPublish {
     /// A version's files changed without a new version (a transcript made later): the hosts it's on get them again.
     /// The data NAS gets them through sync (the version's change).
     func resend(_ asset: UUID) {
-        for publication in publications(asset: asset) where !Self.isDataHost(publication.host) {
+        for publication in publications(asset: asset) where publication.removing != true && !Self.isDataHost(publication.host) {
             guard let host = host(publication.host) else { continue }
             Task { await publish(publication.scope, to: host) }
         }
@@ -201,7 +213,7 @@ final class ReviewPublish {
         return Deliver.Host(id: office.device, name: office.name, kind: .mac, address: office.device.uuidString)
     }
 
-    var choices: [Deliver.Host] { (pairedMac.map { [$0] } ?? []) + hosts.filter { $0.kind == .nas && !Self.isDataHost($0.id) } }
+    var choices: [Deliver.Host] { (pairedMac.map { [$0] } ?? []) + hosts.filter { $0.kind == .nas && $0.leaving != true && !Self.isDataHost($0.id) } }
 
     /// The NAS that holds the review data (§13.1): it gets changes through DeliverSync's merge, never a plain publish
     /// (that replaces its lists, and the tombstones would delete objects on every Mac).
@@ -213,7 +225,9 @@ final class ReviewPublish {
         let address = address.trimmingCharacters(in: .whitespaces)
         guard !address.isEmpty, let paired = ReviewHostClient.pairing(pairing) else { return nil }
         let clean = Deliver.clean(name, limit: 80)
-        let host = Deliver.Host(name: clean.isEmpty ? address : clean, kind: .nas, address: address, pin: paired.pin)
+        // The same server again keeps its id: what's published there is still known.
+        let known = hosts.first { $0.kind == .nas && $0.address == address && $0.pin == paired.pin }
+        let host = Deliver.Host(id: known?.id ?? UUID(), name: clean.isEmpty ? address : clean, kind: .nas, address: address, pin: paired.pin)
         hosts.removeAll { $0.kind == .nas && $0.address == address }
         hosts.append(host)
         DeliverKeychain.save(Data(paired.key.utf8), as: address, service: DeliverKeychain.hostService)
@@ -234,10 +248,33 @@ final class ReviewPublish {
         return true
     }
 
-    func removeHost(_ id: UUID) {
-        let gone = publications.filter { $0.host == id }.map(\.id)
-        Task { for publication in gone { await remove(publication) } }
-        if let address = host(id)?.address { DeliverKeychain.delete(address, service: DeliverKeychain.hostService) }
+    /// Forgets a server, once it has confirmed that everything published there is off: until then it stays with its key,
+    /// and each pull tries again. `anyway`: forgotten without that (the owner was told its links may still be live).
+    /// `gone` runs when it's forgotten in this call.
+    func removeHost(_ id: UUID, anyway: Bool = false, gone: @escaping () -> Void = {}) {
+        let mine = publications.filter { $0.host == id }
+        guard !anyway, !mine.isEmpty, let index = hosts.firstIndex(where: { $0.id == id }) else {
+            publications.removeAll { $0.host == id }
+            forget(id)
+            return gone()
+        }
+        hosts[index].leaving = true
+        save()
+        Task {
+            for publication in mine { await remove(publication.id) }
+            guard let host = host(id) else { return gone() }
+            if online[id] == false {
+                DeliverNASAlert.shared.report(.init(title: String(localized: "Pluck can’t reach \(host.name)"), detail: String(localized: "The host didn’t answer."),
+                                                    project: mine.first?.scope.project))
+            }
+        }
+    }
+
+    private func forget(_ id: UUID) {
+        if let host = host(id) {
+            if let address = host.address { DeliverKeychain.delete(address, service: DeliverKeychain.hostService) }
+            if host.kind == .nas { try? FileManager.default.removeItem(at: waitingFile(host)) }
+        }
         hosts.removeAll { $0.id == id }
         save()
     }
@@ -398,7 +435,7 @@ final class ReviewPublish {
 
     /// What of a project is published on a host: every asset (nil) or these.
     private func published(_ project: UUID, on host: UUID, adding scope: Deliver.Scope? = nil, without: UUID? = nil) -> Set<UUID>? {
-        let scopes = publications.filter { $0.host == host && $0.scope.project == project && $0.id != without }.map(\.scope) + (scope.map { [$0] } ?? [])
+        let scopes = publications.filter { $0.host == host && $0.scope.project == project && $0.id != without && $0.removing != true }.map(\.scope) + (scope.map { [$0] } ?? [])
         if scopes.contains(.project(project)) { return nil }
         return Set(scopes.compactMap { if case .asset(let id, _) = $0 { id } else { nil } })
     }
@@ -753,7 +790,7 @@ final class ReviewPublish {
 
     /// Where a link no host has goes: the main NAS, else another NAS, else the always-on Mac. Never this Mac.
     var placeHost: Deliver.Host? {
-        let nases = hosts.filter { $0.kind == .nas && !Self.isDataHost($0.id) }
+        let nases = hosts.filter { $0.kind == .nas && $0.leaving != true && !Self.isDataHost($0.id) }
         return nases.first { $0.role != "backup" } ?? nases.first ?? pairedMac ?? hosts.first { $0.kind == .mac }
     }
 
@@ -796,6 +833,8 @@ final class ReviewPublish {
         guard !Self.isDataHost(host.id) else { return }
         if !hosts.contains(where: { $0.id == host.id }) { hosts.append(host) }
         var publication = publications.first { $0.scope == scope && $0.host == host.id } ?? Deliver.Publication(scope: scope, host: host.id)
+        (publication.removing, publication.emptied) = (nil, nil) // (on its way off, and wanted there again)
+        if let index = publications.firstIndex(where: { $0.id == publication.id }) { publications[index] = publication }
         let project = scope.project, name = Self.dataName(host: host.id, project: project)
         let only = published(project, on: host.id, adding: scope)
         let first = !publications.contains { $0.host == host.id && $0.scope.project == project }
@@ -808,8 +847,8 @@ final class ReviewPublish {
                 let folder = folder(publication)
                 try makeDataFolder(project, only: only, into: folder)
                 SendSync.shared.send([folder])
-                // The office Mac reloads only once every file is there (never a half-copied bundle).
-                whenSent(folder) { _ = try? await OfficeRenderClient.shared.ask("reviewHost", ["bundle": name]) }
+                publication.unsent = true
+                tellWhenSent(folder, host: host.id, project: project)
             case .nas:
                 try await ReviewHostClient.session(host) { session in
                     var push: Set<UUID> = []
@@ -835,7 +874,7 @@ final class ReviewPublish {
                     }
                     if first {
                         let entries = self.entries(project: project, only: only)
-                        if !entries.isEmpty { _ = try await session.ask(["op": "append", "entries": entries]) }
+                        if !entries.isEmpty { _ = try await session.ask(Self.append(entries)) }
                     }
                 }
                 hostState[publication.id] = plan(scope, host: host).referenced.isEmpty ? (nil, true) : (0, false)
@@ -857,6 +896,14 @@ final class ReviewPublish {
         }
     }
 
+    /// This Mac's own changes for a host's log; `person` (when this Mac is one of the team) keeps mail about them from that person.
+    nonisolated static func append(_ entries: [[String: Any]], person: String?) -> [String: Any] {
+        var op: [String: Any] = ["op": "append", "entries": entries]
+        if let person { op["person"] = person }
+        return op
+    }
+    static func append(_ entries: [[String: Any]]) -> [String: Any] { append(entries, person: DeliverNotify.me()) }
+
     /// A whole `pull`: pages of ≤ 5000 while the host says `more` (at most 100), as one answer with the last page's seq.
     static func pages(_ since: Int, _ ask: (Int) async throws -> [String: Any]) async throws -> [String: Any] {
         var entries: [[String: Any]] = [], seq = since, more = true, rounds = 0
@@ -875,22 +922,33 @@ final class ReviewPublish {
     /// New comments and approvals from every host that answers, and the owner's changes to them.
     func pull() async {
         await sendLinks()
+        for item in publications where item.removing == true { await takeOff(item.id, again: true) }
         var done: Set<String> = []
         for publication in publications {
-            guard let host = host(publication.host), host.id != DeliverSync.shared.state.host else { continue }
+            guard let host = host(publication.host) else { continue }
             let project = publication.scope.project, name = Self.dataName(host: host.id, project: project)
             guard done.insert(name).inserted else { continue }
+            guard !Self.isDataHost(host.id) else {
+                // (What it still had when it became the data NAS.)
+                if !waitingUploads(project, host).isEmpty { Task { await fetchUploads(project: project, host: host) } }
+                continue
+            }
+            // Pluck quit, or gave up waiting, before that Mac had every file: waited for again.
+            if host.kind == .mac, waits[folder(publication).path] == nil,
+               publications.contains(where: { $0.host == host.id && $0.scope.project == project && $0.unsent == true && $0.removing != true }) {
+                tellWhenSent(folder(publication), host: host.id, project: project)
+            }
             let since = seqs[name] ?? 0, outgoing = outbox[name] ?? []
             do {
                 let answer: [String: Any]
                 switch host.kind {
                 case .mac:
-                    if !outgoing.isEmpty { _ = try await OfficeRenderClient.shared.ask("reviewAppend", ["bundle": name, "entries": outgoing]) }
-                    answer = try await Self.pages(since) { try await OfficeRenderClient.shared.ask("reviewPull", ["bundle": name, "since": $0]) }
+                    if !outgoing.isEmpty { _ = try await OfficeRenderClient.shared.ask("reviewAppend", Self.append(outgoing).merging(["bundle": name]) { $1 }) }
+                    answer = try await Self.pages(since) { try await OfficeRenderClient.shared.ask("reviewPull", ["bundle": name, "since": $0, "offset": TimeZone.current.secondsFromGMT()]) }
                 case .nas:
                     var pulled: [String: Any] = [:], status: [String: Any] = [:]
                     try await ReviewHostClient.session(host) { session in
-                        if !outgoing.isEmpty { _ = try await session.ask(["op": "append", "entries": outgoing]) }
+                        if !outgoing.isEmpty { _ = try await session.ask(Self.append(outgoing)) }
                         pulled = try await Self.pages(since) { try await session.ask(["op": "pull", "since": $0]) }
                         status = try await session.ask(["op": "status"])
                         _ = try? await session.ask(["op": "local-time", "offset": TimeZone.current.secondsFromGMT()]) // the delivery folder's day
@@ -904,8 +962,9 @@ final class ReviewPublish {
                 }
                 outbox[name] = Array((outbox[name] ?? []).dropFirst(outgoing.count))
                 merge(answer["entries"] as? [[String: Any]] ?? [], project: project)
-                await importUploads(answer["entries"] as? [[String: Any]] ?? [], project: project, host: host)
-                if let seq = answer["seq"] as? Int { seqs[name] = seq }
+                if keepUploads(answer["entries"] as? [[String: Any]] ?? [], project: project, host: host), let seq = answer["seq"] as? Int { seqs[name] = seq }
+                // (Apart from this: a big upload never holds up the comments.)
+                if !waitingUploads(project, host).isEmpty { Task { await fetchUploads(project: project, host: host) } }
                 online[host.id] = true
                 for index in publications.indices where publications[index].host == host.id && publications[index].scope.project == project {
                     publications[index].lastPull = .now
@@ -920,52 +979,104 @@ final class ReviewPublish {
     /// Clients' uploads on a NAS (kept apart there) or an always-on Mac (in the data folder it hosts): fetched (a NAS's `get`,
     /// the Mac's ReviewHostUploads through Edit Anywhere), added to the project, then deleted on the host.
     func importUploads(_ entries: [[String: Any]], project: UUID, host: Deliver.Host) async {
+        keepUploads(entries, project: project, host: host)
+        await fetchUploads(project: project, host: host)
+    }
+
+    private func waitingUploads(_ host: Deliver.Host) -> [String: [[String: Any]]] {
+        (try? Data(contentsOf: waitingFile(host))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: [[String: Any]]] } ?? [:]
+    }
+
+    /// A project's uploads still to fetch from a host.
+    private func waitingUploads(_ project: UUID, _ host: Deliver.Host) -> [[String: Any]] {
+        let waiting = waitingUploads(host)
+        return store.links.filter { $0.project == project }.flatMap { waiting[$0.id.uuidString] ?? [] }
+    }
+
+    @discardableResult
+    private func saveWaiting(_ waiting: [String: [[String: Any]]], _ host: Deliver.Host) -> Bool {
+        try? FileManager.default.createDirectory(at: store.root, withIntermediateDirectories: true)
+        guard let data = try? JSONSerialization.data(withJSONObject: waiting.filter { !$0.value.isEmpty }) else { return false }
+        return (try? data.write(to: waitingFile(host), options: .atomic)) != nil
+    }
+
+    /// The uploads among a host's entries, on the waiting list before its log is counted as read; false when that couldn't be written.
+    @discardableResult
+    private func keepUploads(_ entries: [[String: Any]], project: UUID, host: Deliver.Host) -> Bool {
         RemoteAskFiles.shared.arrived(entries, host: host)
         // (Ask for Files uploads go to their NAS folder, never into the project: RemoteAskFiles.)
-        var uploads = entries.compactMap { $0["upload"] as? [String: Any] }.filter { $0["into"] == nil && $0["for"] as? String != "attachment" } // (a comment's attachment stays with its comment)
-        if host.kind == .mac {
-            var waiting = (try? Data(contentsOf: waitingFile)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: [[String: Any]]] } ?? [:]
-            let earlier = store.links.filter { $0.project == project }.flatMap { waiting.removeValue(forKey: $0.id.uuidString) ?? [] }
-            let now = uploadsNow().timeIntervalSince1970
-            var left = earlier.filter { $0["retryAfter"] as? Double ?? 0 > now }
-            uploads = earlier.filter { $0["retryAfter"] as? Double ?? 0 <= now } + uploads
-            guard !uploads.isEmpty else { return }
-            let bundle = Self.dataName(host: host.id, project: project)
-            for (index, upload) in uploads.enumerated() {
-                do {
-                    try await importUpload(upload, project: project, host: host,
-                                           get: { try await ReviewHostUploads.fetch(bundle: bundle, path: $0, to: $1, expected: $2) },
-                                           delete: { await ReviewHostUploads.delete(bundle: bundle, path: $0) })
-                } catch is ReviewHostUploads.Gone {
-                } catch let error as OfficeLink.Failure { // (that Mac away, or the copy damaged on the way: the next pull)
-                    left.append(upload)
-                    if ReviewHostUploads.needsUpdate(error) { problem = ShrinkRemote.reason(error); left += uploads.dropFirst(index + 1); break }
-                } catch {
-                    // A lasting problem here (no room, can't be saved): said once, then tried once an hour.
-                    var upload = upload
-                    if upload["problem"] == nil { problem = String(localized: "A client’s upload waits on the always-on Mac: it couldn’t be saved on this Mac.") }
-                    upload["problem"] = "\(error)"
-                    upload["retryAfter"] = now + 3600
-                    left.append(upload)
-                }
-            }
-            guard !left.isEmpty || !earlier.isEmpty else { return }
-            for upload in left { waiting[upload["link"] as? String ?? "", default: []].append(upload) }
-            try? FileManager.default.createDirectory(at: store.root, withIntermediateDirectories: true)
-            if let data = try? JSONSerialization.data(withJSONObject: waiting) { try? data.write(to: waitingFile, options: .atomic) }
-            return
+        let uploads = entries.compactMap { $0["upload"] as? [String: Any] }.filter { $0["into"] == nil && $0["for"] as? String != "attachment" } // (a comment's attachment stays with its comment)
+        var waiting = waitingUploads(host), new = false
+        for upload in uploads {
+            guard let link = (upload["link"] as? String).flatMap(UUID.init(uuidString:)).flatMap({ store.link($0) }), link.project == project,
+                  waiting[link.id.uuidString]?.contains(where: { $0["path"] as? String == upload["path"] as? String }) != true else { continue }
+            waiting[link.id.uuidString, default: []].append(upload)
+            new = true
         }
-        guard !uploads.isEmpty else { return }
-        try? await ReviewHostClient.session(host) { session in
-            for upload in uploads {
-                try await self.importUpload(upload, project: project, host: host,
-                                            get: { try await session.get($0, to: $1, expected: $2) },
-                                            delete: { _ = try? await session.ask(["op": "delete", "path": $0]) })
+        return !new || saveWaiting(waiting, host)
+    }
+
+    /// An upload off the waiting list, or changed there (the list is read again: more may have come meanwhile).
+    private func settle(_ upload: [String: Any], as changed: [String: Any]? = nil, host: Deliver.Host) {
+        var waiting = waitingUploads(host)
+        guard let link = (upload["link"] as? String).flatMap(UUID.init(uuidString:))?.uuidString,
+              let index = waiting[link]?.firstIndex(where: { $0["path"] as? String == upload["path"] as? String }) else { return }
+        if let changed { waiting[link]?[index] = changed } else { waiting[link]?.remove(at: index) }
+        saveWaiting(waiting, host)
+    }
+
+    /// Fetches a project's waiting uploads, one after another; one run at a time per host and project.
+    private func fetchUploads(project: UUID, host: Deliver.Host) async {
+        let bundle = Self.dataName(host: host.id, project: project)
+        guard fetching.insert(bundle).inserted else { return }
+        defer { fetching.remove(bundle) }
+        let now = uploadsNow().timeIntervalSince1970
+        for upload in waitingUploads(project, host) where upload["retryAfter"] as? Double ?? 0 <= now {
+            var away = false
+            do {
+                switch host.kind {
+                case .mac:
+                    try await importUpload(upload, project: project, host: host,
+                                           get: { try await ReviewHostUploads.fetch(bundle: bundle, path: $0, to: $1, expected: $2, sum: ReviewHostUploads.hexSum(upload["sha256"])) },
+                                           delete: { await ReviewHostUploads.delete(bundle: bundle, path: $0) })
+                case .nas:
+                    // shortcut: a fetch from a NAS that's cut off starts again, use `get`'s offset if big ones keep failing.
+                    try await importUpload(upload, project: project, host: host, get: { path, part, size in
+                        away = true
+                        do {
+                            try await ReviewHostClient.session(host) { session in
+                                away = false
+                                try await session.get(path, to: part, expected: size)
+                            }
+                        } catch {
+                            try? FileManager.default.removeItem(at: part)
+                            let code = (error as? Deliver.Failure)?.code
+                            if code == "not found" { throw ReviewHostUploads.Gone() }
+                            if code == "tooLarge" || error is CocoaError { throw error } // (no room, or not writable here: it lasts)
+                            throw OfficeLink.Failure.unreachable
+                        }
+                    }, delete: { path in _ = try? await ReviewHostClient.session(host) { _ = try await $0.ask(["op": "delete", "path": path]) } })
+                }
+                settle(upload, host: host)
+            } catch is ReviewHostUploads.Gone {
+                settle(upload, host: host)
+            } catch let error as OfficeLink.Failure { // (the host away, or the copy damaged on the way: the next pull)
+                if ReviewHostUploads.needsUpdate(error) { problem = ShrinkRemote.reason(error); return }
+                if away { return }
+                if case .garbled = error { settle(upload, as: upload.merging(["retryAfter": now + 3600]) { $1 }, host: host) }
+            } catch {
+                // A lasting problem here (no room, can't be saved): said once, then tried once an hour.
+                if upload["problem"] == nil {
+                    problem = host.kind == .mac ? String(localized: "A client’s upload waits on the always-on Mac: it couldn’t be saved on this Mac.")
+                        : String(localized: "The file couldn’t be saved on this Mac.")
+                }
+                settle(upload, as: upload.merging(["problem": "\(error)", "retryAfter": now + 3600]) { $1 }, host: host)
             }
         }
     }
 
-    /// One client upload: fetched with `get` (path, target, size) into this Mac's store, added, then `delete`d on the host.
+    /// One client upload: fetched with `get` (path, a part file, size) into this Mac's store, added, then `delete`d on the
+    /// host; it throws, and the host keeps it, when it couldn't be added.
     private func importUpload(_ upload: [String: Any], project: UUID, host: Deliver.Host,
                               get: (String, URL, Int64) async throws -> Void, delete: (String) async -> Void) async throws {
         // A client's file from an outage, now in the server's uploads folder (§13.25): added where it is, by reference.
@@ -987,14 +1098,21 @@ final class ReviewPublish {
               let raw = upload["name"] as? String else { return }
         let name = DeliverServer.safeName(raw)
         guard !name.isEmpty else { return }
-        let target = DeliverServer.unique(self.store.root.appendingPathComponent("Uploads/\(link.id.uuidString)/\(name)"))
-        try await get(path, target, (upload["size"] as? NSNumber)?.int64Value ?? 0)
+        let place = self.store.root.appendingPathComponent("Uploads/\(link.id.uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+        // (The same part file each time: a fetch that was cut off carries on.)
+        let part = place.appendingPathComponent("." + URL(fileURLWithPath: path).lastPathComponent + ".part")
+        try await get(path, part, (upload["size"] as? NSNumber)?.int64Value ?? 0)
+        let target = DeliverServer.unique(place.appendingPathComponent(name))
+        try FileManager.default.moveItem(at: part, to: target)
         let folders = self.store.content(project).folders
         var folder: UUID? = link.uploads?.folder.flatMap { id in folders.contains { $0.id == id } ? id : nil }
         if folder == nil, case .folder(let id, _) = link.scope { folder = id }
-        if let made = try? self.store.add([target], to: project, folder: folder).first {
-            self.store.addInbox(.init(id: made.current.id, project: project, asset: made.id, version: made.current.id, kind: "upload", summary: name, author: link.recipient ?? link.title))
+        guard let made = try? self.store.add([target], to: project, folder: folder).first else {
+            try? FileManager.default.moveItem(at: target, to: part)
+            throw Deliver.Failure("limit")
         }
+        self.store.addInbox(.init(id: made.current.id, project: project, asset: made.id, version: made.current.id, kind: "upload", summary: name, author: link.recipient ?? link.title))
         await delete(path)
     }
 
@@ -1023,6 +1141,7 @@ final class ReviewPublish {
     /// Links that changed since hosts last heard go to every host the project is published on: live ones
     /// upserted, dead ones removed (the host closes their viewers). Not reached: tried again on the next pull.
     func sendLinks() async {
+        let publications = self.publications.filter { $0.removing != true } // (one on its way off takes its links with it)
         for project in Set(publications.map(\.scope.project)) {
             let state = linkState(project)
             guard sentLinks[project] != state else { continue }
@@ -1073,10 +1192,29 @@ final class ReviewPublish {
                 if let sending = SendSync.shared.folders.first(where: { $0.url.standardizedFileURL == folder.standardizedFileURL }),
                    Self.allSent(folder, sent: sending.sent) {
                     await then()
+                    if Task.isCancelled { return } // (a newer wait has this folder)
                     break
                 }
             }
             waits[folder.path] = nil
+        }
+    }
+
+    /// Once every file of a data folder is on the always-on Mac (never a half-copied bundle), that Mac hosts it and reads it
+    /// again. Only when it says so is a publication sent, or one whose project stays there taken off; else the next pull waits again.
+    private func tellWhenSent(_ folder: URL, host: UUID, project: UUID) {
+        whenSent(folder) { [weak self] in
+            guard let self else { return }
+            let told = publications.filter { $0.host == host && $0.scope.project == project }
+            let bundle = ["bundle": folder.lastPathComponent]
+            guard (try? await ReviewHostUploads.ask("reviewHost", bundle)) != nil, (try? await ReviewHostUploads.ask("reviewReload", bundle)) != nil,
+                  !Task.isCancelled else { return }
+            for item in told {
+                guard let index = publications.firstIndex(where: { $0.id == item.id }) else { continue }
+                publications[index].unsent = nil
+                if item.removing == true, publications[index].removing == true { dropped(item.id) }
+            }
+            save()
         }
     }
 
@@ -1108,26 +1246,56 @@ final class ReviewPublish {
 
     /// Off the host: what's left of the project there is published again, or the project and its links go.
     func remove(_ id: UUID) async {
-        guard let publication = publications.first(where: { $0.id == id }) else { return }
+        guard let index = publications.firstIndex(where: { $0.id == id }) else { return }
+        let publication = publications[index]
         // Taken off by hand: not put back on by itself in this session (the link's row offers Publish).
         notPlaced[publication.scope.project] = notPlaced[publication.scope.project] ?? ""
-        let project = publication.scope.project, name = Self.dataName(host: publication.host, project: project)
-        let left = publications.contains { $0.id != id && $0.host == publication.host && $0.scope.project == project }
-        let only = published(project, on: publication.host, without: id)
-        if let host = host(publication.host), !Self.isDataHost(host.id) {
+        publications[index].removing = true
+        save()
+        problem = nil
+        await takeOff(id)
+        if publications.contains(where: { $0.id == id }), online[publication.host] == false { problem = String(localized: "The host didn’t answer.") }
+    }
+
+    /// Takes a publication marked `removing` off its host. It's forgotten here only once the host says it's off and what
+    /// clients sent has been fetched; until then each pull tries `again`.
+    private func takeOff(_ id: UUID, again: Bool = false) async {
+        guard let publication = publications.first(where: { $0.id == id && $0.removing == true }) else { return }
+        let project = publication.scope.project, name = Self.dataName(host: publication.host, project: project), folder = folder(publication)
+        let left = publications.contains { $0.id != id && $0.removing != true && $0.host == publication.host && $0.scope.project == project }
+        let only = published(project, on: publication.host)
+        guard let host = host(publication.host), !Self.isDataHost(host.id) else { return dropped(id) }
+        do {
             switch host.kind {
+            case .mac where left:
+                if again, waits[folder.path] != nil { return }
+                waits.removeValue(forKey: folder.path)?.cancel()
+                try makeDataFolder(project, only: only, into: folder)
+                return tellWhenSent(folder, host: host.id, project: project)
             case .mac:
-                let folder = folder(publication)
-                if left {
-                    try? makeDataFolder(project, only: only, into: folder)
-                    whenSent(folder) { _ = try? await OfficeRenderClient.shared.ask("reviewReload", ["bundle": name]) }
-                } else {
-                    if let sending = SendSync.shared.folders.first(where: { $0.url.standardizedFileURL == folder.standardizedFileURL }) { SendSync.shared.remove(sending) }
-                    _ = try? await OfficeRenderClient.shared.ask("reviewUnhost", ["bundle": name])
-                    try? FileManager.default.removeItem(at: folder)
+                waits.removeValue(forKey: folder.path)?.cancel()
+                if let sending = SendSync.shared.folders.first(where: { $0.url.standardizedFileURL == folder.standardizedFileURL }) { SendSync.shared.remove(sending) }
+                if publication.emptied != true {
+                    do {
+                        // The links first, so nothing more comes in; then what clients sent: a Mac before 4.1.6 deletes the folder whatever is in it.
+                        _ = try await ReviewHostUploads.ask("reviewLinks", ["bundle": name, "links": [Any](), "remove": store.links.filter { $0.project == project }.map(\.id.uuidString)])
+                        let answer = try await Self.pages(seqs[name] ?? 0) { try await ReviewHostUploads.ask("reviewPull", ["bundle": name, "since": $0]) }
+                        let entries = answer["entries"] as? [[String: Any]] ?? []
+                        merge(entries, project: project)
+                        guard keepUploads(entries, project: project, host: host) else { return }
+                        if let seq = answer["seq"] as? Int { seqs[name] = seq }
+                    } catch OfficeLink.Failure.office where publication.unsent == true && publication.lastPull == nil {
+                        // (Never hosted there: nothing to turn off or fetch.)
+                    }
+                    if fetchFirst(project, host) { return }
+                    if let index = publications.firstIndex(where: { $0.id == id && $0.removing == true }) { publications[index].emptied = true }
+                    save()
                 }
+                _ = try await ReviewHostUploads.ask("reviewUnhost", ["bundle": name])
+                guard publications.contains(where: { $0.id == id && $0.removing == true }) else { return }
+                try? FileManager.default.removeItem(at: folder)
             case .nas:
-                try? await ReviewHostClient.session(host) { session in
+                try await ReviewHostClient.session(host) { session in
                     if left {
                         _ = try await session.ask(["op": "publish", "manifest": self.manifest(project: project, only: only, host: host).json,
                                                    "remove": ["projects": [], "links": self.deadLinks(project)]])
@@ -1137,11 +1305,32 @@ final class ReviewPublish {
                                                    "remove": ["projects": [project.uuidString], "links": links]])
                     }
                 }
+                if !left, fetchFirst(project, host) { return }
             }
+            online[host.id] = true
+            // (Not one published again meanwhile; with the whole project off, every other one of it on its way off is too.)
+            for item in publications where item.removing == true && (item.id == id || !left && item.host == host.id && item.scope.project == project) { dropped(item.id) }
+        } catch {
+            online[host.id] = false
         }
-        if !left { seqs[name] = nil; outbox[name] = nil }
-        hostState[id] = nil
+    }
+
+    /// Whether clients' uploads there still have to come here (fetched now, apart); the publication stays until they have.
+    private func fetchFirst(_ project: UUID, _ host: Deliver.Host) -> Bool {
+        online[host.id] = true
+        guard !waitingUploads(project, host).isEmpty else { return false }
+        Task { await fetchUploads(project: project, host: host) }
+        return true
+    }
+
+    /// Nothing of a publication is left on its host; a server being removed goes with its last one.
+    private func dropped(_ id: UUID) {
+        guard let publication = publications.first(where: { $0.id == id }) else { return }
+        let project = publication.scope.project, name = Self.dataName(host: publication.host, project: project)
         publications.removeAll { $0.id == id }
+        hostState[id] = nil
+        if !publications.contains(where: { $0.host == publication.host && $0.scope.project == project }) { seqs[name] = nil; outbox[name] = nil }
+        if host(publication.host)?.leaving == true, !publications.contains(where: { $0.host == publication.host }) { forget(publication.host) }
         save()
     }
 }
@@ -1193,12 +1382,14 @@ final class ReviewHosting {
         }
         OfficeActions.register("reviewPull") { arguments, device in
             let folder = try shared.folder(arguments, device)
-            return try await shared.helper(folder).ask(["op": "pull", "since": arguments["since"] as? Int ?? 0])
+            let helper = try shared.helper(folder)
+            if let offset = arguments["offset"] as? Int { _ = try? await helper.ask(["op": "local-time", "offset": offset]) } // (its mails' hours, through summer time)
+            return try await helper.ask(["op": "pull", "since": arguments["since"] as? Int ?? 0])
         }
         OfficeActions.register("reviewAppend") { arguments, device in
             let folder = try shared.folder(arguments, device)
             guard let entries = arguments["entries"] as? [[String: Any]], entries.count <= 5000 else { throw OfficeActions.incomplete() }
-            return try await shared.helper(folder).ask(["op": "append", "entries": entries])
+            return try await shared.helper(folder).ask(ReviewPublish.append(entries, person: arguments["person"] as? String))
         }
         // 4.1.0 email without a NAS: the editor's Mac sets up mail on this Mac's hosts (every hosted folder's helper
         // sends for its own links, as a NAS does). Reading for any paired Mac; changes for an Admin (or Full Trust).
@@ -1219,9 +1410,20 @@ final class ReviewHosting {
             let folder = try shared.folder(arguments, device)
             shared.hosted.removeAll { $0 == folder.path }
             shared.saved()
-            try? FileManager.default.removeItem(at: folder)
+            clear(folder)
             return ["hosting": false]
         }
+    }
+
+    /// A review not hosted any more: its folder goes, but files clients sent that no editor fetched stay, with the log that names them.
+    nonisolated static func clear(_ folder: URL) {
+        let uploads = FileManager.default.enumerator(at: folder.appendingPathComponent("uploads"), includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles)
+        while let file = uploads?.nextObject() as? URL {
+            guard (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent("bundle"))
+            return
+        }
+        try? FileManager.default.removeItem(at: folder)
     }
 
     /// `mail-state` for a Mac that isn't an Admin: subscribers without their emails and names, webhooks without their
@@ -1319,7 +1521,17 @@ final class ReviewHosting {
         for (path, helper) in helpers where !wanted.contains(path) { helper.stop(); helpers[path] = nil }
         for path in wanted where helpers[path] == nil {
             Self.seedMail(into: URL(fileURLWithPath: path), from: hosted.filter { $0 != path }.map { URL(fileURLWithPath: $0) })
-            helpers[path] = HostHelper(dir: path)
+            let helper = HostHelper(dir: path), started = Date.now
+            helpers[path] = helper
+            // One that stops by itself starts again: soon, or after a minute when it didn't run that long.
+            helper.ended = { [weak self, weak helper] in
+                guard let self, helpers[path] === helper else { return }
+                helpers[path] = nil
+                Task {
+                    try? await Task.sleep(for: .seconds(Date.now.timeIntervalSince(started) > 60 ? 3 : 60))
+                    self.update()
+                }
+            }
         }
     }
 }
@@ -1330,6 +1542,8 @@ final class HostHelper {
     private var process: Process?
     private var input: FileHandle?
     private var waiting: [CheckedContinuation<[String: Any], Error>] = []
+    /// The helper ended (also after `stop`).
+    var ended: (() -> Void)?
 
     init(dir: String) {
         guard FileManager.default.isExecutableFile(atPath: DeliverLink.helper.path) else { return }
@@ -1341,7 +1555,7 @@ final class HostHelper {
         process.standardError = FileHandle.nullDevice
         // A helper that died fails the write instead of ending Pluck, and its waiting asks fail.
         _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        process.terminationHandler = { [weak self] _ in Task { @MainActor in self?.failWaiting() } }
+        process.terminationHandler = { [weak self] _ in Task { @MainActor in self?.failWaiting(); self?.ended?() } }
         guard (try? process.run()) != nil else { return }
         self.process = process
         input = stdin.fileHandleForWriting

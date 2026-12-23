@@ -14,7 +14,10 @@ enum RemoteNetworkHost {
 
     static func register() {
         OfficeActions.register("driveInfo") { _, device in
-            try OfficeActions.require(\.proxies, device)
+            // (Proxies in one folder are enough to stream those: each file is checked where it is.)
+            guard OfficeAccess.shared.rights(for: device).proxies || OfficeArchive.shared.folders.contains(where: {
+                OfficeActions.allowedWithin(\.proxies, device, share: ($0, OfficeProxies.id($0)))
+            }) else { throw OfficeActions.refused() }
             // (formats: what's made here, so a Mac knows it can ask for the streaming ones.)
             // (write: the drive may write here, RemoteDriveWrite; an office from before doesn't say, so its drives stay read-only.)
             return ["stream": streamAllowed, "formats": OfficeProxies.Format.made.map(\.rawValue), "write": RemoteDriveWriteHost.offered]
@@ -516,6 +519,8 @@ final class RemoteNetwork {
             // (Disconnected meanwhile: it stays as Disconnect left it.)
             if !(error is CancellationError), !Task.isCancelled, wanted.contains(id) {
                 states[id] = (error as? Failure) == .offline ? .offline : .failed(error.localizedDescription)
+                // (Offline at the first try too: tried again until it's back or disconnected.)
+                if state(id) == .offline { watch() }
             }
             throw error
         }
@@ -527,8 +532,8 @@ final class RemoteNetwork {
         refreshFailures[id] = nil
         let overlay = drives[id]?.drive.overlay
         await stopDrive(id)
-        overlay?.dropSentSpools()
         states[id] = .idle
+        await overlay?.dropReadableSpools()
     }
 
     /// Unmounts the drive, then stops its server (that order: nothing left hanging on a dead server).
@@ -600,11 +605,12 @@ final class RemoteNetwork {
                         states[id] = .mounted(now)
                     }
                 } catch {
-                    // One failed refresh keeps the drive and its last contents; the host gone (or three misses in a row) takes it down.
+                    // A failed refresh keeps the drive and its last contents (a NAS slow to answer says its share is offline for a
+                    // moment); three misses in a row, or no office paired any more, takes it down.
                     let failures = refreshFailures[id, default: 0] + 1
                     refreshFailures[id] = failures
                     // (Kept folders stay: their files play from this Mac.)
-                    if ((error as? Failure) == .offline || failures >= 3) && !RemotePins.shared.hasPins(id) {
+                    if (OfficeRenderClient.shared.office == nil || failures >= 3) && !RemotePins.shared.hasPins(id) {
                         refreshFailures[id] = nil
                         await stopDrive(id)
                         states[id] = .offline

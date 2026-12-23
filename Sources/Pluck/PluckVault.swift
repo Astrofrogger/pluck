@@ -2,8 +2,8 @@ import Foundation
 import Security
 
 /// All of Pluck's secrets (review link keys, NAS host and API keys, Edit Anywhere pairings, Library codes) in ONE
-/// login-keychain item. Pluck is signed with its own certificate, not a Developer ID, so macOS ties a keychain item to
-/// each build and asks for the password once per item after every update; with one item it asks once (owner, 2026-11-16).
+/// login-keychain item. Until 4.1.5 Pluck was signed with its own certificate, not a Developer ID, so macOS tied a keychain
+/// item to each build and asked for the password once per item after every update; with one item it asks once (owner, 2026-11-16).
 /// Old separate items move in the first time they're asked for, then they're deleted.
 final class PluckVault: @unchecked Sendable {
     static let shared = PluckVault(backend: KeychainBackend())

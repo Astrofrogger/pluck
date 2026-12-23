@@ -13,6 +13,8 @@ final class DeliverSync {
         var host: UUID?
         var storeSeq = 0
         var logSeq = 0
+        /// The host's log was read once (an empty one leaves `logSeq` 0): what comes from now on is new.
+        var logRead: Bool?
         var lastSync: Date?
         var migrated: Date?
     }
@@ -301,7 +303,7 @@ final class DeliverSync {
                 _ = try await session.ask(["op": "publish", "merge": true, "manifest": ["format": 1, "projects": [Any](), "links": [Any]()],
                                            "remove": ["projects": [Any](), "links": [Any]()], "tombstones": tombstones])
             } else if let entries = line["append"] as? [[String: Any]] {
-                _ = try await session.ask(["op": "append", "entries": entries])
+                _ = try await session.ask(ReviewPublish.append(entries))
             }
             drop(through: n)
         }
@@ -345,7 +347,7 @@ final class DeliverSync {
     }
 
     private func pull(_ session: HostSession, host: Deliver.Host, live: () -> Bool = { true }) async throws {
-        let first = state.logSeq == 0 // (never pulled from this host: its whole log is history; once() sets lastSync before this)
+        let first = state.logSeq == 0 && state.logRead != true // (never pulled from this host: its whole log is history; once() sets lastSync before this)
         let answer = try await ReviewPublish.pages(state.logSeq) { try await session.ask(["op": "pull", "since": $0]) }
         guard live() else { return }
         let entries = answer["entries"] as? [[String: Any]] ?? []
@@ -359,6 +361,7 @@ final class DeliverSync {
         }
         _ = try? await session.ask(["op": "local-time", "offset": TimeZone.current.secondsFromGMT()]) // the delivery folder's day (§13.25)
         if let seq = answer["seq"] as? Int { state.logSeq = seq }
+        state.logRead = true
     }
 
     /// `changes` into the store, rule M per object; the lowest seq of a folder or asset whose project isn't here.
@@ -550,7 +553,7 @@ final class DeliverSync {
                 }
             }
             for start in stride(from: 0, to: entries.count, by: 500) {
-                _ = try await session.ask(["op": "append", "entries": Array(entries[start..<min(start + 500, entries.count)])])
+                _ = try await session.ask(ReviewPublish.append(Array(entries[start..<min(start + 500, entries.count)])))
             }
             try await self.flush(session, host: host)
         }

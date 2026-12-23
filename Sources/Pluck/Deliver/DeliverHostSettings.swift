@@ -420,9 +420,11 @@ struct DeliverHostActions: View {
 }
 
 extension View {
-    /// Shows the sheet or confirmation an action asks for; `removed` runs once a server is gone.
+    /// Shows the sheet or confirmation an action asks for; `removed` runs once a server is gone (not while it hasn't answered).
     func deliverHostAction(_ action: Binding<DeliverHostAction?>, removed: @escaping (UUID) -> Void = { _ in }) -> some View {
         let removing: Deliver.Host? = if case .remove(let host) = action.wrappedValue { host } else { nil }
+        // Removed before, and still here: it never answered. Asked again, the owner can let go of a server that's gone for good.
+        let unconfirmed = removing.flatMap { ReviewPublish.shared.host($0.id) }?.leaving == true
         return sheet(item: Binding(get: { removing == nil ? action.wrappedValue : nil }, set: { action.wrappedValue = $0 })) { chosen in
             switch chosen {
             case .folders(let host): ReviewTrueNASSetupSheet(editing: host)
@@ -434,13 +436,16 @@ extension View {
         .confirmationDialog(Text("Remove \(removing?.name ?? "")?"), isPresented: Binding(get: { removing != nil }, set: { if !$0 { action.wrappedValue = nil } })) {
             Button("Remove", role: .destructive) {
                 guard let removing else { return }
-                ReviewPublish.shared.removeHost(removing.id)
                 action.wrappedValue = nil
-                removed(removing.id)
+                ReviewPublish.shared.removeHost(removing.id, anyway: unconfirmed) { removed(removing.id) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Pluck forgets this server and its key, and takes what’s published there down. The app on the NAS keeps running.")
+            if unconfirmed {
+                Text("\(removing?.name ?? "") hasn’t confirmed that what’s published there is down, so clients may still see it. Remove it from Pluck anyway?")
+            } else {
+                Text("Pluck forgets this server and its key, and takes what’s published there down. The app on the NAS keeps running.")
+            }
         }
     }
 }

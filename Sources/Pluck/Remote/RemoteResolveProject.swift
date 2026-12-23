@@ -23,10 +23,11 @@ enum RemoteResolveProject {
             return try await build(arguments, device)
         }
         OfficeActions.register("resolveProjects") { _, device in
-            ["projects": checkout.projects.map { $0.summary(for: device.id) }]
+            ["projects": checkout.projects.filter { sees($0, device) }.map { $0.summary(for: device.id) }]
         }
         OfficeActions.register("resolveCheckout") { arguments, device in
             try OfficeActions.require(\.render, device)
+            try known(try uuid(arguments["id"]), device)
             return ["project": try checkout.checkOut(try uuid(arguments["id"]), by: device.id, name: device.name).summary(for: device.id)]
         }
         OfficeActions.register("resolveRelease") { arguments, device in
@@ -36,6 +37,7 @@ enum RemoteResolveProject {
         }
         OfficeActions.register("resolveUpload") { arguments, device in
             try OfficeActions.require(\.render, device)
+            RemoteKeepAwake.transferred()
             guard let data = (arguments["data"] as? String).flatMap({ Data(base64Encoded: $0) }), data.count <= OfficeLink.uploadChunk else {
                 throw OfficeActions.incomplete()
             }
@@ -48,6 +50,7 @@ enum RemoteResolveProject {
                 throw OfficeActions.incomplete()
             }
             let id = try (arguments["id"] as? String).map { try uuid($0) }
+            if let id { try known(id, device) }
             let share = try (arguments["share"] as? String).map { try RemoteEditHost.share($0).id }
             let (project, version) = try checkout.checkIn(id, name: try OfficeActions.text(arguments["name"], 200), share: share, file: upload,
                                                           by: device.id, deviceName: device.name, keep: arguments["keep"] as? Bool ?? false)
@@ -55,6 +58,7 @@ enum RemoteResolveProject {
         }
         OfficeActions.register("resolveRestore") { arguments, device in
             try OfficeActions.require(\.render, device)
+            try known(try uuid(arguments["id"]), device)
             let made = try checkout.restore(try uuid(arguments["id"]), version: Int(try OfficeActions.number(arguments["version"])),
                                             by: device.id, deviceName: device.name)
             return ["version": made.number]
@@ -62,14 +66,14 @@ enum RemoteResolveProject {
         OfficeActions.register("resolveVersionData") { arguments, device in
             try OfficeActions.require(\.browse, device)
             let id = try uuid(arguments["id"])
-            _ = try checkout.project(id)
+            try known(id, device)
             return try await piece(checkout.file(id, version: Int(try OfficeActions.number(arguments["version"]))),
                                    offset: try OfficeActions.number(arguments["offset"] ?? 0))
         }
         OfficeActions.register("resolveRender") { arguments, device in
             try OfficeActions.require(\.render, device)
             let id = try uuid(arguments["id"]), version = Int(try OfficeActions.number(arguments["version"]))
-            let project = try checkout.project(id)
+            let project = try known(id, device)
             guard project.versions.contains(where: { $0.number == version }) else {
                 throw OfficeLink.Failure.office(String(localized: "That version isn’t on the host Mac any more."))
             }
@@ -77,7 +81,8 @@ enum RemoteResolveProject {
                 (arguments[key] as? [[String: Any]] ?? []).prefix(20_000).compactMap { value -> RemoteRenderQueue.Proxy? in
                     guard let file = value["file"] as? String, let share = value["share"] as? String, let path = value["path"] as? String,
                           file.count < 2000, share.count <= 40, path.count < 2000 else { return nil }
-                    return .init(file: file, share: share, path: path, piece: value["piece"] as? Bool == true ? true : nil)
+                    return .init(file: file, share: share, path: path, piece: value["piece"] as? Bool == true ? true : nil,
+                                 first: (value["first"] as? NSNumber)?.intValue)
                 }
             }
             let files = entries("files")
@@ -108,6 +113,23 @@ enum RemoteResolveProject {
     /// (or delete) the owner's own project or another editor's by naming one alike.
     static func hostName(_ name: String, id: UUID) -> String {
         "Pluck – " + Folders.sanitize(name) + " – " + id.uuidString.prefix(8)
+    }
+
+    /// Whether a Mac may know of a project: it has it checked out, or it sees the project's share (none any more: its own role).
+    static func sees(_ project: RemoteCheckout.Project, _ device: OfficeRenderServer.Device) -> Bool {
+        if project.holder == device.id { return true }
+        guard let share = project.share.flatMap({ try? RemoteEditHost.share($0) }) else {
+            let rights = OfficeAccess.shared.rights(for: device)
+            return rights.browse || rights.render
+        }
+        return OfficeActions.sees(share, device)
+    }
+
+    @discardableResult
+    private static func known(_ id: UUID, _ device: OfficeRenderServer.Device) throws -> RemoteCheckout.Project {
+        let project = try RemoteCheckout.shared.project(id)
+        guard sees(project, device) else { throw OfficeActions.refused() }
+        return project
     }
 
     private static func uuid(_ value: Any?) throws -> UUID {
@@ -218,8 +240,10 @@ enum RemoteResolveProject {
     }
 
     /// Renders go into the share (a "Renders" folder, a folder per project), or the render folder.
-    static func renderFolder(share: String?, project: String) throws -> URL {
-        if let share, let root = try? RemoteEditHost.share(share).root, FileManager.default.fileExists(atPath: root.path) {
+    static func renderFolder(share: String?, project: String, for device: OfficeRenderServer.Device) throws -> URL {
+        if let share, let place = try? RemoteEditHost.share(share), case let root = place.root, FileManager.default.fileExists(atPath: root.path) {
+            // (Written into the share: the Mac's role there counts, not only its own.)
+            guard OfficeActions.allowed(\.render, device, share: place, relative: "Renders/" + Folders.sanitize(project)) else { throw OfficeActions.refused() }
             return root.appendingPathComponent("Renders", isDirectory: true).appendingPathComponent(Folders.sanitize(project), isDirectory: true)
         }
         guard let folder = OfficeRenderServer.shared.renderFolder else {

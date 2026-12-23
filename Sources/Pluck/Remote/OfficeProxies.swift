@@ -682,7 +682,7 @@ final class OfficeProxies {
                         return false
                     }
                     // Into place only if nothing is there: one Resolve or another Mac wrote meanwhile is kept.
-                    if renamex_np(partial.path, target.path, UInt32(RENAME_EXCL)) == 0 { return true }
+                    if moveIfFree(partial, to: target) { return true }
                     try? FileManager.default.removeItem(at: partial)
                     return FileManager.default.fileExists(atPath: target.path)
                 }
@@ -691,6 +691,21 @@ final class OfficeProxies {
             return false
         }
         return await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+    }
+
+    /// Renamed only if nothing is at `target`. A NAS that can't do that in one step (`exclusive` fails with "not supported")
+    /// gets the name taken with an empty file of our own first (as RemoteSendInto.place).
+    nonisolated static func moveIfFree(_ file: URL, to target: URL,
+                                       exclusive: (String, String) -> Int32 = { renamex_np($0, $1, UInt32(RENAME_EXCL)) == 0 ? 0 : errno }) -> Bool {
+        let problem = exclusive(file.path, target.path)
+        if problem == 0 { return true }
+        guard [ENOTSUP, EOPNOTSUPP, EINVAL].contains(problem) else { return false }
+        let made = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        guard made >= 0 else { return false }
+        close(made)
+        if rename(file.path, target.path) == 0 { return true }
+        unlink(target.path)
+        return false
     }
 
     /// Why a proxy made last didn't match its original (by the proxy's path), for the request's problem.
@@ -791,7 +806,7 @@ final class OfficeProxies {
             return false
         }
         progress(1)
-        guard renamex_np(partial.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+        guard moveIfFree(partial, to: target) else {
             try? FileManager.default.removeItem(at: partial)
             return FileManager.default.fileExists(atPath: target.path)
         }

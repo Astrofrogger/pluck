@@ -17,11 +17,13 @@ done
 export PLUCK_EDITION=$EDITION
 # The macOS SDK by name: a plain xcrun lookup can land on the Command Line Tools' SDK instead of Xcode's.
 export SDKROOT="${SDKROOT:-macosx}"
-# Signed with the "Pluck Code Signing" certificate when this Mac has it: macOS then knows each
+# Signed with Pluck's Developer ID when this Mac has it (the team AppUpdater checks): macOS then knows each
 # update as the same app and keeps what it was allowed (Full Disk Access, folders). Else ad hoc.
-SIGN_ID="-"
-security find-certificate -c "Pluck Code Signing" >/dev/null 2>&1 && SIGN_ID="Pluck Code Signing"
-export PLUCK_SIGN_ID="$SIGN_ID"
+SIGN_ID="$(security find-identity -v -p codesigning | awk '/Developer ID Application: .*\(K9X9J44FQ6\)/ {print $2; exit}')"
+# (Notarization needs Apple's timestamp on every signature; an ad hoc one can't have it.)
+SIGN_TIME=--timestamp
+[[ -n "$SIGN_ID" ]] || { SIGN_ID="-"; SIGN_TIME=--timestamp=none; }
+export PLUCK_SIGN_ID="$SIGN_ID" PLUCK_SIGN_TIME="$SIGN_TIME"
 # Each edition builds in its own folder (they're different builds of the same code).
 SCRATCH=.build
 [[ "$EDITION" == basic ]] && SCRATCH=.build-basic
@@ -66,7 +68,7 @@ if [[ "$EDITION" == studio ]]; then
   mkdir -p "$TYPES_APP/Contents/MacOS"
   cp Helpers/RedClipTypes/Info.plist "$TYPES_APP/Contents/Info.plist"
   clang -O2 -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 Helpers/RedClipTypes/main.c -o "$TYPES_APP/Contents/MacOS/RedClipTypes"
-  codesign --force --options runtime --sign "$SIGN_ID" "$TYPES_APP"
+  codesign --force --options runtime $SIGN_TIME --sign "$SIGN_ID" "$TYPES_APP"
   # The pictures on What's New's feature cards (WhatsNewStudio.swift).
   cp -R Resources/WhatsNew "$APP/Contents/Resources/WhatsNew"
   # Deliver's Share Builder preview: the review page in one file (pluck-site: npm run build:preview).
@@ -95,12 +97,12 @@ if [[ "$EDITION" != "basic" ]]; then
     -I$SPK/shim -I$SPK/darktable -I$SPK/shim/common -w \
     $SPK/main.c $SPK/darktable/spektra_sim.c $SPK/darktable/spektra_core.c $SPK/shim/shim.c -lcompression \
     -o "$APP/Contents/Helpers/pluck-spektra"
-  codesign --force --options runtime --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-spektra"
+  codesign --force --options runtime $SIGN_TIME --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-spektra"
 fi
 cp "$VBIN/pluck-vision" "$APP/Contents/Helpers/pluck-vision"
 cp -R "$VBIN/mlx-swift_Cmlx.bundle" "$APP/Contents/Helpers/"
-codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/mlx-swift_Cmlx.bundle"
-codesign --force --options runtime --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-vision"
+codesign --force $SIGN_TIME --sign "$SIGN_ID" "$APP/Contents/Helpers/mlx-swift_Cmlx.bundle"
+codesign --force --options runtime $SIGN_TIME --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-vision"
 # The raw decoder (RED and Blackmagic RAW) with the camera makers' own libraries, from their SDKs
 # (which aren't in this repository: their licences don't allow sharing them). Without an SDK,
 # Pluck is built without that format. PLUCK_RAW_SDKS points at the folder with red/ and braw/.
@@ -124,7 +126,7 @@ if (( ${#RAW_FLAGS} )); then
   clang++ -O2 -std=c++17 -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 -w $RAW_FLAGS \
     Helpers/PluckRaw/main.mm $RAW_SOURCES -framework Foundation -framework CoreFoundation -framework Metal -ldl \
     -o "$APP/Contents/Helpers/pluck-raw"
-  codesign --force --options runtime --entitlements Helpers/PluckRaw/entitlements.plist --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-raw"
+  codesign --force --options runtime --entitlements Helpers/PluckRaw/entitlements.plist $SIGN_TIME --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-raw"
   # Finder's preview (the space bar) and thumbnails for the same clips, with the decoders built in.
   Helpers/PluckQuickLook/make-appex.sh "$APP" $RAW_FLAGS $RAW_SOURCES
 else
@@ -140,7 +142,7 @@ if [[ -x "$GO" ]]; then
      CGO_ENABLED=0 GOOS=darwin GOARCH=$arch "$GO" build -trimpath -ldflags "-s -w" -o ../../$TUN/pluck-tunnel-$arch . || exit 1
    done)
   lipo -create $TUN/pluck-tunnel-arm64 $TUN/pluck-tunnel-amd64 -output "$APP/Contents/Helpers/pluck-tunnel"
-  codesign --force --options runtime --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-tunnel"
+  codesign --force --options runtime $SIGN_TIME --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-tunnel"
 else
   echo "Go isn't installed: building without Edit Anywhere's private network" >&2
 fi
@@ -161,7 +163,7 @@ if [[ -x "$CARGO" ]]; then
   done
   lipo -create "$IROH/aarch64-apple-darwin/dist/pluck-iroh" "$IROH/x86_64-apple-darwin/dist/pluck-iroh" \
     -output "$APP/Contents/Helpers/pluck-iroh"
-  codesign --force --options runtime --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-iroh"
+  codesign --force --options runtime $SIGN_TIME --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-iroh"
 else
   echo "PLUCK_NO_IROH=1: building without Edit Anywhere's iroh link" >&2
 fi
@@ -181,7 +183,7 @@ if [[ -x "$CARGO" && "${PLUCK_NO_REVIEW:-}" != 1 ]]; then
   done
   lipo -create "$REVIEW/aarch64-apple-darwin/dist/pluck-review" "$REVIEW/x86_64-apple-darwin/dist/pluck-review" \
     -output "$APP/Contents/Helpers/pluck-review"
-  codesign --force --options runtime --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-review"
+  codesign --force --options runtime $SIGN_TIME --sign "$SIGN_ID" "$APP/Contents/Helpers/pluck-review"
   # The compose file Pluck fills in for its automatic TrueNAS install (TrueNASClient reads it from Resources).
   cp Helpers/PluckReview/docker/truenas-compose.yml "$APP/Contents/Resources/truenas-compose.yml"
 else
@@ -202,7 +204,7 @@ fi
 # The licences of everything bundled (both editions).
 cp -R ThirdPartyLicenses.md ThirdPartyLicenses "$APP/Contents/Resources/"
 
-ICONSET=build/AppIcon.iconset
+ICONSET=build/AppIcon-$EDITION.iconset
 rm -rf "$ICONSET"
 # (Studio: its own icon, picked 2026-11-09; basic Pluck keeps the original.)
 if [[ "$EDITION" == studio ]]; then swift scripts/make-studio-icon.swift "$ICONSET"; else swift scripts/make-icon.swift "$ICONSET"; fi
@@ -212,9 +214,9 @@ rm -rf "$ICONSET"
 # Hardened runtime: blocks code injection (DYLD_* variables, unsigned libraries) into Pluck.
 # (Studio records voice-overs: the microphone needs its entitlement under the hardened runtime.)
 if [[ "$EDITION" == studio ]]; then
-  codesign --force --options runtime --entitlements Resources/Pluck.entitlements --sign "$SIGN_ID" "$APP"
+  codesign --force --options runtime --entitlements Resources/Pluck.entitlements $SIGN_TIME --sign "$SIGN_ID" "$APP"
 else
-  codesign --force --options runtime --sign "$SIGN_ID" "$APP"
+  codesign --force --options runtime $SIGN_TIME --sign "$SIGN_ID" "$APP"
 fi
 echo "Built $APP"
 

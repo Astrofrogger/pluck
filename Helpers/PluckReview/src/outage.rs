@@ -401,7 +401,7 @@ impl Outage {
     // ---- the backup: pushing to the main once it's back ----
 
     /// Every item to the main, oldest first; each deleted here only once the main has it whole (same size and hash).
-    /// Ok(n) when the main refused something (space…): the rest wait for the next round, the round goes on.
+    /// One the main refuses (space…) waits for the next round; the others still go.
     pub async fn push(&self, c: &mut Client) -> Result<usize> {
         let mut n = 0;
         for item in self.items() {
@@ -428,7 +428,7 @@ impl Outage {
                     None => {
                         let Some(mut have) = b["have"].as_u64() else {
                             log(format!("backup: the main didn't take {} yet: {b}", item["name"]));
-                            return Ok(n);
+                            continue;
                         };
                         let mut f = tokio::fs::File::open(file).await?;
                         let mut buf = vec![];
@@ -443,7 +443,7 @@ impl Outage {
                         let e = c.ask(&json!({"op": "outage-end", "upload": id})).await?;
                         if e["ok"] != true {
                             log(format!("backup: the main didn't take {}: {e}", item["name"]));
-                            return Ok(n);
+                            continue;
                         }
                         e
                     }

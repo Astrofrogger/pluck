@@ -28,7 +28,8 @@ LATEST=$(git tag -l 'v[0-9]*' | sort -V | tail -1)
 [[ -z "$(git status --porcelain)" ]] || { echo "Commit or stash your changes first." >&2; exit 1; }
 git rev-parse "v$VERSION" >/dev/null 2>&1 && { echo "v$VERSION already exists." >&2; exit 1; }
 # (Ad hoc, an update would be a new app to macOS: everyone's permissions would reset.)
-security find-certificate -c "Pluck Code Signing" >/dev/null 2>&1 || { echo "The Pluck Code Signing certificate isn't in the keychain." >&2; exit 1; }
+security find-identity -v -p codesigning | grep -q "Developer ID Application: .*(K9X9J44FQ6)" || { echo "Pluck's Developer ID certificate isn't in the keychain." >&2; exit 1; }
+xcrun notarytool history --keychain-profile pluck-notary >/dev/null || { echo "Apple's notary service can't be reached with the pluck-notary login (xcrun notarytool store-credentials pluck-notary)." >&2; exit 1; }
 grep -qF "version: \"$VERSION\"" Sources/Pluck/WhatsNew.swift Sources/Pluck/Studio/WhatsNewStudio.swift \
   || { echo "Add the notes for $VERSION to Sources/Pluck/WhatsNew.swift (or Studio/WhatsNewStudio.swift for Studio-only) first; people see them after updating." >&2; exit 1; }
 
@@ -41,15 +42,17 @@ trap '[[ -n "${COMMITTED:-}" ]] || git checkout -- "$PLIST"' EXIT
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(( $(git rev-list --count HEAD) + 1 ))" "$PLIST"
 
-# A disk image per edition.
+# A disk image per edition, notarized by Apple (the app too: an update copies it out of the image).
 dmg() {
   local app="$1" name="$2" out="$3"
   local stage=build/dmg
+  ./scripts/notarize.sh "$app"
   rm -rf "$stage" && mkdir -p "$stage"
   cp -R "$app" "$stage/"
   ln -s /Applications "$stage/Applications"
   cp scripts/dmg-readme.txt "$stage/Read Me First.txt"
   hdiutil create -quiet -volname "$name $VERSION" -srcfolder "$stage" -ov -format UDZO "$out"
+  ./scripts/notarize.sh "$out"
 }
 
 # Basic Pluck only gets a new version when it really changed: its program is compared with the

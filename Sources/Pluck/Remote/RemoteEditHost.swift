@@ -9,11 +9,12 @@ import UniformTypeIdentifiers
 @MainActor
 enum RemoteEditHost {
     static func register() {
-        OfficeActions.register("shares") { _, _ in ["shares": await shares()] }
-        OfficeActions.register("status") { _, _ in
+        OfficeActions.register("shares") { _, device in ["shares": await shares(for: device)] }
+        OfficeActions.register("status") { _, device in
             // (load: what waits here, so a home Mac of a group picks the least busy office Mac.)
             ["office": Host.current().localizedName ?? "Mac", "busy": OfficeRenderServer.shared.isRendering || RemoteRenderQueue.shared.isBusy,
-             "load": RemoteProxyJobs.shared.requests.filter { $0.state == .queued || $0.state == .making }.count, "shares": await shares()]
+             "load": RemoteProxyJobs.shared.requests.filter { $0.state == .queued || $0.state == .making }.count,
+             "shares": await shares(for: device)]
         }
         OfficeActions.register("browse") { arguments, device in
             let place = try share(arguments["share"])
@@ -50,8 +51,10 @@ enum RemoteEditHost {
         return (folder, OfficeProxies.id(folder))
     }
 
-    /// Online state and free space with a timeout per share (RemoteShares).
-    static func shares() async -> [[String: Any]] { await RemoteShares.shared.answer() }
+    /// Online state and free space with a timeout per share (RemoteShares); shares the Mac has no access to are left out.
+    static func shares(for device: OfficeRenderServer.Device) async -> [[String: Any]] {
+        await RemoteShares.shared.answer().filter { item in (try? share(item["id"])).map { OfficeActions.sees($0, device) } ?? false }
+    }
 
     // MARK: - Paths
 
@@ -70,7 +73,9 @@ enum RemoteEditHost {
             throw OfficeLink.Failure.office(String(localized: "The shared folder isn’t reachable on the host Mac right now."))
         }
         guard let full = realPath(relative.isEmpty ? base : base + "/" + relative), full == base || full.hasPrefix(base + "/"),
-              !OfficeInbox.holds(full) else { throw refused }
+              !OfficeInbox.holds(full),
+              // (What was deleted or replaced through the drive is the owner's alone, a share inside this one's too.)
+              !full.dropFirst(base.count).split(separator: "/").contains(where: { RemoteDriveWriteHost.inHidden(String($0)) }) else { throw refused }
         return URL(fileURLWithPath: full)
     }
 

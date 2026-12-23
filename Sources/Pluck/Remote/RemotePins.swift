@@ -39,6 +39,8 @@ final class RemotePins {
         var waiting: [String] = []
         var full = false
         var problem: String?
+        /// The office Mac it's from (its key; nil: a pin from before): never filled from another office paired since.
+        var office: Data?
 
         var bytes: Int64 { here.reduce(0) { $0 + $1.size } }
         var title: String { path.isEmpty ? shareName : (path as NSString).lastPathComponent }
@@ -81,17 +83,19 @@ final class RemotePins {
     /// Pins a folder: asks the office first, so a Mac without the right (Downloader there for originals) hears so now.
     func pin(share: OfficeRenderClient.RemoteShare, path: String, originals: Bool, limit: Int64 = 100_000_000_000) async throws {
         guard ProxySync.isSafe(path) || path.isEmpty else { throw OfficeLink.Failure.garbled }
-        let entries = try await RemotePullClient.manifest(share: share.id, path: path, format: .light).entries
+        let folder = Self.defaultFolder.appendingPathComponent(Folders.sanitize(share.name.isEmpty ? share.id : share.name), isDirectory: true)
+            .appendingPathComponent(originals ? String(localized: "Originals") : String(localized: "Proxies"), isDirectory: true)
+        let pin = Pin(share: share.id, shareName: share.name, path: path, originals: originals, limit: limit, destination: folder.path,
+                      office: client.office?.officeKey)
+        let entries = try await wanted(pin)
         if originals, let first = entries.first {
             _ = try await client.fileData(share: share.id, path: first.path, kind: .original, offset: 0, length: 1)
         }
-        let folder = Self.defaultFolder.appendingPathComponent(Folders.sanitize(share.name.isEmpty ? share.id : share.name), isDirectory: true)
-            .appendingPathComponent(originals ? String(localized: "Originals") : String(localized: "Proxies"), isDirectory: true)
         pins.removeAll { $0.share == share.id && $0.path == path && $0.originals == originals }
-        pins.append(Pin(share: share.id, shareName: share.name, path: path, originals: originals, limit: limit, destination: folder.path))
+        pins.append(pin)
         save()
         start()
-        if let pin = pins.last { await pass(pin.id) }
+        await pass(pin.id)
     }
 
     /// Unpins: its files go to the Trash (never deleted outright), the pin goes.
@@ -138,6 +142,7 @@ final class RemotePins {
         pin.problem = nil
         let entries: [RemoteManifestEntry]
         do {
+            guard client.isPaired(pin.office) else { throw OfficeLink.Failure.unreachable }
             entries = try await wanted(pin)
         } catch {
             unreachable = true
@@ -207,6 +212,14 @@ final class RemotePins {
                 listings[folder] = Dictionary((try await client.browse(share: pin.share, path: folder)).map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
             }
             let listed = listings[folder]?[name]
+            // A clip that is a folder (a RED .RDC, CinemaDNG): the files in it, as pullOriginal.
+            if let listed, RemoteFinderSource.info(listed).clipFolder {
+                for file in try await client.browse(share: pin.share, path: entry.path) where !file.folder && ProxySync.isSafe(entry.path + "/" + file.name) {
+                    out.append(RemoteManifestEntry(share: pin.share, path: entry.path + "/" + file.name, proxy: entry.path + "/" + file.name, reel: file.name,
+                                                   size: file.size, modified: file.modified.timeIntervalSince1970.rounded()))
+                }
+                continue
+            }
             let size = if let listed, !listed.folder { listed.size } else {
                 try await client.fileData(share: pin.share, path: entry.path, kind: .original, offset: 0, length: 1).size
             }
@@ -236,7 +249,7 @@ final class RemotePins {
     nonisolated static func freeSpace(_ folder: URL) -> Int64? {
         var probe = folder
         while !FileManager.default.fileExists(atPath: probe.path), probe.path != "/" { probe.deleteLastPathComponent() }
-        return (try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
+        return OffloadCenter.freeSpace(probe)
     }
 
     private func update(_ pin: Pin, keepingProblem: Bool = false) {
@@ -336,7 +349,7 @@ final class RemotePins {
 
     /// What the drive lists for a share with no office to ask: the pinned proxies kept here.
     func offlineManifest(_ share: String) -> RemoteManifest? {
-        let entries = pins.filter { $0.share == share && !$0.originals }.flatMap(\.here).filter { Self.localCopy($0) != nil }
+        let entries = pins.filter { $0.share == share && !$0.originals && client.isPaired($0.office) }.flatMap(\.here).filter { Self.localCopy($0) != nil }
         guard !entries.isEmpty, let office = client.office else { return nil }
         let name = pins.first { $0.share == share }?.shareName ?? share
         var seen = Set<String>()

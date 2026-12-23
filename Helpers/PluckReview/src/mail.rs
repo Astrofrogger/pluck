@@ -20,12 +20,15 @@ use crate::{host::{iso, now_secs, uuid}, keys};
 pub const QUIET_SECS: i64 = 600; // instant mails go after 10 minutes without a new event for that person
 const SENT_DAYS: i64 = 30;
 const TIMEOUT: Duration = Duration::from_secs(30);
+const SENT_TIMEOUT: Duration = Duration::from_secs(600); // the answer after the message itself (RFC 5321 §4.5.3.2.6)
+const GIVE_UP_SECS: i64 = 3 * 86_400; // a batch its server keeps refusing for this long is dropped
+const EHLO: &str = "EHLO [127.0.0.1]"; // an address literal (not every server takes a bare name), and it says nothing of the network
 pub const LANGS: [&str; 10] = ["en", "de", "es", "fr", "it", "ja", "ko", "nl", "pt-BR", "zh-Hans"];
 pub const MODES: [&str; 3] = ["instant", "daily", "off"];
 
 #[derive(Debug, PartialEq)]
 pub struct MailErr {
-    pub code: &'static str, // auth | connect | tls | rejected (5xx on RCPT/DATA: this message's own) | sender | busy
+    pub code: &'static str, // auth | connect | tls | sender (the server's), rejected (this address doesn't exist) | busy (this message, later)
     pub detail: String,
 }
 
@@ -38,6 +41,7 @@ pub struct Msg {
     pub subject: String,
     pub body: String,
     pub unsubscribe: bool, // List-Unsubscribe (not on a test mail)
+    pub id: String,        // the Message-ID's own part: the same when a batch is sent again, so a mailbox shows it once
 }
 
 /// One of LANGS for a language tag ("pt" → "pt-BR", "zh-Hant" → "zh-Hans", unknown → "en").
@@ -82,11 +86,11 @@ fn tls(roots: Option<Arc<tokio_rustls::rustls::RootCertStore>>) -> Result<tokio_
 }
 
 /// One reply (multi-line `250-…`), as (code, last text).
-async fn reply<S: AsyncRead + Unpin>(s: &mut BufReader<S>) -> Result<(u16, String), MailErr> {
+async fn reply<S: AsyncRead + Unpin>(s: &mut BufReader<S>, wait: Duration) -> Result<(u16, String), MailErr> {
     let mut all = String::new();
     loop {
         let mut line = String::new();
-        let n = tokio::time::timeout(TIMEOUT, s.read_line(&mut line)).await.map_err(|_| err("connect", "timed out"))?.map_err(|e| err("connect", e))?;
+        let n = tokio::time::timeout(wait, s.read_line(&mut line)).await.map_err(|_| err("connect", "timed out"))?.map_err(|e| err("connect", e))?;
         if n == 0 || line.len() < 3 {
             return Err(err("connect", "the server closed the connection"));
         }
@@ -99,9 +103,13 @@ async fn reply<S: AsyncRead + Unpin>(s: &mut BufReader<S>) -> Result<(u16, Strin
 }
 
 async fn cmd<S: AsyncRead + AsyncWrite + Unpin>(s: &mut BufReader<S>, line: &str, want: u16, code: &'static str) -> Result<String, MailErr> {
+    cmd_wait(s, line, want, code, TIMEOUT).await
+}
+
+async fn cmd_wait<S: AsyncRead + AsyncWrite + Unpin>(s: &mut BufReader<S>, line: &str, want: u16, code: &'static str, wait: Duration) -> Result<String, MailErr> {
     s.get_mut().write_all(format!("{line}\r\n").as_bytes()).await.map_err(|e| err("connect", e))?;
     s.get_mut().flush().await.map_err(|e| err("connect", e))?;
-    let (got, text) = reply(s).await?;
+    let (got, text) = reply(s, wait).await?;
     if got / 100 != want / 100 {
         return Err(err(code, text.trim().to_owned()));
     }
@@ -109,10 +117,22 @@ async fn cmd<S: AsyncRead + AsyncWrite + Unpin>(s: &mut BufReader<S>, line: &str
 }
 
 async fn expect<S: AsyncRead + Unpin>(s: &mut BufReader<S>) -> Result<(), MailErr> {
-    match reply(s).await? {
+    match reply(s, TIMEOUT).await? {
         (220, _) => Ok(()),
         (_, t) => Err(err("connect", t.trim().to_owned())),
     }
+}
+
+/// What the server says it can do about `keyword` in its EHLO answer ("250-AUTH PLAIN LOGIN" → "AUTH PLAIN LOGIN").
+fn cap<'a>(caps: &'a str, keyword: &str) -> Option<&'a str> {
+    caps.lines().skip(1).filter_map(|l| l.get(4..)).find(|l| l.split([' ', '=']).next().is_some_and(|w| w.trim().eq_ignore_ascii_case(keyword)))
+}
+
+/// The server says the address itself is no good (RFC 3463: no such mailbox or domain, or a mailbox that takes no
+/// mail). Any other refusal (a policy, a quota, a block list) can pass.
+fn no_such_address(detail: &str) -> bool {
+    let status = detail.get(4..).unwrap_or("").split_whitespace().next().unwrap_or("");
+    detail.starts_with('5') && (["5.1.1", "5.1.2", "5.1.3", "5.1.6", "5.1.10"].contains(&status) || status.starts_with("5.2."))
 }
 
 /// Send every message over one session: `cfg` is mail.json's settings, `roots` None in use (the system's roots).
@@ -127,27 +147,28 @@ pub async fn send(cfg: &Value, password: &str, msgs: &[Msg], roots: Option<Arc<t
         let t = tokio::time::timeout(TIMEOUT, connector.connect(name, tcp)).await.map_err(|_| err("tls", "timed out"))?.map_err(|e| err("tls", e))?;
         let mut s = BufReader::new(t);
         expect(&mut s).await?;
-        let caps = cmd(&mut s, "EHLO pluck-review", 250, "connect").await?;
+        let caps = cmd(&mut s, EHLO, 250, "connect").await?;
         return session(&mut s, &caps, cfg, password, msgs).await;
     }
     let mut s = BufReader::new(tcp);
     expect(&mut s).await?;
-    let caps = cmd(&mut s, "EHLO pluck-review", 250, "connect").await?;
-    if !caps.to_ascii_uppercase().contains("STARTTLS") {
+    let caps = cmd(&mut s, EHLO, 250, "connect").await?;
+    if cap(&caps, "STARTTLS").is_none() {
         return Err(err("tls", "the server doesn't offer STARTTLS")); // never a password in the clear
     }
     cmd(&mut s, "STARTTLS", 220, "tls").await?;
     let t = tokio::time::timeout(TIMEOUT, connector.connect(name, s.into_inner())).await.map_err(|_| err("tls", "timed out"))?.map_err(|e| err("tls", e))?;
     let mut s = BufReader::new(t);
-    let caps = cmd(&mut s, "EHLO pluck-review", 250, "connect").await?;
+    let caps = cmd(&mut s, EHLO, 250, "connect").await?;
     session(&mut s, &caps, cfg, password, msgs).await
 }
 
 async fn session<S: AsyncRead + AsyncWrite + Unpin>(s: &mut BufReader<S>, caps: &str, cfg: &Value, password: &str, msgs: &[Msg]) -> Result<(), MailErr> {
     let b64 = |b: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b);
     let user = cfg["user"].as_str().unwrap_or("");
-    let auth = caps.lines().find(|l| l.to_ascii_uppercase().contains("AUTH")).unwrap_or("").to_ascii_uppercase();
-    if auth.contains("PLAIN") || !auth.contains("LOGIN") {
+    let auth: Vec<String> = cap(caps, "AUTH").unwrap_or("").split([' ', '=']).map(|w| w.trim().to_ascii_uppercase()).collect();
+    let can = |k: &str| auth.iter().any(|w| w == k);
+    if can("PLAIN") || !can("LOGIN") {
         cmd(s, &format!("AUTH PLAIN {}", b64(format!("\0{user}\0{password}").as_bytes())), 235, "auth").await?;
     } else {
         cmd(s, "AUTH LOGIN", 334, "auth").await?;
@@ -155,30 +176,45 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(s: &mut BufReader<S>, caps: 
         cmd(s, &b64(password.as_bytes()), 235, "auth").await?;
     }
     let from = cfg["from"].as_str().unwrap_or("");
-    // Only a 5xx on RCPT or DATA is about this message (the host drops it); a refused sender or a 4xx is the server's (it backs off).
-    let own = |e: MailErr| if e.code == "rejected" && !e.detail.starts_with('5') { err("busy", e.detail) } else { e };
+    // An address that doesn't exist is dropped by the host; any other refusal on RCPT or DATA is this message's too, but
+    // only for now (it's tried again). A refused sender is the server's: everything waits.
+    let own = |e: MailErr| if e.code == "rejected" && !no_such_address(&e.detail) { err("busy", e.detail) } else { e };
     for m in msgs {
         cmd(s, &format!("MAIL FROM:<{}>", addr(from)), 250, "sender").await?;
         cmd(s, &format!("RCPT TO:<{}>", addr(&m.to)), 250, "rejected").await.map_err(own)?;
         cmd(s, "DATA", 354, "rejected").await.map_err(own)?;
         let data = message(cfg, m);
-        cmd(s, &format!("{data}\r\n."), 250, "rejected").await.map_err(own)?;
+        cmd_wait(s, &format!("{data}\r\n."), 250, "rejected", SENT_TIMEOUT).await.map_err(own)?;
     }
     let _ = cmd(s, "QUIT", 221, "connect").await;
     Ok(())
 }
 
-/// An RFC 2047 word when it isn't plain ASCII.
+/// RFC 2047 words when it isn't plain ASCII: each whole characters and at most 75 long, folded.
 fn word(s: &str) -> String {
     if s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         return s.to_owned();
     }
-    format!("=?UTF-8?B?{}?=", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s.as_bytes()))
+    let mut parts = vec![String::new()];
+    for c in s.chars() {
+        if parts.last().is_some_and(|p| p.len() + c.len_utf8() > 39) { // (so "Subject: " and the first word fit in 76)
+            parts.push(String::new());
+        }
+        parts.last_mut().unwrap().push(c);
+    }
+    parts.iter().map(|p| format!("=?UTF-8?B?{}?=", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, p.as_bytes())))
+        .collect::<Vec<_>>().join("\r\n ")
+}
+
+/// A display name before its address: ASCII as a quoted string (a comma or a dot in it is no separator then).
+fn phrase(name: &str) -> String {
+    let w = word(name);
+    if w == name { format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")) } else { w }
 }
 
 fn mailbox(s: &str) -> String {
     match s.rfind('<') {
-        Some(i) if i > 0 => format!("{} <{}>", word(s[..i].trim().trim_matches('"')), addr(s)),
+        Some(i) if i > 0 => format!("{} <{}>", phrase(s[..i].trim().trim_matches('"')), addr(s)),
         _ => format!("<{}>", addr(s)),
     }
 }
@@ -225,7 +261,7 @@ pub fn message(cfg: &Value, m: &Msg) -> String {
     let domain = addr(from).rsplit('@').next().unwrap_or("pluck");
     let mut h = format!("From: {}\r\nTo: <{}>\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: <{}@{domain}>\r\nMIME-Version: 1.0\r\n\
         Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\nAuto-Submitted: auto-generated\r\n",
-        mailbox(from), addr(&m.to), word(&m.subject), rfc2822(now_secs()), uuid());
+        mailbox(from), addr(&m.to), word(&m.subject), rfc2822(now_secs()), m.id);
     if let Some(r) = cfg["replyTo"].as_str().filter(|r| valid_email(addr(r))) {
         h.push_str(&format!("Reply-To: {}\r\n", mailbox(r)));
     }
@@ -426,6 +462,9 @@ impl Mail {
                 continue;
             }
             let at = |f: fn(std::slice::Iter<'_, Value>) -> Option<i64>| f(items.iter()).unwrap_or(now);
+            if items.iter().any(|q| q["retry"].as_i64().is_some_and(|t| t > now)) {
+                continue; // its server refused it a while ago (`later`)
+            }
             let ready = items.iter().any(|q| q["event"] == "confirm") || match row["mode"].as_str() {
                 Some("daily") => self.daily_due(at(|i| i.filter_map(|q| q["at"].as_i64()).min())) <= now,
                 _ => at(|i| i.filter_map(|q| q["at"].as_i64()).max()) + QUIET_SECS <= now,
@@ -456,6 +495,22 @@ impl Mail {
         }
         self.queue.retain(|q| !q["id"].as_str().is_some_and(|id| ids.iter().any(|x| x == id)));
         self.save_queue();
+    }
+
+    /// This batch's server refused it for now: only this one waits (1 minute, doubling to an hour), and what it keeps
+    /// refusing for three days goes. Kept in the queue file, so a restart doesn't start over. The number dropped.
+    pub fn later(&mut self, ids: &[String], now: i64) -> usize {
+        let mut old = vec![];
+        for q in self.queue.iter_mut().filter(|q| q["id"].as_str().is_some_and(|id| ids.iter().any(|x| x == id))) {
+            let since = q["refused"].as_i64().unwrap_or(now);
+            q["refused"] = json!(since);
+            q["retry"] = json!(now + (now - since).clamp(60, 3600));
+            if now - since > GIVE_UP_SECS {
+                old.push(q["id"].as_str().unwrap_or("").to_owned());
+            }
+        }
+        if old.is_empty() { self.save_queue(); } else { self.done(&old) }
+        old.len()
     }
 
     pub fn count_sent(&mut self, n: u64) {
@@ -609,8 +664,8 @@ pub mod tests {
     #[tokio::test]
     async fn a_multibyte_reply_is_an_error_not_a_panic() {
         let mut r = BufReader::new("12é hi\r\n".as_bytes());
-        assert_eq!(reply(&mut r).await.unwrap_err().code, "connect");
-        assert_eq!(reply(&mut BufReader::new("250 ok\r\n".as_bytes())).await.unwrap().0, 250);
+        assert_eq!(reply(&mut r, TIMEOUT).await.unwrap_err().code, "connect");
+        assert_eq!(reply(&mut BufReader::new("250 ok\r\n".as_bytes()), TIMEOUT).await.unwrap().0, 250);
     }
 
     #[test]
@@ -632,10 +687,53 @@ pub mod tests {
         let long = "x".repeat(200);
         assert!(qp(&long).split("\r\n").all(|l| l.len() <= 76));
         let m = message(&json!({"from": "Studio <studio@example.com>"}), &Msg { to: "c@example.com".into(), subject: "Ünïcode".into(),
-            body: "first\n.dot line\nlast".into(), unsubscribe: true });
+            body: "first\n.dot line\nlast".into(), unsubscribe: true, id: uuid() });
         assert!(m.contains("\r\n..dot line\r\n"), "{m}");
         assert!(m.contains("Subject: =?UTF-8?B?"));
         assert!(m.contains("List-Unsubscribe: <mailto:studio@example.com?subject=unsubscribe>"));
+    }
+
+    #[test]
+    fn headers_names_words_and_capabilities() {
+        assert_eq!(mailbox("Acme, Inc. \\ \"Studio <s@example.com>"), "\"Acme, Inc. \\\\ \\\"Studio\" <s@example.com>");
+        assert_eq!(mailbox("\"Studio\" <s@example.com>"), "\"Studio\" <s@example.com>");
+        assert!(mailbox("Café <s@example.com>").starts_with("=?UTF-8?B?"));
+        let long = "é€😀".repeat(30);
+        let w = word(&long);
+        assert!(w.split("\r\n ").count() > 1 && w.split("\r\n ").all(|x| x.len() <= 75), "{w}");
+        let back: String = w.split("\r\n ").map(|x| {
+            let b = x.strip_prefix("=?UTF-8?B?").and_then(|x| x.strip_suffix("?=")).unwrap();
+            String::from_utf8(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b).unwrap()).expect("whole characters")
+        }).collect();
+        assert_eq!(back, long);
+        let caps = "250-auth.example.com hello\r\n250-SIZE 1\r\n250-AUTH LOGIN PLAIN-CLIENTTOKEN\r\n250 X-NOSTARTTLS\r\n";
+        assert_eq!((cap(caps, "AUTH"), cap(caps, "starttls")), (Some("AUTH LOGIN PLAIN-CLIENTTOKEN"), None));
+        assert!(no_such_address("550 5.1.1 x") && no_such_address("550-5.2.1 off\r\n550 5.2.1 x"));
+        assert!(!no_such_address("550 no such user") && !no_such_address("450 4.2.1 later") && !no_such_address("554 5.7.1 policy"));
+        let m = |id: &str| message(&json!({"from": "s@example.com"}), &Msg { to: "c@example.com".into(), subject: "s".into(), body: "b".into(), unsubscribe: false, id: id.into() });
+        assert!(m("X1").contains("Message-ID: <X1@example.com>\r\n"));
+    }
+
+    #[test]
+    fn a_refused_batch_waits_alone_and_goes_after_three_days() {
+        let dir = std::env::temp_dir().join(format!("pluck-mail-{}", uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut m = Mail::load(&dir);
+        m.subs = vec![Mail::new_row("client"), Mail::new_row("client")];
+        let (a, b) = (m.subs[0]["id"].clone(), m.subs[1]["id"].clone());
+        let t = 1_795_132_800;
+        m.push(vec![json!({"id": "1", "to": a, "event": "comment", "at": t}), json!({"id": "2", "to": b, "event": "comment", "at": t})]);
+        let now = t + 700;
+        assert_eq!(m.later(&["1".into()], now), 0);
+        let due = m.due(now + 1);
+        assert_eq!((due.len(), due[0].1[0]["id"].clone()), (1, json!("2")), "the other one still goes");
+        assert_eq!(m.due(now + 60).len(), 2);
+        assert_eq!(m.later(&["1".into()], now + 600), 0);
+        let subs = m.subs.clone();
+        let mut m = Mail::load(&dir);
+        m.subs = subs;
+        assert_eq!((m.due(now + 1100).len(), m.due(now + 1200).len()), (1, 2), "the wait survives a restart and grows");
+        assert_eq!((m.later(&["1".into()], now + 4 * 86_400), m.queue.len()), (1, 1), "given up after three days");
     }
 
     #[test]
@@ -732,6 +830,8 @@ pub mod tests {
                         if l == accept { "235 ok\r\n" } else { "535 5.7.8 bad credentials\r\n" }
                     } else if l.starts_with("RCPT TO:<bounce@") {
                         "550 5.1.1 no such user\r\n"
+                    } else if l.starts_with("RCPT TO:<blocked@") {
+                        "550 5.7.1 blocked, see our policy\r\n"
                     } else if l.starts_with("RCPT TO:<busy@") {
                         "451 4.3.0 try again later\r\n"
                     } else if l == "DATA" {
@@ -769,7 +869,7 @@ pub mod tests {
     async fn smtp_starttls_auth_and_a_dot_stuffed_body() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (port, roots, rx) = fake_smtp(false, PLAIN).await;
-        let msg = Msg { to: "client@example.com".into(), subject: "Hi".into(), body: "one\n.two".into(), unsubscribe: true };
+        let msg = Msg { to: "client@example.com".into(), subject: "Hi".into(), body: "one\n.two".into(), unsubscribe: true, id: uuid() };
         send(&cfg(port, "starttls"), "secret", &[msg], Some(roots)).await.unwrap();
         let got = rx.await.unwrap();
         let i = got.iter().position(|l| l == "STARTTLS").unwrap();
@@ -783,17 +883,19 @@ pub mod tests {
     async fn smtp_implicit_tls_and_a_535_is_auth() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (port, roots, _rx) = fake_smtp(true, PLAIN).await;
-        let msg = || Msg { to: "c@example.com".into(), subject: "s".into(), body: "b".into(), unsubscribe: false };
+        let msg = || Msg { to: "c@example.com".into(), subject: "s".into(), body: "b".into(), unsubscribe: false, id: uuid() };
         send(&cfg(port, "tls"), "secret", &[msg()], Some(roots)).await.unwrap();
         let (port, roots, _rx) = fake_smtp(true, PLAIN).await;
         assert_eq!(send(&cfg(port, "tls"), "wrong", &[msg()], Some(roots)).await.unwrap_err().code, "auth");
         let (port, _, _rx) = fake_smtp(true, PLAIN).await;
         assert_eq!(send(&cfg(port, "tls"), "secret", &[msg()], None).await.unwrap_err().code, "tls", "an untrusted certificate");
-        let to = |a: &str| Msg { to: a.into(), subject: "s".into(), body: "b".into(), unsubscribe: false };
+        let to = |a: &str| Msg { to: a.into(), subject: "s".into(), body: "b".into(), unsubscribe: false, id: uuid() };
         let (port, roots, _rx) = fake_smtp(true, PLAIN).await;
         assert_eq!(send(&cfg(port, "tls"), "secret", &[to("bounce@example.com")], Some(roots)).await.unwrap_err().code, "rejected", "a 550 on RCPT");
         let (port, roots, _rx) = fake_smtp(true, PLAIN).await;
-        assert_eq!(send(&cfg(port, "tls"), "secret", &[to("busy@example.com")], Some(roots)).await.unwrap_err().code, "busy", "a 451 is the server's");
+        assert_eq!(send(&cfg(port, "tls"), "secret", &[to("busy@example.com")], Some(roots)).await.unwrap_err().code, "busy", "a 451 passes");
+        let (port, roots, _rx) = fake_smtp(true, PLAIN).await;
+        assert_eq!(send(&cfg(port, "tls"), "secret", &[to("blocked@example.com")], Some(roots)).await.unwrap_err().code, "busy", "a policy or a quota isn't the address");
         let free = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
         assert_eq!(send(&cfg(free, "tls"), "secret", &[msg()], None).await.unwrap_err().code, "connect");
     }
