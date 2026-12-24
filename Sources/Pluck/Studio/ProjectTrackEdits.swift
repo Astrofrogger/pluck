@@ -87,18 +87,26 @@ extension ProjectModel {
         }
     }
 
-    /// Its sound back in the clip (the linked sound on the audio track goes).
+    /// Its sound back in the clip (its sound on the audio track goes, moved away from it or not).
     func attachAudio(_ ids: Set<UUID>) {
         change { project in
-            for position in project.clips.indices where ids.contains(project.clips[position].id) {
-                guard let link = project.clips[position].link else { continue }
+            // Only its sound: pictures placed on top ride on the same link.
+            let sounds = (project.tracks ?? []).filter { $0.kind == .audio }.flatMap(\.items)
+            let own = sounds.filter { sound in Self.clips(of: sound, in: project).contains { ids.contains(project.clips[$0].id) } }
+            for position in project.clips.indices where ids.contains(project.clips[position].id) && project.clips[position].freeze == nil {
                 project.clips[position].ownAudio = nil
-                // Only its sound: pictures placed on top ride on the same link.
-                for track in (project.tracks ?? []).indices where project.tracks![track].kind == .audio {
-                    project.tracks![track].items.removeAll { $0.link == link }
-                }
             }
-            project.tracks?.removeAll { $0.items.isEmpty }
+            Self.takeItems(Set(own.map(\.id)), from: &project)
+        }
+    }
+
+    /// The clips a sound was taken off: the linked one, or (moved by itself, it isn't linked any more) those without
+    /// their sound that show the same part of the same file.
+    private static func clips(of sound: ProjectClip, in project: Project) -> [Int] {
+        project.clips.indices.filter { index in
+            let clip = project.clips[index]
+            if let link = sound.link { return clip.link == link }
+            return clip.ownAudio == false && clip.freeze == nil && clip.path == sound.path && clip.start < sound.end && clip.end > sound.start
         }
     }
 
@@ -124,6 +132,14 @@ extension ProjectModel {
         }
         project.tracks!.removeAll { $0.items.isEmpty }
         if project.tracks!.isEmpty { project.tracks = nil }
+    }
+
+    /// A picture track shown or not, a sound track heard or not.
+    func toggleTrack(_ id: UUID) {
+        guard let index = project.tracks?.firstIndex(where: { $0.id == id }) else { return }
+        change { project in
+            if project.tracks![index].kind == .video { project.tracks![index].hidden.toggle() } else { project.tracks![index].muted.toggle() }
+        }
     }
 
     func trackItem(_ id: UUID) -> (track: Int, item: Int)? {
@@ -174,9 +190,12 @@ extension ProjectModel {
         for t in (project.tracks ?? []).indices {
             let gone = project.tracks![t].items.filter { ids.contains($0.id) }
             project.tracks![t].items.removeAll { ids.contains($0.id) }
-            // A detached sound taken out: the clip plays its own again.
+            // A detached sound taken out: the clip plays its own again (unless another piece of it is still there).
             for item in gone where project.tracks![t].kind == .audio {
-                if let link = item.link, let index = project.clips.firstIndex(where: { $0.link == link }) { project.clips[index].ownAudio = nil }
+                let left = project.tracks!.filter { $0.kind == .audio }.flatMap(\.items).filter { !ids.contains($0.id) }
+                for index in clips(of: item, in: project) where project.clips[index].freeze == nil && !left.contains(where: { clips(of: $0, in: project).contains(index) }) {
+                    project.clips[index].ownAudio = nil
+                }
             }
         }
         project.tracks?.removeAll { $0.items.isEmpty }
@@ -317,7 +336,7 @@ extension ProjectModel {
     func saveFrame(to file: URL? = nil) {
         player.pause()
         guard let item = player.currentItem else { return }
-        let at = CMTime(seconds: time, preferredTimescale: 600)
+        let at = Self.cmTime(time)
         let source = fileTime(at: time)
         let base = source.map { URL(fileURLWithPath: $0.path).deletingPathExtension().lastPathComponent } ?? project.name
         let folder = source.map { URL(fileURLWithPath: $0.path).deletingLastPathComponent() }

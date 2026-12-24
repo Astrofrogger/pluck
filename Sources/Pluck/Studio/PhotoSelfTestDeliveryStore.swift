@@ -42,6 +42,8 @@ extension PhotoSelfTest {
               && back?.report?.facts.first?.1 == "h264" && back?.report?.size.width == 1080 && back?.report?.fileKey == "k")
         check("queue: the one shown", second.current == back?.id)
 
+        await deliverAuditStoreTest()
+
         guard let manager = AppDelegate.shared?.manager, let ffmpeg = manager.tool("ffmpeg") else { return check("delivery store: ffmpeg", false, "no ffmpeg") }
         let square = folder.appendingPathComponent("square.mov")
         _ = await DeliveryCheck.output(ffmpeg, ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x640:r=25:d=2", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2",
@@ -57,6 +59,13 @@ extension PhotoSelfTest {
         store.setSpec(social, for: store.items[1].id, manager: manager)
         await store.running?.value
         check("per file: changing a spec checks it again", wrongShape(store.items.last) == false)
+        // Taken out of the queue while the first is checked: gone, and the check goes on to its end.
+        let gone2 = store.items[1].id
+        store.check(all: true, manager: manager)
+        store.remove(gone2)
+        await store.running?.value
+        check("queue: a file can be taken out", store.items.count == 1 && store.items[0].id != gone2 && store.items[0].report != nil && FileManager.default.fileExists(atPath: square.path))
+        store.items.append(.init(file: square, specID: social, report: store.items[0].report))
         // The spec changes while the file is being checked: the finished result is not kept, it's checked again for the new one.
         let busy = DeliveryCheckStore(url: nil)
         busy.items = [.init(file: square)]

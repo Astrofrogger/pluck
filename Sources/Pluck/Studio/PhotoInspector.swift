@@ -281,7 +281,8 @@ struct PhotoInspector: View {
                 .padding(.horizontal, 8)
             }
             if let shown { PhotoDetails(path: shown) }
-            PhotoMetaSection(paths: paths, record: record)
+            // (New for each selection: what's typed for these photos never lands on the next ones.)
+            PhotoMetaSection(paths: paths, record: record).id(paths)
             if let shown { PhotoTagsSection(path: shown) }
             SidebarSection(title: Text("Settings")) {
                 HStack(spacing: 8) {
@@ -296,7 +297,7 @@ struct PhotoInspector: View {
                     .disabled(PhotoPasteboard.copied == nil)
                     .help("Give the selected photos the copied adjustments and film (or choose which)")
                     Spacer()
-                    Button("Reset", role: .destructive) { change { $0.adjust = PhotoAdjustments(); $0.filmOn = false; $0.film = FilmSettings() } }
+                    Button("Reset", role: .destructive) { change { $0.adjust = PhotoAdjustments(); $0.filmOn = false; $0.film = FilmSettings(); $0.denoise = 0 } }
                 }
                 .controlSize(.small)
                 .padding(.horizontal, 8)
@@ -613,6 +614,7 @@ struct PhotoInspector: View {
     private func autoTone() {
         let targets = editTargets
         Task {
+            var all: [(path: String, found: PhotoAdjustments)] = []
             for path in targets {
                 let record = catalog.record(path)
                 let found: PhotoAdjustments
@@ -627,14 +629,20 @@ struct PhotoInspector: View {
                     guard let picture = await PhotoRender.quick(path, record: plain, maxSize: 512) else { continue }
                     found = PhotoEngine.auto(picture)
                 }
-                catalog.update([path]) { record in
-                    record.adjust.exposure = found.exposure
-                    record.adjust.highlights = found.highlights
-                    record.adjust.shadows = found.shadows
-                    record.adjust.whites = found.whites
-                    record.adjust.blacks = found.blacks
-                    record.adjust.vibrance = found.vibrance
-                    record.edited = .now
+                all.append((path, found))
+            }
+            // (All together: one step to undo.)
+            catalog.group {
+                for (path, found) in all {
+                    catalog.update([path]) { record in
+                        record.adjust.exposure = found.exposure
+                        record.adjust.highlights = found.highlights
+                        record.adjust.shadows = found.shadows
+                        record.adjust.whites = found.whites
+                        record.adjust.blacks = found.blacks
+                        record.adjust.vibrance = found.vibrance
+                        record.edited = .now
+                    }
                 }
             }
         }
@@ -770,13 +778,10 @@ struct PhotoInspector: View {
             .onAppear { if ScreenshotMode.scene == "photo", UserDefaults.standard.bool(forKey: "PluckScreenshotLooks") { showingLooks = true } }
             .popover(isPresented: $showingLooks, arrowEdge: .leading) {
                 if let shown {
-                    PhotoLooks(path: shown, record: record) { look, lightroom in
-                        if let lightroom {
-                            var raws = editTargets.map(PhotoRender.isRaw).makeIterator()
-                            change { $0.adjust = LightroomPresets.adjustments(lightroom, base: $0.adjust.current(isRaw: raws.next() ?? false)).0 }
-                        } else {
-                            change { $0.adjust = look.adjust; $0.filmOn = look.filmOn; $0.film = look.film }
-                        }
+                    PhotoLooks(path: shown, record: record) { set in
+                        // (Each photo's own: change reaches editTargets in this order.)
+                        var raws = editTargets.map(PhotoRender.isRaw).makeIterator()
+                        change { set(&$0, raws.next() ?? false) }
                     } save: {
                         showingLooks = false
                         presetName = ""
@@ -1570,7 +1575,12 @@ private struct PhotoExportPanel: View {
                 }
                 if running {
                     ProgressView(value: Double(done), total: Double(max(total, 1))).controlSize(.small)
-                    Text("\(done) of \(total)").font(Design.Studio.hint).foregroundStyle(.secondary)
+                    HStack {
+                        Text("\(done) of \(total)").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Stop") { editing.exportTask?.cancel() }.buttonStyle(.link)
+                    }
+                    .font(Design.Studio.hint)
                 } else if let problem = editing.exportProblem {
                     Text(problem).font(Design.Studio.hint).foregroundStyle(.orange)
                 } else if let lastFolder = editing.exportFolder {
@@ -1710,26 +1720,32 @@ private struct PhotoExportPanel: View {
         let records = Dictionary(uniqueKeysWithValues: targets.map { ($0, catalog.record($0)) })
         // Several at a time, each on its own film engine process (previews keep the first one).
         let lanes = min(FilmEngine.exportWorkers, jobs.count)
-        Task {
+        editing.exportTask = Task {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            await withTaskGroup(of: (lane: Int, failure: String?).self) { group in
+            var failures: [(path: String, why: String)] = []
+            await withTaskGroup(of: (lane: Int, path: String, failure: String?).self) { group in
                 var queue = jobs[...]
                 func next(_ lane: Int) {
-                    guard let job = queue.popFirst() else { return }
+                    guard !Task.isCancelled, let job = queue.popFirst() else { return }
                     group.addTask {
                         do {
                             _ = try await PhotoRender.export(job.path, record: records[job.path] ?? PhotoRecord(), to: folder, settings: job.settings,
                                                              number: job.number, worker: lane + 1, proof: proof)
-                            return (lane, nil)
+                            return (lane, job.path, nil)
                         } catch {
-                            return (lane, error.localizedDescription)
+                            return (lane, job.path, error.localizedDescription)
                         }
                     }
                 }
                 for lane in 0..<lanes { next(lane) }
                 // A finished photo's process takes the next one.
                 for await result in group {
-                    if let failure = result.failure { editing.exportProblem = failure }
+                    // (Stopped: the ones cut short aren't failures.)
+                    if Task.isCancelled { continue }
+                    if let failure = result.failure {
+                        failures.append((result.path, failure))
+                        editing.exportProblem = PhotoEditing.exportFailure(failures)
+                    }
                     editing.exportDone += 1
                     next(result.lane)
                 }
@@ -1738,6 +1754,8 @@ private struct PhotoExportPanel: View {
             // The film's in-between images for these sizes aren't needed any more.
             FilmHalation.purge()
             editing.exportFolder = folder
+            editing.exportTask = nil
+            if Task.isCancelled { return }
             AppDelegate.shared?.manager.notify(
                 title: editing.exportProblem == nil ? String(localized: "Photos exported") : String(localized: "Photos exported, with problems"),
                 body: editing.exportProblem ?? String(AttributedString(localized: "^[\(jobs.count) file](inflect: true) in \(folder.lastPathComponent)").characters),

@@ -496,6 +496,10 @@ struct SocialCutdownsView: View {
         // The same edit again (coming back to the page): keep what's there.
         if url == source, analysis != nil || task != nil { return }
         task?.cancel()
+        // (The stopped one leaves these alone.)
+        task = nil
+        status = nil
+        share = nil
         source = url
         analysis = nil
         plans = [:]
@@ -561,11 +565,11 @@ struct SocialCutdownsView: View {
     private func sendToResolve() {
         guard let analysis else { return }
         let formats = chosen, plans = plans
-        let out = folder ?? analysis.file.deletingLastPathComponent()
+        let out = folder ?? analysis.file.deletingLastPathComponent(), ffprobe = studio.toolPath("ffprobe")
         task = Task {
             status = String(localized: "Building the timeline in DaVinci Resolve…")
             do {
-                let names = try await SocialCutdowns.sendToResolve(analysis, plans: plans, formats: formats, folder: out)
+                let names = try await SocialCutdowns.sendToResolve(analysis, plans: plans, formats: formats, folder: out, ffprobe: ffprobe)
                 if names.isEmpty { problem = String(localized: "DaVinci Resolve couldn’t import the file.") }
             } catch {
                 problem = error.localizedDescription
@@ -630,6 +634,7 @@ struct SocialCutdownsView: View {
     private func render() {
         guard let analysis else { return }
         guard let ffmpeg = studio.toolPath("ffmpeg") else { problem = Converting.Failure.noFFmpeg.localizedDescription; return }
+        let ffprobe = studio.toolPath("ffprobe")
         let formats = chosen, brand = brand, edits = edits, replace = replaceLogo, proRes = proRes
         let out = folder ?? analysis.file.deletingLastPathComponent()
         let look = SocialCutdowns.branded(design, brand)
@@ -637,7 +642,11 @@ struct SocialCutdownsView: View {
         task = Task {
             var lines: [Transcript.Cue]?
             if captionsOn, LocalAI.canTranscribe {
-                if let cues {
+                if let id = session.transcriptID, let transcript = TranscriptStore.load(id), transcript.filePath == analysis.file.path {
+                    // As it is now: words may have been corrected in the Editor.
+                    lines = transcript.cues()
+                    cues = lines
+                } else if let cues {
                     lines = cues
                 } else if #available(macOS 26, *), let item = fileItem() {
                     status = String(localized: "Transcribing…")
@@ -651,6 +660,8 @@ struct SocialCutdownsView: View {
                     } catch {
                         // Asked for captions: nothing is rendered without them.
                         problem = error.localizedDescription
+                        item.aiStatus = nil
+                        item.aiProgress = nil
                         status = nil
                         task = nil
                         return
@@ -666,7 +677,7 @@ struct SocialCutdownsView: View {
                                                 plans: SocialCutdowns.plan(analysis, format: format, edits: edits, ignoreLogo: logo != nil),
                                                 cues: lines, design: look, logo: logo, folder: out, proRes: proRes)
                 queue.add("\(name) · \(format.tag.replacingOccurrences(of: "x", with: ":"))") { progress in
-                    try await SocialCutdowns.render(analysis, job, ffmpeg: ffmpeg, progress: progress)
+                    try await SocialCutdowns.render(analysis, job, ffmpeg: ffmpeg, ffprobe: ffprobe, progress: progress)
                 }
             }
             task = nil

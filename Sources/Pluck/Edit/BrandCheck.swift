@@ -87,7 +87,11 @@ enum BrandCheck {
 
     static func run(file: URL, profile: BrandProfile, duration: Double,
                     progress: @escaping @Sendable (Double) -> Void) async -> [DeliveryCheck.Issue] {
-        guard let video = await Video(file, duration: duration), video.duration > 0, let first = await video.frame(0) else { return [] }
+        guard let video = await Video(file, duration: duration), video.duration > 0, let first = await video.frame(0) else {
+            // (Said, not passed over: a file that can't be read would look as if it follows the brand.)
+            return Task.isCancelled ? [] : [.init(severity: .warning, title: String(localized: "Brand rules not checked"),
+                                                  detail: String(localized: "Pluck can’t read the pictures in this file."))]
+        }
         let size = CGSize(width: first.width, height: first.height)
         var issues: [DeliveryCheck.Issue] = []
         var events: [Event] = []
@@ -110,8 +114,10 @@ enum BrandCheck {
         let texts = !profile.requiredTexts.isEmpty || !profile.forbiddenTexts.isEmpty || profile.clearSpace.amount > 0
         let palette = profile.checkPalette ? profile.palette.compactMap { $0.hex.flatMap(BrandProfile.rgb(hex:)) } : []
         let last = video.frameCount - 1
-        let endStart = profile.timing.mode == .endCard ? max(Int(((video.duration - profile.timing.endCard) * video.fps).rounded(.up)), 0) : last
-        let frames = (0...last).filter { $0 % sampleEvery == 0 || $0 >= endStart || $0 == last }
+        // (Texts can be asked for in the end card whatever the logo's rule is.)
+        let needsEnd = profile.timing.mode == .endCard || profile.requiredTexts.contains { $0.when == .endCard }
+        let endStart = needsEnd ? min(max(Int(((video.duration - profile.timing.endCard) * video.fps).rounded(.up)), 0), last) : last
+        let frames = (0...last).filter { $0 % sampleEvery == 0 || ($0 >= endStart && profile.timing.mode == .endCard) || $0 == last }
         let inEndCard = { (n: Int) in n >= endStart && profile.timing.mode == .endCard }
         var read: [(index: Int, time: Double, endCard: Bool, words: [Words])] = []
         var paletteSeen: [SIMD3<Double>] = []
@@ -123,7 +129,7 @@ enum BrandCheck {
             let time = Double(n) / video.fps
             let reading = texts && (n % sampleEvery == 0 || n == last)
             let words = reading ? Self.words(in: image) : []
-            if reading { read.append((read.count, time, inEndCard(n), words)) }
+            if reading { read.append((read.count, time, needsEnd && n >= endStart, words)) }
 
             if let rule {
                 let match = BrandLogoLocator.locate(rule.logo, in: frame, expected: rule.expected)
@@ -262,6 +268,7 @@ enum BrandCheck {
             let needle = " " + normalised(required.text) + " "
             guard needle.count > 2, !read.isEmpty else { continue }
             let pool = required.when == .endCard ? read.filter(\.endCard) : read
+            guard !pool.isEmpty else { continue }
             let missing = pool.filter { !text($0.words, area: required.area).contains(needle) }
             let title = String(localized: "Required text missing")
             switch required.when {

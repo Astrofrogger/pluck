@@ -33,6 +33,23 @@ enum ConvertSelfTest {
             let ok = names.count == 2 && Set(names).count == 2 && pair.allSatisfy { $0.state == .finished }
             lines.append("concurrent\t\(ok ? "PASS" : "FAIL")\t\(names.joined(separator: " | "))")
         }
+        // A part of an HEVC film to MP4 (its picture is made again as H.264).
+        if let ffmpeg = manager.tool("ffmpeg") {
+            let film = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-hevc-\(UUID().uuidString).mov")
+            defer { try? FileManager.default.removeItem(at: film) }
+            await Task.detached {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: ffmpeg)
+                process.arguments = ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=4", "-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1", film.path]
+                try? process.run()
+                process.waitUntilExit()
+            }.value
+            manager.convert([film], preset: .mp4, clip: ClipRange(start: 1, end: 3))
+            if let item = manager.items.first {
+                for _ in 0..<480 where ![.finished, .failed, .cancelled].contains(item.state) { try? await Task.sleep(for: .milliseconds(250)) }
+                lines.append("\(item.state == .finished ? "PASS" : "FAIL") part of an HEVC film to MP4: \(item.state) \(item.errorMessage ?? "")")
+            }
+        }
         for file in files {
             for (preset, percent) in presets {
                 manager.convert([file], preset: preset, percent: percent)

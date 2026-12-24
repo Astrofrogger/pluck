@@ -393,7 +393,7 @@ struct PhotoMaskHandles: View {
     let frame: CGRect
     @State private var editing = PhotoEditing.shared
     @State private var catalog = PhotoCatalog.shared
-    @State private var start: (a: CGPoint, b: CGPoint)?
+    @State private var start: (a: CGPoint, b: CGPoint, radius: CGSize)?
     @State private var painting = false
     @State private var hover: CGPoint?
 
@@ -466,10 +466,10 @@ struct PhotoMaskHandles: View {
             .frame(width: rx * 2 * (1 - part.feather), height: ry * 2 * (1 - part.feather)).position(c).allowsHitTesting(false)
         handle(at: c) { t in setPart(part, in: mask) { $0.a = moveBy(start?.a ?? part.a, t) } }
         handle(at: CGPoint(x: c.x + rx, y: c.y), small: true) { t in
-            setPart(part, in: mask) { $0.radius.width = max(0.01, part.radius.width + t.width / max(frame.width, 1)) }
+            setPart(part, in: mask) { $0.radius.width = max(0.01, (start?.radius ?? part.radius).width + t.width / max(frame.width, 1)) }
         }
         handle(at: CGPoint(x: c.x, y: c.y - ry), small: true) { t in
-            setPart(part, in: mask) { $0.radius.height = max(0.01, part.radius.height - t.height / max(frame.height, 1)) }
+            setPart(part, in: mask) { $0.radius.height = max(0.01, (start?.radius ?? part.radius).height - t.height / max(frame.height, 1)) }
         }
     }
 
@@ -494,7 +494,7 @@ struct PhotoMaskHandles: View {
                     let at = share(value.location)
                     setPart(part, in: mask) { part in
                         if !painting {
-                            part.strokes.append(BrushStroke(points: [at], size: editing.brushSize, softness: editing.brushSoftness, erase: editing.brushErase))
+                            part.strokes.append(BrushStroke(points: [at], size: editing.brushSize, softness: editing.brushSoftness, erase: editing.brushErase, ownEdge: true))
                         } else if !part.strokes.isEmpty {
                             part.strokes[part.strokes.count - 1].points.append(at)
                         }
@@ -527,7 +527,7 @@ struct PhotoMaskHandles: View {
                     }
                 }
             }
-            .onHover { inside in if inside { NSCursor.crosshair.push() } else { NSCursor.pop() } }
+            .crosshairWhileInside()
     }
 
     // MARK: - Object
@@ -578,7 +578,7 @@ struct PhotoMaskHandles: View {
             .position(p)
             .gesture(DragGesture(minimumDistance: 1)
                 .onChanged { value in
-                    if start == nil, let part { start = (part.a, part.b) }
+                    if start == nil, let part { start = (part.a, part.b, part.radius) }
                     move(value.translation)
                 }
                 .onEnded { _ in start = nil })

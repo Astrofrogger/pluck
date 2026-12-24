@@ -9,6 +9,10 @@ extension PhotoSelfTest {
         try? await Task.sleep(for: .seconds(1))
         check("tether: looking for cameras starts", tether.note == nil || tether.cameras.isEmpty, tether.note ?? "")
         tether.stop()
+        // A card's shot is told by its name, date and size: a camera numbering from 0001 again makes another photo.
+        let day = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        check("tether: the same name on another day is another shot", PhotoTether.cardKey("IMG_0001.CR3", day, 100) == PhotoTether.cardKey("IMG_0001.CR3", day, 100)
+              && PhotoTether.cardKey("IMG_0001.CR3", day, 100) != PhotoTether.cardKey("IMG_0001.CR3", day.addingTimeInterval(86400), 100))
         let folder = URL(fileURLWithPath: photos).deletingLastPathComponent().appendingPathComponent("tether-test", isDirectory: true)
         try? FileManager.default.removeItem(at: folder)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

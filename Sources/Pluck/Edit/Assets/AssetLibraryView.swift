@@ -51,6 +51,8 @@ struct AssetLibraryView: View {
         }
         .onChange(of: category) { _, _ in kind = nil; selected = nil }
         .task(id: category) {
+            // (Files deleted or put back in Finder since.)
+            store.reload()
             // Sounds are quick to make: the first set comes by itself.
             if category != .graphics, !store.items.contains(where: { $0.category == category && $0.pack == nil }) {
                 await store.makeStarter(category)
@@ -122,6 +124,7 @@ struct AssetLibraryView: View {
                 PlumSpinner()
                 Text(verbatim: making).font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet).lineLimit(1)
                 StudioProgress(share: store.share)
+                Button("Stop") { store.stop() }.buttonStyle(StudioFlatButtonStyle())
             } else {
                 Button("Make More") { Task { await store.make(makeKinds, canvas: canvas, movie: movie) } }
                     .buttonStyle(StudioFlatButtonStyle())

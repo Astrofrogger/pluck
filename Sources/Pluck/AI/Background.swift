@@ -77,6 +77,9 @@ enum Background {
         private(set) var method: Method?
         /// The colour cube that keys out a plain background.
         private var keyCube: Data?
+        /// The main subject's last mask, and for how many frames it has been missing since.
+        private var lastMask: CIImage?
+        private var missing = 0
 
         enum Method: Equatable {
             /// The video is transparent already: its own alpha.
@@ -91,7 +94,7 @@ enum Background {
             self.options = options
             people.qualityLevel = .balanced
             people.outputPixelFormat = kCVPixelFormatType_OneComponent8
-            if options.kind == .image, let url = options.image { picture = CIImage(contentsOf: url) }
+            if options.kind == .image, let url = options.image { picture = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) }
         }
 
         func paint(_ frame: CIImage) throws -> CIImage {
@@ -117,7 +120,12 @@ enum Background {
                 kept = frame.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: CIImage(color: .clear).cropped(to: extent),
                                                                             kCIInputMaskImageKey: mask])
             case .subject:
-                guard let mask = try subjectMask(frame) else { return frame }
+                // Not found in this frame: its last place for a moment, then only the background
+                // (never the untouched frame, which would flash the old background).
+                let found = try subjectMask(frame)
+                missing = found == nil ? missing + 1 : 0
+                if found != nil || missing > 12 { lastMask = found }
+                guard let mask = lastMask else { return background(extent, frame: frame) }
                 kept = frame.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: CIImage(color: .clear).cropped(to: extent),
                                                                             kCIInputMaskImageKey: mask])
             }
@@ -153,7 +161,7 @@ enum Background {
             case .people: return .people
             case .subject: return .subject
             case .plain:
-                guard case .plain(let r, let g, let b, _) = Self.plainColour(border) ?? .plain(r: 0, g: 1, b: 0, everywhere: true) else { return .people }
+                guard case .plain(let r, let g, let b, _) = Self.plainColour(border, share: 0) else { return .people }
                 return .plain(r: r, g: g, b: b, everywhere: true)
             case .automatic:
                 // Transparent around the edges: it has its own alpha (a logo animation in ProRes 4444).
@@ -186,13 +194,14 @@ enum Background {
             return pixels
         }
 
-        /// The edge's colour when nearly all of it is one colour (a plain background), else nil.
-        private static func plainColour(_ border: [Pixel]) -> Method? {
+        /// The edge's colour when nearly all of it (`share`, in percent) is one colour (a plain
+        /// background), else nil.
+        private static func plainColour(_ border: [Pixel], share: Int = 85) -> Method? {
             guard !border.isEmpty else { return nil }
             func median(_ values: [Float]) -> Float { values.sorted()[values.count / 2] }
             let r = median(border.map(\.r)), g = median(border.map(\.g)), b = median(border.map(\.b))
             let close = border.filter { abs($0.r - r) + abs($0.g - g) + abs($0.b - b) < 0.12 }.count
-            return close > border.count * 85 / 100 ? .plain(r: r, g: g, b: b, everywhere: false) : nil
+            return close >= border.count * share / 100 ? .plain(r: r, g: g, b: b, everywhere: false) : nil
         }
 
         // MARK: Masks
@@ -337,8 +346,7 @@ extension AIStudio {
                 let output = Converting.outputURL(folder: file.deletingLastPathComponent().path,
                                                   name: file.deletingPathExtension().lastPathComponent + String(localized: " (new background)"),
                                                   fileExtension: transparent || file.pathExtension.lowercased() == "mov" ? "mov" : "mp4")
-                var args = ["-y", "-v", "error", "-i", picture.path, "-i", file.path, "-map", "0:v", "-map", "1:a?",
-                            "-c:v", "copy", "-shortest"]
+                var args = FrameRewriter.combining(picture, with: file) + ["-c:v", "copy"]
                 args += await FrameRewriter.keepingSource(file, input: 1, ffprobe: toolPath("ffprobe"))
                 args += transparent ? ["-c:a", "pcm_s16le"] : ["-c:a", "copy", "-tag:v", "hvc1", "-movflags", "+faststart"]
                 try await ffmpeg(args + [output.path], failure: FrameRewriter.Failure.noVideo)

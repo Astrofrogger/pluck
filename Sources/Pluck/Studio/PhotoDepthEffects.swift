@@ -293,7 +293,7 @@ struct FocusPicker: View {
     var body: some View {
         Color.clear
             .contentShape(.rect)
-            .onHover { inside in if inside { NSCursor.crosshair.push() } else { NSCursor.pop() } }
+            .crosshairWhileInside()
             .gesture(SpatialTapGesture().onEnded { tap in pick(at: tap.location) })
     }
 
@@ -335,7 +335,8 @@ struct DepthOverlay: View {
         .allowsHitTesting(false)
         .task(id: "\(path)|\(d.focus)|\(d.range)") {
             let path = self.path, record = self.record, size = PhotoRender.previewSize
-            picture = await Task.detached(priority: .userInitiated) { PhotoDepthEffects.depthPicture(path, record: record, size: size) }.value
+            let made = await Task.detached(priority: .userInitiated) { PhotoDepthEffects.depthPicture(path, record: record, size: size) }.value
+            if !Task.isCancelled { picture = made }
         }
     }
 }

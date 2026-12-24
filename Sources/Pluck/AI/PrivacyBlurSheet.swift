@@ -314,11 +314,11 @@ struct PrivacyBlurSheet: View {
         task = Task {
             do {
                 duration = (try? await AVURLAsset(url: file).load(.duration).seconds) ?? 0
-                let found = try await Task.detached(priority: .userInitiated) {
+                let found = try await AIStudio.offMain {
                     try await PrivacyBlur.analyze(file) { value in
                         Task { @MainActor in progress = value }
                     }
-                }.value
+                }
                 analysis = found
                 // Screenshots: -PluckScreenshotBlurAt <seconds> shows the preview there.
                 if let at = UserDefaults.standard.string(forKey: "PluckScreenshotBlurAt").flatMap(Double.init) { time = at }

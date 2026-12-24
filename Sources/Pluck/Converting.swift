@@ -139,6 +139,29 @@ enum Converting {
         var cleanup: String? { interlaced ? "bwdif=mode=send_frame:deint=interlaced" : nil }
     }
 
+    /// The sound tracks (0: the first) ffmpeg can decode. An iPhone's spatial sound (APAC, a second track) can't be, and
+    /// asking for it fails the whole job. Nil: not known.
+    nonisolated static func soundTracks(_ file: URL, ffprobe: String?) -> [Int]? {
+        guard let ffprobe else { return nil }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: ffprobe)
+        p.arguments = ["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name", "-of", "json", file.path]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let streams = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["streams"] as? [[String: Any]] else { return nil }
+        let silent: Set<String> = ["apple_apac", "apac", "ac4", "mpegh_3d_audio", "none", "unknown"]
+        return streams.indices.filter { !silent.contains(streams[$0]["codec_name"] as? String ?? "none") }
+    }
+
+    /// ffmpeg's -map for every sound track it can decode.
+    nonisolated static func soundMaps(_ file: URL, ffprobe: String?) -> [String] {
+        soundTracks(file, ffprobe: ffprobe).map { $0.flatMap { ["-map", "0:a:\($0)"] } } ?? ["-map", "0:a?"]
+    }
+
     static func probe(_ file: URL, ffprobe: String) async -> MediaInfo? {
         await Task.detached {
             let p = Process()
@@ -263,7 +286,7 @@ enum Converting {
             var args = ["-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0"]
             args += videoFits ? ["-c:v", "copy"] : ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p"]
                 + (info.cleanup.map { ["-vf", $0] } ?? [])
-            if video == "hevc" { args += ["-tag:v", "hvc1"] }   // so QuickTime and iPhone play it
+            if video == "hevc", videoFits { args += ["-tag:v", "hvc1"] }   // so QuickTime and iPhone play it
             args += audioFits ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "192k"]
             args += ["-movflags", "+faststart"]
             return Plan(arguments: args, fileExtension: "mp4",

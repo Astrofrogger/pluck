@@ -13,6 +13,8 @@ enum PhotoClientShare {
         var seen: String?
         /// Its exports in Client Shares (Pluck's own JPEGs): to the Trash when the asset is deleted in Deliver.
         var files: [String]?
+        /// Its review project (nil: shared before this was kept).
+        var project: UUID?
     }
 
     /// How an export of a deleted asset goes (tests: their own).
@@ -51,7 +53,35 @@ enum PhotoClientShare {
     nonisolated static var exports: URL { PhotoCatalog.folder.appendingPathComponent("Client Shares", isDirectory: true) }
 
     /// Photo key → its galleries' assets.
-    static var entries: [String: [Entry]] = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: [Entry]].self, from: $0) } ?? [:]
+    static var entries: [String: [Entry]] = read(file)
+
+    /// The list as it's on disk; one that can't be read is kept aside, not replaced by an empty one.
+    static func read(_ file: URL) -> [String: [Entry]] {
+        if let found = (try? Data(contentsOf: file)).flatMap({ try? JSONDecoder().decode([String: [Entry]].self, from: $0) }) { return found }
+        PhotoSaving.setAside(file, move: true)
+        return [:]
+    }
+
+    /// Files moved through Pluck stay shared.
+    static func relocate(_ moved: (String) -> String?) {
+        let found = entries.keys.compactMap { key in moved(key).map { (key, $0) } }
+        guard !found.isEmpty else { return }
+        for (old, new) in found { entries[new] = entries.removeValue(forKey: old) }
+        save()
+    }
+
+    /// Whether an asset that isn't in the store was really deleted: its project (or, not known, every one) was read. One that
+    /// couldn't be read looks just as empty.
+    private static func wasDeleted(_ entry: Entry, in store: DeliverStore) -> Bool {
+        func reads<T: Decodable>(_ type: T.Type, _ url: URL) -> Bool {
+            (try? Data(contentsOf: url)).flatMap { try? Deliver.decoder.decode(type, from: $0) } != nil
+        }
+        guard reads([Deliver.Project].self, store.root.appendingPathComponent("projects.json")) else { return false }
+        let mine = entry.project.map { [$0] } ?? store.projects.map(\.id)
+        return mine.allSatisfy { id in
+            !store.projects.contains { $0.id == id } || reads(Deliver.ProjectContent.self, store.folder(id).appendingPathComponent("project.json"))
+        }
+    }
 
     static func save() {
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -95,10 +125,10 @@ enum PhotoClientShare {
         // Assets deleted in Deliver (or their project): their exports out of the way, the photo no longer shared there.
         var dropped = false
         for (key, list) in entries {
-            let gone = list.filter { store.find($0.asset) == nil }
+            let gone = list.filter { store.find($0.asset) == nil && wasDeleted($0, in: store) }
             guard !gone.isEmpty else { continue }
             for file in gone.flatMap({ $0.files ?? [] }) where FileManager.default.fileExists(atPath: file) { discard(URL(fileURLWithPath: file)) }
-            let kept = list.filter { store.find($0.asset) != nil }
+            let kept = list.filter { !gone.contains($0) }
             entries[key] = kept.isEmpty ? nil : kept
             dropped = true
         }
@@ -160,15 +190,16 @@ enum PhotoClientShare {
                     shared += 1
                 } else {
                     guard let asset = try store.add([url], to: gallery.project, folder: gallery.folder).first else { continue }
-                    entries[key, default: []].append(Entry(asset: asset.id, seen: state(asset), files: [url.path]))
+                    entries[key, default: []].append(Entry(asset: asset.id, seen: state(asset), files: [url.path], project: gallery.project))
                     shared += 1
                 }
+                // (After each: Pluck quitting halfway doesn't lose which photo is which in the gallery.)
+                save()
             } catch {
                 failure = error
             }
         }
         progress(keys.count)
-        save()
         if let failure, shared == 0 { throw failure }
         var result = gallery
         result.problem = failure?.localizedDescription

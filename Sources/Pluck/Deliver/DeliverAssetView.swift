@@ -206,7 +206,14 @@ struct DeliverAssetView: View {
 
     /// "Approval proof…": the PDF saved where the owner says (made now, or a moment later once the hash is there).
     private func saveProof(_ approval: Deliver.Approval, _ found: Deliver.Asset) {
-        guard let file = try? DeliverProof.file(for: approval, store: store, servedBy: Host.current().localizedName ?? "Mac") else { return }
+        guard let file = try? DeliverProof.file(for: approval, store: store, servedBy: Host.current().localizedName ?? "Mac") else {
+            let alert = NSAlert(), here = found.versions.first { $0.id == approval.version }.map { store.original($0) != nil } == true
+            alert.messageText = String(localized: "The proof isn’t ready")
+            alert.informativeText = here ? String(localized: "Pluck is still checking the approved file. Try again in a moment.")
+                : String(localized: "The approved file isn’t on this Mac.")
+            alert.runModal()
+            return
+        }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = DeliverProof.fileName(approval, asset: found)
         panel.allowedContentTypes = [.pdf]
@@ -257,9 +264,7 @@ struct DeliverAssetView: View {
                 Color.black
                 switch found.kind {
                 case .image:
-                    if let image = NSImage(contentsOf: store.copies(version.id).appendingPathComponent("image.jpg")) ?? store.original(version).flatMap(NSImage.init(contentsOf:)) {
-                        Image(nsImage: image).resizable().scaledToFit()
-                    }
+                    DeliverPicture(name: "image.jpg", asset: found, version: version, side: 0) { EmptyView() }
                     if DeliverCopies.isPreviewOnly(store.original(version)) {
                         VStack(spacing: 6) {
                             Spacer()
@@ -271,9 +276,7 @@ struct DeliverAssetView: View {
                         }.padding(Design.Spacing.window)
                     }
                 case .document:
-                    if let image = NSImage(contentsOf: store.copies(version.id).appendingPathComponent("pages/\(page).jpg")) {
-                        Image(nsImage: image).resizable().scaledToFit()
-                    } else {
+                    DeliverPicture(name: "pages/\(page).jpg", asset: found, version: version, side: 0) {
                         StudioEmptyState(symbol: "doc.richtext", title: "Making the pages")
                     }
                 case .video, .audio:
@@ -665,9 +668,8 @@ final class DeliverPlayback {
     /// Tests: these servers, in this order, instead of the ones paired here.
     static var testHosts: [Deliver.Host]?
 
-    /// The review copy on a server this project is published on (or any paired NAS, or a main's backup): one on the
-    /// office network first (played from there, at the highest rendition), else the one clients are served from.
-    static func fromHost(_ asset: UUID, _ version: UUID, audio: Bool) async -> Found {
+    /// The servers that may have an asset's review copy: those it's published on, any paired NAS, then their backups.
+    static func candidates(_ asset: UUID) -> [Deliver.Host] {
         let publish = ReviewPublish.shared
         var hosts: [Deliver.Host] = []
         for host in testHosts ?? (publish.publications(asset: asset).compactMap({ publish.host($0.host) }) + publish.hosts)
@@ -677,6 +679,28 @@ final class DeliverPlayback {
                 if let backup = DeliverOutage.backup(for: main), !hosts.contains(where: { $0.id == backup.id }) { hosts.append(backup) }
             }
         }
+        return hosts
+    }
+
+    /// One frame of a copy on a server: its piece of the best rendition, as a small movie of its own.
+    static func frame(_ copy: HostCopy, seconds: Double, maxSide: Int) async -> CGImage? {
+        guard let rendition = copy.renditions.first, let index = copy.indexes[rendition],
+              let piece = index.segments.last(where: { $0.t <= seconds }) ?? index.segments.first else { return nil }
+        let folder = copy.base + rendition + "/", file = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-frame-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: file) }
+        do {
+            let head = try await copy.ranges.read(folder + index.`init`.file, index.`init`.offset, Int(index.`init`.length))
+            let body = try await copy.ranges.read(folder + piece.file, piece.offset, Int(piece.length))
+            try (head + body).write(to: file)
+        } catch { return nil }
+        if let image = await DeliverExport.image(file, seconds: seconds, maxSide: maxSide) { return image }
+        return await DeliverExport.image(file, seconds: seconds - piece.t, maxSide: maxSide) // (a piece whose times start at 0)
+    }
+
+    /// The review copy on a server this project is published on (or any paired NAS, or a main's backup): one on the
+    /// office network first (played from there, at the highest rendition), else the one clients are served from.
+    static func fromHost(_ asset: UUID, _ version: UUID, audio: Bool) async -> Found {
+        var hosts = candidates(asset)
         guard !hosts.isEmpty else { return .missing }
         // On the office network: straight to its address, never through the tunnel (a route kept from before is dropped).
         var lan: Set<UUID> = []

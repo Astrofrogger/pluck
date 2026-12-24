@@ -6,8 +6,7 @@ struct AISettings: View {
     @Environment(DownloadManager.self) private var manager
     @AppStorage(Prefs.aiAutoTranscribe) private var autoTranscribe = false
     @AppStorage(Prefs.visionModelEnabled) private var visionModelEnabled = true
-    @State private var visionProgress: Double?
-    @State private var visionError: String?
+    @State private var vision = VisionDownload.shared
     @AppStorage(Prefs.visionModel) private var pickedModel = ""
     /// Bumped after a download or removal, so the rows show what's on disk.
     @State private var visionRefresh = 0
@@ -37,7 +36,7 @@ struct AISettings: View {
                     Text(verbatim: "\(FootageFolders.shared.folders.count)").monospacedDigit().font(Design.Studio.body).foregroundStyle(Design.Studio.textQuiet)
                 }
                 SettingSwitch("Look at new downloads", help: String(localized: "So searches find what’s in their pictures"),
-                              isOn: Binding(get: { UserDefaults.standard.object(forKey: VisualIndexer.autoKey) as? Bool ?? true },
+                              isOn: Binding(get: { VisualIndexer.isAutomatic() },
                                             set: { UserDefaults.standard.set($0, forKey: VisualIndexer.autoKey) }))
                 SettingRow("Film data (advanced settings)") {
                     HStack(spacing: 8) {
@@ -92,7 +91,7 @@ struct AISettings: View {
                            detail: String(localized: "An open vision model describes every shot for Search and Derush Footage, with an editor’s eye. Sharper than Apple Intelligence."))
                 }
                 if let model = VisionModel.selected {
-                    let _ = visionRefresh
+                    let _ = (visionRefresh, vision.ended)
                     SettingRow("Model", help: VisionModel.detail(model)) {
                         // Only the models this Mac has the memory for.
                         SettingMenu(title: model.name, selection: $pickedModel) {
@@ -103,14 +102,15 @@ struct AISettings: View {
                             }
                         }
                     }
-                    .disabled(visionProgress != nil)
+                    .disabled(vision.progress != nil)
                     SettingRow(text: Text(verbatim: model.name),
-                               detail: !VisionModel.isInstalled(model) && visionProgress == nil ? Text("Downloads \(Format.bytes(model.size)) once") : nil) {
-                        if let visionProgress {
+                               detail: !VisionModel.isInstalled(model) && vision.progress == nil ? Text("Downloads \(Format.bytes(model.size)) once") : nil) {
+                        if let progress = vision.progress {
                             HStack(spacing: 8) {
-                                StudioProgress(share: visionProgress).frame(width: 120)
-                                Text(visionProgress.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit()
+                                StudioProgress(share: progress).frame(width: 120)
+                                Text(progress.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit()
                                     .font(Design.Studio.body).foregroundStyle(Design.Studio.textQuiet)
+                                Button("Stop") { vision.stop() }.settingButton()
                             }
                         } else if VisionModel.isInstalled(model) {
                             HStack(spacing: 8) {
@@ -118,10 +118,10 @@ struct AISettings: View {
                                 Button("Remove") { remove(model) }.settingButton()
                             }
                         } else {
-                            Button("Download") { download(model) }.settingButton()
+                            Button("Download") { vision.start(model) }.settingButton()
                         }
                     }
-                    if let visionError { SettingNote(text: Text(visionError), colour: Design.Studio.bad) }
+                    if let error = vision.error { SettingNote(text: Text(error), colour: Design.Studio.bad) }
                     // Models downloaded earlier and no longer picked take space: they can go.
                     ForEach(VisionModel.choices.filter { $0 != model && VisionModel.isInstalled($0) }) { other in
                         SettingRow(text: Text(verbatim: other.name), detail: Text("Also downloaded (\(Format.bytes(other.size)))")) {
@@ -138,21 +138,7 @@ struct AISettings: View {
             // The picker shows the model in use, also before one was ever picked.
             if let selected = VisionModel.selected, pickedModel != selected.repository { pickedModel = selected.repository }
         }
-        .onChange(of: pickedModel) { visionError = nil }
-    }
-
-    private func download(_ model: VisionModel.Choice) {
-        visionError = nil
-        visionProgress = 0
-        Task {
-            do {
-                try await VisionModel.install(model) { value in Task { @MainActor in visionProgress = value } }
-            } catch {
-                visionError = error.localizedDescription
-            }
-            visionProgress = nil
-            visionRefresh += 1
-        }
+        .onChange(of: pickedModel) { vision.error = nil }
     }
 
     private func remove(_ model: VisionModel.Choice) {

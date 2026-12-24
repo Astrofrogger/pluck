@@ -120,5 +120,7 @@ print("parsed")
         let cleanTags = FrameRewriter.sourceTags(await run(ffprobe, ["-v", "error", "-show_entries", "format_tags=timecode,reel_name:stream_tags=timecode,reel_name",
                                                                    "-of", "json", clean.path]))
         check("ai: clean copy keeps timecode and reel", cleanTags.timecode == "01:00:00;00" && cleanTags.reel == "A001C003", "\(cleanTags)")
+
+        await aiRealTest(ffmpeg: ffmpeg, ffprobe: ffprobe, folder: folder)
     }
 }

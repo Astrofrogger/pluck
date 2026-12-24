@@ -387,8 +387,8 @@ struct DeliverProjectCover: View {
         let cover = assets.first { $0.id == project.cover } ?? assets.first
         Color.clear
             .overlay {
-                if let file = DeliverPoster.file(cover), let image = NSImage(contentsOf: file) {
-                    Image(nsImage: image).resizable().scaledToFill()
+                if let cover {
+                    DeliverPicture(name: DeliverPoster.name(cover), asset: cover, version: cover.current, side: 800, fill: true) { Self.wash(project.id) }
                 } else {
                     Self.wash(project.id)
                 }
@@ -566,7 +566,7 @@ struct DeliverSidebar: View {
                         treeRow(id: folder.id, title: folder.name, symbol: "folder", depth: item.depth, children: folders.contains { $0.parent == folder.id },
                                 open: open(folder.id, path: path), on: current == folder.id) { nav.deliver = .project(project.id, folder: folder.id) }
                             .dropDestination(for: String.self) { ids, _ in
-                                for id in ids.compactMap(UUID.init(uuidString:)) where store.find(id)?.project == project.id { store.move(asset: id, to: folder.id) }
+                                store.move(assets: ids.compactMap(UUID.init(uuidString:)).filter { store.find($0)?.project == project.id }, to: folder.id)
                                 return true
                             }
                             .contextMenu { Button("Share Folder…") { actions.sharing = .folder(folder.id, project: project.id) } }
@@ -998,21 +998,19 @@ struct DeliverPoster: View {
     var body: some View {
         ZStack {
             Design.Studio.raised
-            if let file = Self.file(asset), let image = NSImage(contentsOf: file) {
-                Image(nsImage: image).resizable().scaledToFill()
-            } else {
-                Image(systemName: asset.map { DeliverPoster.symbol($0.kind) } ?? "film").font(.system(size: 22)).foregroundStyle(Design.Studio.textFaint)
-            }
+            if let asset, [.video, .image, .document].contains(asset.kind) {
+                DeliverPicture(name: Self.name(asset), asset: asset, version: asset.current, side: 800, fill: true) { symbol }
+            } else { symbol }
         }
         .clipped()
     }
 
-    /// The poster's file (the picture itself for an image), if there's an asset.
-    @MainActor static func file(_ asset: Deliver.Asset?) -> URL? {
-        guard let asset else { return nil }
-        let folder = DeliverStore.shared.copies(asset.current.id)
-        return folder.appendingPathComponent(asset.kind == .image ? "image.jpg" : "poster.jpg")
+    private var symbol: some View {
+        Image(systemName: asset.map { DeliverPoster.symbol($0.kind) } ?? "film").font(.system(size: 22)).foregroundStyle(Design.Studio.textFaint)
     }
+
+    /// The poster among its copies (the picture itself for an image).
+    static func name(_ asset: Deliver.Asset) -> String { asset.kind == .image ? "image.jpg" : "poster.jpg" }
 
     static func symbol(_ kind: Deliver.Kind) -> String {
         switch kind {
@@ -1323,7 +1321,7 @@ struct DeliverLinkRow: View {
             var here: [String] = []
             for comment in store.comments(asset.id) where server.visible(comment, link) {
                 if comment.authorToken == nil, comment.created > since { here.append("• \(clip.place(comment)) \(comment.text)") }
-                for reply in comment.replies where reply.authorToken == nil && reply.created > since {
+                for reply in comment.replies where reply.authorToken == nil && reply.created > since && (link.isTeam || !reply.isInternal) {
                     here.append("• \(String(localized: "Reply to")) “\(comment.text.prefix(40))”: \(reply.text)")
                 }
             }

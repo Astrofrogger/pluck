@@ -1472,9 +1472,16 @@ enum PhotoRender {
     /// Stands in for the Python engine (tests): input, output, AI.
     nonisolated(unsafe) static var denoiseEngineForTests: ((URL, URL, Bool) async throws -> Void)?
 
+    nonisolated(unsafe) private static var denoisingFiles: Set<String> = []
+    private static let denoiseLock = NSLock()
+
     /// Takes all the noise out of the photo at full size, once, for the record's model and decoder settings
     /// (Apple's noise reduction off, so the denoiser sees the noise as it is). Kept, and mixed in from then on.
     static func denoise(_ path: String, record: PhotoRecord, worker: Int = 1) async throws {
+        // One at a time per file: the next one waits, and finds it made.
+        let file = PhotoCatalog.file(of: path)
+        while !denoiseLock.withLock({ denoisingFiles.insert(file).inserted }) { try await Task.sleep(for: .milliseconds(200)) }
+        defer { _ = denoiseLock.withLock { denoisingFiles.remove(file) } }
         if let files = rawRoute(path, record: record) {
             if isMade(files.colour) { return }
             if try await denoiseRaw(path, files, raw: RawSettings(record.adjust), worker: worker) { return }
@@ -1678,6 +1685,18 @@ enum PhotoRender {
     /// is what the proof showed, and the profile is embedded).
     static func export(_ path: String, record: PhotoRecord, to folder: URL, settings: PhotoExportSettings, number: Int = 0,
                        worker: Int = 1, proof: PhotoProof? = nil) async throws -> URL {
+        if settings.watermark?.logoMissing == true {
+            throw NSError(domain: "Pluck", code: 12, userInfo: [NSLocalizedDescriptionKey: String(localized: "The watermark’s logo can’t be found.")])
+        }
+        // (Denoise is on but not worked out yet: now, so the file never comes out noisy.)
+        if record.denoise > 0, !hasClean(path, record: record) {
+            let stand = denoiseEngineForTests != nil || rawDenoiseEngineForTests != nil
+            if !stand, await MainActor.run(body: { FilmEngine.shared.denoiseEngine != .ready }) {
+                throw NSError(domain: "Pluck", code: 13, userInfo: [NSLocalizedDescriptionKey: String(localized: "This photo’s Denoise needs the denoise engine. Get it in Detail, or turn Denoise off.")])
+            }
+            try await denoise(path, record: record, worker: worker)
+        }
+        try Task.checkCancellation()
         var picture: CIImage
         var hdr: CIImage?
         if record.filmOn, let stock = await FilmRoute.stockWaiting(record.film) {
@@ -1731,7 +1750,11 @@ enum PhotoRender {
         let name = settings.fileName(for: path, number: number)
         let target = settings.outputFolder(in: folder)
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-        let output = Converting.outputURL(folder: target.path, name: name, fileExtension: settings.format.fileExtension)
+        try Task.checkCancellation()
+        // (The name taken at once: two photos with the same name, exported side by side, never write one file.)
+        let output = Converting.reserveOutputURL(folder: target.path, name: name, fileExtension: settings.format.fileExtension)
+        var written = false
+        defer { if !written { try? FileManager.default.removeItem(at: output) } }
         let space = proof?.space ?? CGColorSpace(name: settings.space == .p3 ? CGColorSpace.displayP3 : CGColorSpace.sRGB)!
         if let hdr, #available(macOS 15, *) {
             var options: [CIImageRepresentationOption: Any] = [.hdrImage: hdr]
@@ -1742,18 +1765,24 @@ enum PhotoRender {
             } else {
                 try context.writeJPEGRepresentation(of: tagged, to: output, colorSpace: space, options: options)
             }
+            written = true
             return output
         }
         let deep = settings.format == .tiff
         guard let image = context.createCGImage(picture, from: picture.extent, format: deep ? .RGBA16 : .RGBA8, colorSpace: space),
               let destination = CGImageDestinationCreateWithURL(output as CFURL, settings.format.type.identifier as CFString, 1, nil) else {
-            throw NSError(domain: "Pluck", code: 2)
+            throw unsaved(target, code: 2)
         }
         var options = properties
         options[kCGImageDestinationLossyCompressionQuality as String] = settings.quality
         CGImageDestinationAddImage(destination, image, options as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else { throw NSError(domain: "Pluck", code: 3) }
+        guard CGImageDestinationFinalize(destination) else { throw unsaved(target, code: 3) }
+        written = true
         return output
+    }
+
+    private static func unsaved(_ folder: URL, code: Int) -> NSError {
+        NSError(domain: "Pluck", code: code, userInfo: [NSLocalizedDescriptionKey: String(localized: "The photo couldn’t be saved in “\(folder.lastPathComponent)”.")])
     }
 
     private static var unreadable: NSError {
@@ -1773,7 +1802,16 @@ enum PhotoRender {
             tiff[kCGImagePropertyTIFFOrientation as String] = 1
             properties[kCGImagePropertyTIFFDictionary as String] = tiff
         }
-        if keeping == .noLocation { properties[kCGImagePropertyGPSDictionary as String] = nil }
+        if keeping == .noLocation {
+            properties[kCGImagePropertyGPSDictionary as String] = nil
+            // (The place's name is a location too.)
+            if var iptc = properties[kCGImagePropertyIPTCDictionary as String] as? [String: Any] {
+                for key in [kCGImagePropertyIPTCCity, kCGImagePropertyIPTCSubLocation, kCGImagePropertyIPTCProvinceState,
+                            kCGImagePropertyIPTCCountryPrimaryLocationCode, kCGImagePropertyIPTCCountryPrimaryLocationName,
+                            kCGImagePropertyIPTCContentLocationCode, kCGImagePropertyIPTCContentLocationName] { iptc[key as String] = nil }
+                properties[kCGImagePropertyIPTCDictionary as String] = iptc
+            }
+        }
         return properties
     }
 }
@@ -1824,7 +1862,7 @@ struct PhotoExportSettings: Codable, Hashable {
         // A copy: the file's name and "-copy2".
         let original = URL(fileURLWithPath: PhotoCatalog.file(of: path)).deletingPathExtension().lastPathComponent
             + (PhotoCatalog.copyNumber(path).map { "-copy\($0)" } ?? "")
-        let base = name.trimmingCharacters(in: .whitespaces)
+        let base = Self.safe(name.trimmingCharacters(in: .whitespaces))
         let tail = Self.safe(suffix)
         guard naming == .custom, !base.isEmpty else { return original + tail }
         return base + "-" + String(format: "%03d", number + 1) + tail

@@ -275,7 +275,9 @@ struct PhotoLiquifyHandles: View {
             }
         }
         // (Leaving Liquify: nothing drawn stays over the photo.)
-        .onDisappear { PhotoLiquify.Live.shared.clear() }
+        .onDisappear { holding?.invalidate(); holding = nil; PhotoLiquify.Live.shared.clear() }
+        // (Undone: a stroke still waiting for its picture goes at once.)
+        .onChange(of: PhotoCatalog.shared.record(path).adjust.liquify?.count ?? 0) { old, new in if new < old { PhotoLiquify.Live.shared.clear() } }
     }
 
     /// The stroke so far, on screen at once.

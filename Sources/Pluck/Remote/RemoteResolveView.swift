@@ -19,6 +19,8 @@ struct RemoteResolvePane: View {
     @State private var pullingParts = false
     /// A pre-flight that found something the office lacks, shown before sending.
     @State private var pending: RemoteMissing.Plan?
+    /// Another project is open than the one it would be sent as: asked first.
+    @State private var other: (open: String, project: String, send: () async throws -> Void)?
 
     private var project: RemoteResolve.HostProject? { model.projects.first { $0.id == projectID } }
 
@@ -47,6 +49,7 @@ struct RemoteResolvePane: View {
                 .font(Design.Studio.hint).foregroundStyle(Design.Studio.bad)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        if let other { otherProject(other.open, other.project, other.send) }
         start
         render
         list("Queue", count: model.queue.count, empty: "Nothing queued on \(host).") { ForEach(model.queue) { queueRow($0) } }
@@ -73,7 +76,7 @@ struct RemoteResolvePane: View {
                 }
                 .disabled(share.isEmpty)
                 Spacer(minLength: 0)
-                Button { act { try await model.build(share: share, path: folder) } } label: {
+                Button { act { projectID = try await model.build(share: share, path: folder) } } label: {
                     Label("New project", systemImage: "plus.rectangle.on.folder")
                 }
                 .buttonStyle(StudioFlatButtonStyle(prominent: true, height: 32))
@@ -149,6 +152,7 @@ struct RemoteResolvePane: View {
         .onChange(of: model.local) { _, local in
             if let local, !local.timelines.contains(timeline) { timeline = local.timeline ?? local.timelines.first ?? "" }
         }
+        .onChange(of: model.local?.project) { if let open = model.openProject { projectID = open.id } }
         .onChange(of: model.presets) { _, presets in if !presets.contains(preset) { preset = presets.first ?? "" } }
     }
 
@@ -197,14 +201,42 @@ struct RemoteResolvePane: View {
 
     private func preflightAndRender() async throws {
         pending = nil
+        // (The one chosen now: the choice may follow what's open in Resolve.)
+        let project = project
         let plan = try await model.preflight()
-        if plan.clean { try await model.render(project, timeline: timeline, preset: preset, plan: plan) } else { pending = plan }
+        if plan.clean { try await send(plan, to: project) } else { pending = plan }
+    }
+
+    private func send(_ plan: RemoteMissing.Plan, to project: RemoteResolve.HostProject?, anyway: Bool = false) async throws {
+        try await sending(project) { projectID = try await model.render(project, timeline: timeline, preset: preset, plan: plan, anyway: anyway) }
+    }
+
+    /// Does `send` unless another project is open than `project`: then the editor says first.
+    private func sending(_ project: RemoteResolve.HostProject?, _ send: @escaping () async throws -> Void) async throws {
+        other = nil
+        if let project, let open = await model.otherOpen(than: project) { other = (open, project.name, send) } else { try await send() }
+    }
+
+    private func otherProject(_ open: String, _ project: String, _ send: @escaping () async throws -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            line(String(localized: "“\(open)” is open in DaVinci Resolve, not “\(project)”."))
+            hint(String(localized: "Sent now, it becomes the newest version of “\(project)”."))
+            HStack(spacing: 10) {
+                Spacer(minLength: 0)
+                Button("Cancel") { other = nil }.buttonStyle(StudioFlatButtonStyle())
+                Button { other = nil; act(send) } label: { Label("Send Anyway", systemImage: "arrow.up.doc") }
+                    .buttonStyle(StudioFlatButtonStyle(prominent: true, height: 32)).disabled(working)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .studioBox()
     }
 
     /// The editor has seen the list: missing fonts and effects don't stop this render.
     private func renderWith(_ plan: RemoteMissing.Plan) {
         pending = nil
-        act { try await model.render(project, timeline: timeline, preset: preset, plan: plan, anyway: true) }
+        act { try await send(plan, to: project, anyway: true) }
     }
 
     // MARK: Rows
@@ -278,7 +310,7 @@ struct RemoteResolvePane: View {
                 .buttonStyle(StudioFlatButtonStyle())
                 .help("Opens the newest version in DaVinci Resolve here, with this Mac’s proxies")
             if project.mine {
-                Button("Check in") { act { try await model.checkIn(project, keep: false) } }
+                Button("Check in") { act { try await sending(project) { try await model.checkIn(project, keep: false) } } }
                     .buttonStyle(StudioFlatButtonStyle(prominent: true))
                     .help("Sends the project open in Resolve as a new version and frees it for others")
                 Button("Release") { act { try await model.release(project) } }

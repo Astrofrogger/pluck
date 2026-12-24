@@ -7,6 +7,14 @@ import SwiftUI
 extension WhatsNew {
     static var studioReleases: [Release] {
         [
+            Release(version: "4.1.8", items: [
+                Item(symbol: "arrow.up.forward.app", title: String(localized: "Edits arrive in Resolve as they look"),
+                     detail: String(localized: "Clips of another shape, like phone clips in a wide timeline, keep their place, size and crop. Music, voice-over, volume and fades go along, and Pluck tells you what isn’t sent.")),
+                Item(symbol: "sdcard", title: String(localized: "Safer cards and archives"),
+                     detail: String(localized: "Offload looks at the card once more before it says it’s safe to format, and counts two shares on one NAS as one copy. Archive Project keeps every timeline, and the clips inside compound and multicam clips.")),
+                Item(symbol: "checkmark.circle", title: String(localized: "Every tool checked"),
+                     detail: String(localized: "Every page and tool was gone through, with more than 200 fixes: exports that keep every frame, photo edits that are always saved, and downloads that carry on.")),
+            ]),
             Release(version: "4.1.7", items: [
                 Item(symbol: "eraser", title: String(localized: "Cleaner Remove"),
                      detail: String(localized: "Removing something between light and dark surroundings no longer leaves a grey or brown patch.")),

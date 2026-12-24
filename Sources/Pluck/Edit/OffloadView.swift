@@ -634,13 +634,17 @@ private struct OffloadRow: View {
                     Spacer()
                     // Every file on every drive and checked: the card can be formatted.
                     // Every file on two drives or more and checked: the card can be formatted. On one drive only: not yet.
-                    if job.problems.isEmpty, job.quick != true, job.partial != true, job.backup == nil {
+                    if job.grew == true {
+                        StudioChip(text: Text("New files on the card"), symbol: "exclamationmark.triangle", colour: Design.Studio.warn, tinted: true)
+                            .help("The card has new files that aren’t copied yet.")
+                    } else if job.problems.isEmpty, job.quick != true, job.partial != true, job.backup == nil {
                         if job.drivesHolding >= 2 {
                             StudioChip(text: Text("Safe to format"), symbol: "checkmark.seal", colour: Design.Studio.good, tinted: true)
                                 .help("Every file of the card is on \(job.drivesHolding) drives and checked against each")
                         } else {
                             StudioChip(text: Text("One copy only"), symbol: "exclamationmark.triangle", colour: Design.Studio.warn, tinted: true)
-                                .help("Every file is checked, but on one drive only. Copy it to a second drive before formatting the card.")
+                                .help(job.onOneServer ? Text("These folders are on the same NAS, so they count as one copy. Copy it to another drive before formatting the card.")
+                                      : Text("Every file is checked, but on one drive only. Copy it to a second drive before formatting the card."))
                         }
                     }
                     if let finished = job.finished {
@@ -742,7 +746,8 @@ private struct OffloadRow: View {
             }
             if state != .copying {
                 OffloadIconButton(symbol: "xmark", label: "Remove from List", help: "Removes it from the list; the copies stay where they are") {
-                    center.remove(job.id)
+                    // (One that isn't done: its half-written files go too.)
+                    if job.finished == nil { center.cancel(job.id) } else { center.remove(job.id) }
                 }
             }
         }
@@ -782,6 +787,7 @@ private struct CheckRow: View {
                 OffloadNote(symbol: "exclamationmark.triangle",
                             text: Text([check.changed.isEmpty ? nil : String(localized: "\(check.changed.count) changed"),
                                         check.missing.isEmpty ? nil : String(localized: "\(check.missing.count) missing"),
+                                        check.unreadable.isEmpty ? nil : String(localized: "\(check.unreadable.count) couldn’t be read"),
                                         String(localized: "\(check.matched) match")].compactMap { $0 }.joined(separator: ", ")),
                             colour: Design.Studio.warn, font: Design.Studio.body)
             }
@@ -790,6 +796,7 @@ private struct CheckRow: View {
                     .font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
             }
             let listed = check.changed.map { ($0, String(localized: "Changed")) } + check.missing.map { ($0, String(localized: "Missing")) }
+                + check.unreadable.map { ($0, String(localized: "Couldn’t be read")) }
                 + check.extra.map { ($0, String(localized: "Not in the MHL")) }
             if check.finished, !listed.isEmpty {
                 OffloadFold(isOpen: $showList, label: Text("^[\(listed.count) file](inflect: true) to look at")) {

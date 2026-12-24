@@ -142,11 +142,23 @@ final class PhotoEditing {
     private(set) var denoising: Set<String> = []
     private(set) var denoiseProblem: String?
     /// The export running (kept here, so it shows wherever you go and come back).
-    var exporting = false
+    var exporting = false {
+        didSet { AppDelegate.runningWork["photoExport"] = exporting ? String(localized: "Photos are being exported. The ones not done yet won’t be.") : nil }
+    }
     var exportDone = 0
     var exportTotal = 0
     var exportProblem: String?
     var exportFolder: URL?
+    /// The export itself, to stop it.
+    @ObservationIgnored var exportTask: Task<Void, Never>?
+
+    /// What went wrong in an export: the first photo's name and why, and how many files weren't made.
+    static func exportFailure(_ failures: [(path: String, why: String)]) -> String? {
+        guard let first = failures.first else { return nil }
+        let name = PhotoCatalog.displayName(first.path)
+        return failures.count == 1 ? "\(name): \(first.why)"
+            : String(localized: "\(failures.count) files weren’t made. \(name): \(first.why)")
+    }
 
     /// Turns Denoise on for these photos with this model (at their Amount; 50, Lightroom's, when it was off), and
     /// works out what's missing.
@@ -174,7 +186,7 @@ final class PhotoEditing {
                     repeat { try await PhotoRender.denoise(path, record: catalog.record(path), worker: 5) }
                     while catalog.record(path).denoise > 0 && !PhotoRender.hasClean(path, record: catalog.record(path))
                     // (So what shows is developed again, from the clean decode.)
-                    catalog.update([path]) { $0.edited = .now }
+                    catalog.touch(path)
                 } catch {
                     denoiseProblem = error.localizedDescription
                 }
@@ -1088,7 +1100,7 @@ private struct Crosshair: ViewModifier {
 }
 
 extension View {
-    fileprivate func crosshairWhileInside() -> some View { modifier(Crosshair()) }
+    func crosshairWhileInside() -> some View { modifier(Crosshair()) }
 }
 
 extension ColourPoint {
@@ -1112,7 +1124,8 @@ struct MixerTarget: View {
     @State private var editing = PhotoEditing.shared
     @State private var catalog = PhotoCatalog.shared
     @State private var start: (weights: [Double], mixer: ColorMixer, aspect: WritableKeyPath<ColorMixer, [Double]>)?
-    @State private var sampling = false
+    /// The drag whose colour is being read (or was): a click let go before it's read must not start the next drag.
+    @State private var sampling: UUID?
     @State private var travel: CGFloat = 0
 
     var body: some View {
@@ -1122,14 +1135,15 @@ struct MixerTarget: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in
                     travel = value.translation.height
-                    if start == nil, !sampling { begin(at: value.startLocation) }
+                    if start == nil, sampling == nil { begin(at: value.startLocation) }
                     apply()
                 }
-                .onEnded { _ in start = nil; sampling = false })
+                .onEnded { _ in start = nil; sampling = nil })
     }
 
     private func begin(at location: CGPoint) {
-        sampling = true
+        let drag = UUID()
+        sampling = drag
         let flags = NSEvent.modifierFlags
         let aspect: WritableKeyPath<ColorMixer, [Double]> = flags.contains(.option) ? \.luminance : flags.contains(.shift) ? \.hue : \.saturation
         let at = CGPoint(x: (location.x - frame.minX) / max(frame.width, 1), y: (location.y - frame.minY) / max(frame.height, 1))
@@ -1140,8 +1154,8 @@ struct MixerTarget: View {
         if plain.adjust.process >= 5 { plain.adjust.mixer = ColorMixer(); plain.adjust.curves.hue = nil; plain.adjust.curves.warp = nil }
         let record = plain
         Task {
-            guard let colour = await Task.detached(priority: .userInitiated, operation: { PhotoRender.sample(path, record: record, at: at) }).value
-            else { return }
+            guard let colour = await Task.detached(priority: .userInitiated, operation: { PhotoRender.sample(path, record: record, at: at) }).value,
+                  sampling == drag else { return }
             let seen = PhotoRender.describe(colour)
             var weights = record.adjust.process >= 5 ? ColorMixer.weights5(seen.hue) : ColorMixer.weights(seen.hue)
             let top = max(weights.max() ?? 1, 0.0001)

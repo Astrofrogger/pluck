@@ -24,6 +24,7 @@ enum LibraryPage {
             "paste": String(localized: "Paste a link to download on this Mac"),
             "add": String(localized: "Download"),
             "added": String(localized: "Added. It’s downloading on the Mac."),
+            "choose": String(localized: "Added. Choose the videos on the Mac."),
             "notLink": String(localized: "That doesn’t look like a link."),
             "send": String(localized: "Send Files"),
             "sending": String(localized: "Sending"),
@@ -137,7 +138,7 @@ enum LibraryPage {
         $('#link').placeholder=T.paste;$('#addbtn').textContent=T.add;$('#sendtext').textContent=T.send;$('#qtitle').textContent=T.downloads;
         $('#linkform').onsubmit=async e=>{e.preventDefault();const url=$('#link').value.trim();if(!/^https?:/i.test(url)){say(T.notLink);return}
           const r=await fetch('/api/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})}).catch(()=>null);
-          if(r&&r.ok){$('#link').value='';say(T.added);poll()}else say(T.failed)};
+          if(r&&r.ok){const a=await r.json().catch(()=>({}));$('#link').value='';say(a.choose?T.choose:T.added);poll()}else say(T.failed)};
         $('#files').onchange=async()=>{const files=[...$('#files').files];for(const [n,f] of files.entries()){
           await new Promise(res=>{const x=new XMLHttpRequest();x.open('POST','/api/upload?name='+encodeURIComponent(f.name));
             x.upload.onprogress=e=>{if(e.lengthComputable)say(`${T.sending} ${files.length>1?(n+1)+'/'+files.length+' ':''}${Math.round(e.loaded/e.total*100)}%`)};

@@ -12,6 +12,7 @@ extension PhotoSelfTest {
         syncResolvePiecesTest()
         resolveScriptsCompileTest()
         syncReviewTest()
+        await syncSendTest(base.appendingPathComponent("send", isDirectory: true))
         syncSetsTest()
         syncRolloverTest()
         await syncReopenAndProxiesTest(base.appendingPathComponent("reopen", isDirectory: true))
@@ -148,6 +149,8 @@ extension PhotoSelfTest {
         var other = SyncClip(path: "/elsewhere/ZOOM0001_0001.WAV", duration: 60, hasAudio: true, timecode: 160)
         other.start = 1
         check("sync rollover: only back to back in one folder", !CameraSync.rollsOver(pieces[0], other) && CameraSync.rollsOver(pieces[0], pieces[1]) && !CameraSync.rollsOver(pieces[2], pieces[3]))
+        check("sync rollover: a file split across midnight follows on", CameraSync.rollsOver(clip("/r/ZOOM0003.WAV", start: 0, video: false, timecode: 86370),
+                                                                                             clip("/r/ZOOM0003_0001.WAV", start: nil, video: false, timecode: 30)))
     }
 
     /// A folder with a saved sync dropped again: reopened, the new card's clip added as new; then proxies for the synced clips.

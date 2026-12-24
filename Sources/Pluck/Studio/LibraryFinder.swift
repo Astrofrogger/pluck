@@ -25,7 +25,16 @@ enum FinderFiles {
         if FileManager.default.fileExists(atPath: target.path), name.lowercased() != item.lastPathComponent.lowercased() {
             throw FileProblem(String(localized: "\(name) is already in \(item.deletingLastPathComponent().lastPathComponent)."))
         }
-        try FileUndo.shared.perform(String(localized: "Rename"), [.move(item, target)])
+        var steps = [FileStep.move(item, target)]
+        // A photo's sidecars keep its name, or its ratings and edits would stay behind for other apps.
+        if !item.hasDirectoryPath, PhotoCatalog.isPhoto(item) {
+            for sidecar in PhotoXMP.sidecars(for: item.path) where FileManager.default.fileExists(atPath: sidecar.path) {
+                let full = sidecar.lastPathComponent == item.lastPathComponent + ".xmp"
+                let renamed = (full ? target : target.deletingPathExtension()).appendingPathExtension("xmp")
+                if !FileManager.default.fileExists(atPath: renamed.path) { steps.append(.move(sidecar, renamed)) }
+            }
+        }
+        try FileUndo.shared.perform(String(localized: "Rename"), steps)
         return target
     }
 

@@ -15,6 +15,7 @@ extension PhotoSelfTest {
         check("cull: strict keeps only the top pick", Set(strict.keep) == [a, e] && Set(strict.reject) == [b, c, d], "\(strict)")
         check("cull: balanced keeps what's on top", Set(balanced.keep) == [a, b, e] && Set(balanced.reject) == [c, d], "\(balanced)")
         check("cull: gentle rejects nothing that looks fine", Set(gentle.keep) == [a, b, e] && gentle.reject.isEmpty, "\(gentle)")
+        cullLeavesOne()
 
         let raw = URL(fileURLWithPath: photos).deletingLastPathComponent().appendingPathComponent("raws/DSC02845.ARW").path
         guard FileManager.default.fileExists(atPath: raw) else { skip("cull", "no RAW"); return }

@@ -11,6 +11,39 @@ extension PhotoSelfTest {
         await lutBakes()
         await lutReach()
         await lutPage()
+        await lutKept()
+    }
+
+    /// Saved LUTs outlive an update or a damaged file, and a frame's timecode is right at 23.976.
+    private static func lutKept() async {
+        let decoder = JSONDecoder()
+        let old = try? decoder.decode([LUTProject].self, from: Data(#"[{"id":"6D7C7C1E-0C5B-4C5E-9B5E-0E6E3B0C1A11","frames":[],"grade":{"name":"Old","size":33}}]"#.utf8))
+        check("luts saved before a setting existed open", old?.first?.grade.name == "Old" && old?.first?.grade.size == 33 && old?.first?.grade.to == LUTGrade().to, "\(String(describing: old))")
+        var grade = LUTGrade()
+        grade.name = "Whole"; grade.size = 17; grade.filmOn = true; grade.adjust.contrast = 12
+        let back = (try? JSONEncoder().encode(grade)).flatMap { try? decoder.decode(LUTGrade.self, from: $0) }
+        check("luts are read as they were saved", back == grade)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-lut-kept-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("luts.json")
+        try? Data("[{\"half\":".utf8).write(to: file)
+        let none = LUTLibrary.read(file), names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        check("luts that can't be read are kept beside", none.isEmpty && names.count == 1 && names[0] != "luts.json", "\(names)")
+
+        guard let ffmpeg = AppDelegate.shared?.manager.tool("ffmpeg") else { return }
+        let film = folder.appendingPathComponent("film.mov")
+        await Task.detached {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: ffmpeg)
+            process.arguments = ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=gray:s=64x64:r=24000/1001:d=45", "-timecode", "10:00:00:00",
+                                 "-c:v", "libx264", "-pix_fmt", "yuv420p", film.path]
+            try? process.run()
+            process.waitUntilExit()
+        }.value
+        let clip = await LUTFrames.Clip(film)
+        let code = clip?.timecode(at: 1050 * 1001 / 24000)
+        check("luts frame timecode at 23.976", code == "10:00:43:18", "10:00:43:18; got \(code ?? "none")")
     }
 
     /// The LUTs page's pieces: frames kept as code values (stills and clips), the camera logs' way back for the chart,

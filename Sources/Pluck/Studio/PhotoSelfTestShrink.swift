@@ -342,8 +342,61 @@ extension PhotoSelfTest {
               refused && accepted?["started"] as? Int == 1 && unseen?["started"] as? Int == 0 && (unseen?["missing"] as? [String])?.count == 1
               && officeCenter.runs.first?.files.first?.path == four.first?.path,
               "\(String(describing: accepted)) \(String(describing: unseen)) \(four.first.map { "\($0.path) → \(String(describing: ShrinkRemote.place($0.path)))" } ?? "no files")")
+        // Every path of a sent file is checked, not only the clip's: an Editor of one folder reaches nothing outside it.
+        OfficeArchive.shared.add(share)
+        defer { OfficeArchive.shared.remove(share) }
+        var editor = viewer
+        editor.role = "editor"
+        let outside = base.appendingPathComponent("Share2/Outside"), inside = shared.appendingPathComponent(".shrinking-abc-A.mov").path
+        try? fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        var bad = four[0]
+        (bad.temp, bad.master, bad.moved, bad.masterHash) = (outside.path, outside.path + "/m.mov", outside.path + "/o.mov", "x")
+        let cleaned = ShrinkRemote.checked(bad, editor)
+        bad.temp = shared.path
+        let folderTemp = ShrinkRemote.checked(bad, editor)
+        bad.temp = inside
+        let ownTemp = ShrinkRemote.checked(bad, editor)
+        bad.parts = [outside.path + "/part.mov"]
+        check("shrink: a sent file's other paths can't reach outside the Mac's folders",
+              cleaned != nil && cleaned?.temp == nil && cleaned?.master == nil && cleaned?.moved == nil && cleaned?.masterHash == nil
+              && folderTemp != nil && folderTemp?.temp == nil && ownTemp?.temp == inside && ShrinkRemote.checked(bad, editor) == nil
+              && ShrinkRemote.checked(four[0], viewer) == nil, "\(String(describing: cleaned))")
+        let link = shared.appendingPathComponent("Way out")
+        try? fm.createSymbolicLink(at: link, withDestinationURL: outside)
+        check("shrink: a folder still to be made counts where it really comes: in the share yes, through a link out of it no",
+              ShrinkRemote.may(editor, at: shared.path + "/New/Folder") && !ShrinkRemote.may(editor, at: link.path + "/New/Folder"))
+        try? fm.removeItem(at: link)
+        let place = ShrinkRemote.place(shared.path) ?? ""
+        check("shrink: a place with .. in it isn't followed", ShrinkRemote.local(place) != nil && ShrinkRemote.local(place + "/../Both") == nil, place)
+        let elsewhere = try? ShrinkRemote.start(["id": UUID().uuidString, "files": sent, "settings": settingsJSON, "destination": ShrinkRemote.place(outside.path) ?? ""],
+                                                editor, center: officeCenter, run: false)
+        let within = try? ShrinkRemote.start(["id": UUID().uuidString, "files": sent, "settings": settingsJSON, "destination": place], editor, center: officeCenter, run: false)
+        check("shrink: an Editor's destination must be in a folder it may write in", elsewhere == nil && within?["started"] as? Int == 1,
+              "\(String(describing: elsewhere)) \(String(describing: within))")
         check("shrink: an older always-on Mac is said in words",
               ShrinkRemote.reason(OfficeLink.Failure.office(String(localized: "The host Mac doesn’t know how to do that."))) == String(localized: "The always-on Mac needs a newer Pluck"))
+
+        // A run on the always-on Mac alone: shown as its work (never "Paused"), and Pause tells it to stop.
+        let askCenter = ShrinkCenter(store: base.appendingPathComponent("ask.json")), askID = UUID()
+        askCenter.add(four.map { var file = $0; file.state = .elsewhere; return file }, settings: hd, destination: both, roots: [shared.path], id: askID)
+        for file in askCenter.run(askID)?.files ?? [] { var file = file; file.state = .elsewhere; askCenter.set(file, in: askID) }
+        askCenter.update(askID) { $0.onOffice = true }
+        let kept = askCenter.run(askID).flatMap { try? JSONDecoder().decode(S.Run.self, from: JSONEncoder().encode($0)) }
+        let askModel = ArchiveModel(center: askCenter)
+        askModel.follow(askID)
+        let nowShown = askModel.archivingNow?.parts ?? []
+        struct NoAnswer: Error {}
+        await askModel.stopOffice(askID) { _, _ in throw NoAnswer() }
+        check("shrink: the always-on Mac's run is shown as its own; one that can't be reached is said",
+              kept?.onOffice == true && nowShown.count == 1 && nowShown.first?.total == 4 && askModel.officeRun == nil && !askModel.problems.isEmpty
+              && askCenter.run(askID)?.files.allSatisfy { $0.state == .elsewhere } == true, "\(nowShown) \(askModel.problems)")
+        var told: [String] = []
+        await askModel.stopOffice(askID) { action, arguments in told.append("\(action) \(arguments["id"] ?? "")"); return [:] }
+        check("shrink: Pause stops the always-on Mac, what's left is this Mac's", told == ["shrinkStop \(askID.uuidString)"]
+              && askCenter.run(askID)?.onOffice == nil && askCenter.run(askID)?.files.allSatisfy { $0.state == .pending } == true, "\(told)")
+        check("shrink: no answer from the always-on Mac isn't \"done\"", ShrinkRemote.took(nil, askID, center: askCenter) == nil
+              && ShrinkRemote.took([:], askID, center: askCenter) == false && ShrinkRemote.took(["files": [Any](), "working": false, "resumed": true], askID, center: askCenter) == true
+              && ShrinkRemote.took(["files": [Any](), "working": false], askID, center: askCenter) == false)
 
         // Waiting while someone edits, then carrying on once it's quiet.
         let waitClip = share.appendingPathComponent("Projects/Wait/A009C001.mov")

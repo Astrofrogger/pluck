@@ -1,3 +1,4 @@
+import CoreImage
 import Foundation
 
 /// Virtual copies (Task 21): their own edit, the same file.
@@ -30,6 +31,11 @@ extension PhotoSelfTest {
         check("copy renders", copied != nil && copied == original, "A's size; got \(String(describing: copied)) and \(String(describing: original))")
         check("copy exports as copy2", PhotoExportSettings().fileName(for: copy, number: 0) == "A-copy2"
               && PhotoCatalog.displayName(copy) == "A.jpg (2)", "A-copy2; got \(PhotoExportSettings().fileName(for: copy, number: 0))")
+
+        let spot = CGPoint(x: 0.4, y: 0.6), older = CGPoint(x: 0.2, y: 0.1)
+        PhotoMasks.keep(CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 4, height: 4)), as: PhotoMasks.objectKey(a, spot))
+        PhotoMasks.keep(CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 4, height: 4)), as: "\(copy)|200|100")
+        check("a copy has its original's picked objects", PhotoMasks.hasObject(copy, at: spot) && PhotoMasks.hasObject(copy, at: older) && !PhotoMasks.hasObject(a, at: older))
 
         // Only the original goes into the file's sidecar (written a moment later).
         try? await Task.sleep(for: .milliseconds(1600))

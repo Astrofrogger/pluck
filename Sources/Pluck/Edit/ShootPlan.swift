@@ -131,24 +131,25 @@ enum ShootPlan {
         // A selects reel, not half the shoot: about a quarter of the shots, keeping the best of
         // each group first and then the highest scores.
         let budget = max(6, Int((Double(shots.count) * 0.25).rounded()))
-        if picks.count > budget {
-            var kept: [Pick] = []
-            for topic in topics {
-                if let best = picks.filter({ $0.topic == topic.name }).max(by: { ($0.shot.quality?.score ?? 0) < ($1.shot.quality?.score ?? 0) }),
-                   topic.shots.count > 1 {
-                    kept.append(best)
-                }
-            }
-            kept = Array(kept.sorted { ($0.shot.quality?.score ?? 0) > ($1.shot.quality?.score ?? 0) }.prefix(budget))
-            for pick in picks.sorted(by: { ($0.shot.quality?.score ?? 0) > ($1.shot.quality?.score ?? 0) }) where kept.count < budget {
-                if !kept.contains(where: { $0.path == pick.path && $0.shot.start == pick.shot.start }) { kept.append(pick) }
-            }
-            picks = kept
-        }
+        if picks.count > budget { picks = trimmed(picks, topics: topics, budget: budget) }
         // In the order they were filmed.
         picks.sort { ($0.path, $0.shot.start) < ($1.path, $1.shot.start) }
         let overview = await describe(topics, picks: picks, kind: kind)
         return Plan(topics: topics, picks: picks, overview: overview)
+    }
+
+    /// The best pick of each group, then the highest scores, up to `budget`.
+    static func trimmed(_ picks: [Pick], topics: [Topic], budget: Int) -> [Pick] {
+        func score(_ pick: Pick) -> Double { pick.shot.quality?.score ?? 0 }
+        var kept: [Pick] = []
+        func isKept(_ pick: Pick) -> Bool { kept.contains { $0.path == pick.path && $0.shot.start == pick.shot.start } }
+        // (Two groups can have the same name: then each gives its own best.)
+        for topic in topics where topic.shots.count > 1 {
+            if let best = picks.filter({ $0.topic == topic.name && !isKept($0) }).max(by: { score($0) < score($1) }) { kept.append(best) }
+        }
+        kept = Array(kept.sorted { score($0) > score($1) }.prefix(budget))
+        for pick in picks.sorted(by: { score($0) > score($1) }) where kept.count < budget && !isKept(pick) { kept.append(pick) }
+        return kept
     }
 
     /// Groups shots that show the same thing: each joins the group whose description it's

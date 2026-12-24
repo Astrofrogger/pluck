@@ -204,7 +204,8 @@ final class NetworkLibraries {
     // MARK: - Doing things there
 
     /// Sends a link to download on that Mac.
-    func send(link: String, to base: URL) async throws {
+    /// True: it's a playlist, and someone has to choose its videos on that Mac.
+    func send(link: String, to base: URL) async throws -> Bool {
         var request = URLRequest(url: base.appendingPathComponent("api/download"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -213,6 +214,7 @@ final class NetworkLibraries {
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw Failure.refused(String(decoding: data, as: UTF8.self))
         }
+        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["choose"] as? Bool == true
     }
 
     /// Copies a file from that Mac into this Mac's Downloads folder and Library.

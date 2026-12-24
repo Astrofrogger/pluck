@@ -70,6 +70,8 @@ final class RemoteRenderQueue {
     let file: URL
     private let automatic: Bool
     private(set) var items: [Item] = []
+    /// Done renders whose preview was being made when Pluck quit.
+    @ObservationIgnored private(set) var previewsCut: [UUID] = []
     @ObservationIgnored private var worker: Task<Void, Never>?
 
     var isBusy: Bool { items.contains { $0.state == .preparing || $0.state == .rendering } }
@@ -80,7 +82,10 @@ final class RemoteRenderQueue {
         items = (try? JSONDecoder().decode([Item].self, from: Data(contentsOf: file))) ?? []
         // Cut short while getting ready: from the start again. A render that was going is followed again.
         for index in items.indices where items[index].state == .preparing { items[index].state = .queued }
+        // (A preview cut short is made again.)
+        previewsCut = items.filter { $0.making && $0.state == .done }.map(\.id)
         for index in items.indices { items[index].making = false }
+        if automatic, !previewsCut.isEmpty { Task { for id in previewsCut { await makePreview(id) } } }
         if automatic, items.contains(where: \.open) { Task { self.pump() } }
     }
 
@@ -188,7 +193,8 @@ final class RemoteRenderQueue {
             // Fonts and effects as this Mac has them now (the editor's Mac checked before sending; they may differ).
             if item.anyway != true { problems += RemoteMissing.problems(inspected).prefix(20) }
             guard problems.isEmpty else {
-                update(id) { $0.state = .problems; $0.problems = problems }
+                // (Cancelled meanwhile stays cancelled.)
+                update(id) { if $0.state == .preparing { $0.state = .problems; $0.problems = problems } }
                 return
             }
             let target = try RemoteResolveProject.renderFolder(share: item.share ?? item.proxies.first?.share, project: item.projectName, for: device)

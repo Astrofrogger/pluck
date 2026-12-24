@@ -26,6 +26,7 @@ struct DeliverProjectView: View {
     /// ⌘-clicked cards, for Set Status, Move and Share.
     @State private var chosen: Set<UUID> = []
     @State private var info: UUID?
+    @State private var removing: Removing?
     /// Footage just added, on its way to the NAS: where it goes there (the folder picker).
     @State private var toNAS: DeliverUploadDestination.Offer?
     /// The languages this Mac can transcribe (for the project's spoken language).
@@ -104,6 +105,12 @@ struct DeliverProjectView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
+        .confirmationDialog(Text(removing?.version == nil ? "Remove from the project?" : "Remove this version?"),
+                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { item in
+            Button("Remove", role: .destructive) {
+                if let version = item.version { store.removeVersion(version, of: item.asset) } else { store.remove(asset: item.asset) }
+            }
+        } message: { Text(verbatim: removes($0)) }
         .sheet(item: Binding(get: { info.map(DeliverProjectID.init) }, set: { info = $0?.id })) { DeliverFieldsSheet(asset: $0.id) }
         .sheet(isPresented: $arranging) { if let here { DeliverArrangeSheet(project: project, folder: here) } }
         .alert(Text(verbatim: problem ?? ""), isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) { Button("OK") {} }
@@ -117,9 +124,22 @@ struct DeliverProjectView: View {
         } catch { problem = String(localized: "This project is full.") }
     }
 
+    /// What Remove takes, asked first (nothing brings the comments back).
+    private struct Removing { var asset: UUID; var version: UUID? }
+
+    private func removes(_ removing: Removing) -> String {
+        let comments = store.comments(removing.asset).filter { removing.version == nil || $0.version == removing.version }.count
+        guard removing.version == nil, let asset = store.find(removing.asset)?.asset else {
+            return String(localized: "Its \(comments) comments go too. The original file stays where it is.")
+        }
+        return String(localized: "Its \(asset.versions.count) versions and \(comments) comments go. The original files stay where they are.")
+    }
+
     private func addVersion(_ url: URL, to asset: Deliver.Asset) {
-        guard let made = try? DeliverUploadDestination.addVersion(url, to: asset.id) else { return }
-        askNAS(.asset(asset.id, project: project), only: [made.id])
+        do {
+            guard let made = try DeliverUploadDestination.addVersion(url, to: asset.id) else { return }
+            askNAS(.asset(asset.id, project: project), only: [made.id])
+        } catch { problem = String(localized: "This can’t have more versions.") }
     }
 
     /// With a NAS: new footage goes there, into the folder picked (the project's last one first), not only this Mac.
@@ -282,13 +302,13 @@ struct DeliverProjectView: View {
                 Spacer()
                 Menu {
                     ForEach(store.statusList, id: \.self) { status in
-                        Button(DeliverStatusPill.title(status)) { for id in chosen { store.setStatus(status, of: id, by: DeliverSettings.author) } }
+                        Button(DeliverStatusPill.title(status)) { store.setStatus(status, of: Array(chosen), by: DeliverSettings.author) }
                     }
                 } label: { StudioMenuLabel(title: String(localized: "Set Status")) }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                 Menu {
-                    Button("Top of the Project") { for id in chosen { store.move(asset: id, to: nil) } }
-                    ForEach(content.folders) { item in Button { for id in chosen { store.move(asset: id, to: item.id) } } label: { Text(verbatim: item.name) } }
+                    Button("Top of the Project") { store.move(assets: Array(chosen), to: nil) }
+                    ForEach(content.folders) { item in Button { store.move(assets: Array(chosen), to: item.id) } label: { Text(verbatim: item.name) } }
                 } label: { StudioMenuLabel(title: String(localized: "Move")) }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                 Button("Share Selected…") {
@@ -347,7 +367,7 @@ struct DeliverProjectView: View {
             panel.canChooseDirectories = false
             if panel.runModal() == .OK, let url = panel.url { addVersion(url, to: asset) }
         }
-        Button("Reveal in Finder") { if let url = store.original(asset.current) { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
+        Button("Reveal in Finder") { if let url = store.reachable(asset.current) { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
         Menu("Set Status") {
             ForEach(store.statusList, id: \.self) { status in
                 Button(DeliverStatusPill.title(status)) { store.setStatus(status, of: asset.id, by: DeliverSettings.author) }
@@ -358,7 +378,7 @@ struct DeliverProjectView: View {
                 ForEach(asset.versions.reversed()) { version in
                     Menu(String(localized: "Version \(version.number)")) {
                         Button("Make Current") { store.makeCurrent(version.id, of: asset.id) }
-                        Button("Remove from Stack") { store.removeVersion(version.id, of: asset.id) }
+                        Button("Remove from Stack…") { removing = .init(asset: asset.id, version: version.id) }
                     }
                 }
             }
@@ -368,11 +388,11 @@ struct DeliverProjectView: View {
             Button(asset.current.transcribed == nil ? "Make Transcript" : "Make Transcript Again") { copies.enqueueTranscript(asset: asset.id, version: asset.current.id) }
         }
         Divider()
-        Button("Remove from Project", role: .destructive) { store.remove(asset: asset.id) }
+        Button("Remove from Project…", role: .destructive) { removing = .init(asset: asset.id) }
     }
 
     private func move(_ ids: [String], to folder: UUID) -> Bool {
-        for id in ids.compactMap(UUID.init(uuidString:)) where store.find(id)?.project == project { store.move(asset: id, to: folder) }
+        store.move(assets: ids.compactMap(UUID.init(uuidString:)).filter { store.find($0)?.project == project }, to: folder)
         return true
     }
 
@@ -409,6 +429,7 @@ struct DeliverAssetCard<Actions: View>: View {
     @State private var store = DeliverStore.shared
     @State private var scrub: Double?
     @State private var strip: CGImage?
+    @State private var scrubbing = false
     @State private var hovering = false
 
     var body: some View {
@@ -427,8 +448,11 @@ struct DeliverAssetCard<Actions: View>: View {
                     .onContinuousHover { phase in
                         if case .active(let point) = phase, asset.kind == .video {
                             scrub = min(max(point.x / max(geometry.size.width, 1), 0), 0.999)
-                            if strip == nil { strip = Self.strip(store.copies(asset.current.id)) }
+                            if !scrubbing { scrubbing = true }
                         } else { scrub = nil }
+                    }
+                    .task(id: scrubbing ? asset.current.id : nil) {
+                        if scrubbing { strip = await DeliverPictures.load("strip.jpg", asset, asset.current, side: 0) }
                     }
                 }
                 .aspectRatio(16 / 9, contentMode: .fit)
@@ -441,7 +465,7 @@ struct DeliverAssetCard<Actions: View>: View {
             }
             .overlay(alignment: .bottomLeading) {
                 // A render found in a watched folder and not shared yet (§13.4).
-                if let found = DeliverWatch.shared.found.first(where: { $0.asset == asset.id }) {
+                if let found = DeliverWatch.shared.found.first(where: { $0.asset == asset.id && !DeliverWatch.shared.sharing.contains($0.path) }) {
                     Button { DeliverWatch.shared.accept(found.path) } label: { StudioChip(text: Text("v\(found.number) found · Share"), colour: Design.Brand.pink, tinted: true) }
                         .buttonStyle(.plain).padding(8)
                 }
@@ -533,10 +557,6 @@ struct DeliverAssetCard<Actions: View>: View {
         guard let strip else { return nil }
         let index = Int(x * 100), width = strip.width / 10, height = strip.height / 10
         return strip.cropping(to: CGRect(x: index % 10 * width, y: index / 10 * height, width: width, height: height))
-    }
-
-    static func strip(_ folder: URL) -> CGImage? {
-        NSImage(contentsOf: folder.appendingPathComponent("strip.jpg"))?.cgImage(forProposedRect: nil, context: nil, hints: nil)
     }
 }
 

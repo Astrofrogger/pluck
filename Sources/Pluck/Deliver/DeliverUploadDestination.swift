@@ -33,15 +33,14 @@ enum DeliverUploadDestination {
     /// the rest as files here (the caller then offers those to the NAS). Returns the assets made here, from local files.
     @discardableResult
     static func add(_ urls: [URL], to project: UUID, folder: UUID?, store: DeliverStore = .shared, hosts: [Deliver.Host]? = nil) throws -> [Deliver.Asset] {
-        var local: [URL] = []
+        var local: [URL] = [], references: [(name: String, kind: Deliver.Kind, path: String, size: Int64)] = []
         for url in urls {
             let isFolder = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
             guard !isFolder, let reference = nasReference(url.path, hosts: hosts) else { local.append(url); continue }
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-            for made in store.addReferences([(name: url.deletingPathExtension().lastPathComponent, kind: DeliverStore.kind(url), path: reference, size: size)], to: project) {
-                if folder != nil { store.move(asset: made.id, to: folder) }
-            }
+            references.append((name: url.deletingPathExtension().lastPathComponent, kind: DeliverStore.kind(url), path: reference, size: size))
         }
+        if !references.isEmpty { store.addReferences(references, to: project, folder: folder) }
         return local.isEmpty ? [] : try store.add(local, to: project, folder: folder)
     }
 
@@ -535,18 +534,56 @@ final class DeliverShareQueue {
         return !["checksum", "space", "exists", "limit", "scope", "notFound", "tooLarge", "invalid", "auth", "removed", "pin"].contains(code)
     }
 
+    /// One that waiting can't help (refused, full, the file gone) stops waiting: the file goes into the project from this
+    /// Mac, as when Share can't send it, and the alert offers Try Again.
+    private func giveUp(_ entry: Entry, _ error: Error, host: Deliver.Host) {
+        guard entries.contains(where: { $0.id == entry.id }) else { return }
+        entries.removeAll { $0.id == entry.id }
+        save()
+        let file = URL(fileURLWithPath: entry.file), here = FileManager.default.fileExists(atPath: entry.file)
+        let why = !here ? String(localized: "The original can’t be found")
+            : (error as? Deliver.Failure)?.code == "space" ? String(localized: "There isn’t enough space on the NAS.")
+            : String(localized: "The upload to \(host.name) didn’t finish.")
+        var asset = entry.asset.flatMap { store.find($0)?.asset.id }, version = entry.version
+        if version == nil, here {
+            if let asset { version = (try? store.addVersion(file, to: asset))?.id }
+            else if let made = (try? store.add([file], to: entry.project, folder: nil))?.first { (asset, version) = (made.id, made.current.id) }
+        }
+        DeliverUploads.shared.fail(.init(version: version ?? entry.id, asset: asset ?? entry.id, host: host.id, folder: entry.upload.folder, name: entry.name, why: why),
+                                   project: entry.project, host: host)
+    }
+
+    @ObservationIgnored private var running = false
+
     /// Sends what's waiting for each server that answers now; returns how many went.
     @discardableResult
     func attempt() async -> Int {
+        guard !running else { return 0 } // (Try Again beside the round that's on: the same file would go twice)
+        running = true
+        defer { running = false }
         var sent = 0
         for entry in entries {
             guard let host = publish.host(entry.upload.host) else { continue }
+            if !FileManager.default.fileExists(atPath: entry.file), entry.onBackup == nil {
+                // On a drive that isn't connected: it waits; gone from one that is: said.
+                let parts = entry.file.split(separator: "/")
+                if parts.first == "Volumes", parts.count > 1, !FileManager.default.fileExists(atPath: "/Volumes/\(parts[1])") { continue }
+                giveUp(entry, Deliver.Failure("notFound"), host: host)
+                continue
+            }
             var path: String?
+            var refused: Error?
+            func trying<T>(_ work: () async throws -> T) async -> T? {
+                do { return try await work() } catch {
+                    if !Self.waitable(error) { refused = error }
+                    return nil
+                }
+            }
             // A folder on the NAS's share here: copied over the share once it's connected again (the server isn't asked).
             let toShare = entry.upload.folder.hasPrefix("/")
             let up = toShare ? false : (try? await ReviewHostClient.ask(host, ["op": "roots"])) != nil
             if toShare {
-                path = try? await DeliverUploads.shared.upload(URL(fileURLWithPath: entry.file), to: entry.upload.folder + "/" + entry.name, host: host, attempts: 1)
+                path = await trying { try await DeliverUploads.shared.upload(URL(fileURLWithPath: entry.file), to: entry.upload.folder + "/" + entry.name, host: host, attempts: 1) }
             } else if let id = entry.onBackup {
                 // On the backup: the backup moves it to the main once it's back; the main says where it went.
                 guard up, let item = (try? await DeliverOutage.delivered(host))?.first(where: { $0.id == id }) else { continue }
@@ -555,6 +592,7 @@ final class DeliverShareQueue {
                     if path == nil { continue }
                 } else { path = item.path }
             } else if !up {
+                // (Refused by the backup: it still waits for the main.)
                 guard entry.viaBackup == true, DeliverOutage.backup(for: host) != nil,
                       let id = try? await DeliverOutage.upload(URL(fileURLWithPath: entry.file), folder: entry.upload.folder, main: host),
                       let index = entries.firstIndex(where: { $0.id == entry.id }) else { continue }
@@ -562,9 +600,12 @@ final class DeliverShareQueue {
                 save()
                 continue
             } else {
-                path = try? await DeliverUploads.shared.upload(URL(fileURLWithPath: entry.file), to: entry.upload.folder + "/" + entry.name, host: host, attempts: 2)
+                path = await trying { try await DeliverUploads.shared.upload(URL(fileURLWithPath: entry.file), to: entry.upload.folder + "/" + entry.name, host: host, attempts: 2) }
             }
-            guard let path else { continue }
+            guard let path else {
+                if let refused { giveUp(entry, refused, host: host) }
+                continue
+            }
             // (Cancelled while it was on its way: the file stays on the NAS, nothing is added.)
             guard entries.contains(where: { $0.id == entry.id }) else { continue }
             if path.hasPrefix("/") {

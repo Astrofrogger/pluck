@@ -171,6 +171,7 @@ extension EditSelfTest {
         check("undo keeps 100 steps", undos == 100, "100; got \(undos)")
 
         await liveLog(folder: folder, manager: manager)
+        logKeepsOwnWords(folder: folder)
         await stems(folder: folder)
     }
 
@@ -185,6 +186,53 @@ extension EditSelfTest {
         check("live recorder log doesn't block it", session.state != .recording, "ended; still recording after 15 s")
         session.stop()
 
+        // A recorder that breaks off: what came in is kept, and it says why. One that never started leaves nothing.
+        let broken = LiveSession(), cut = folder.appendingPathComponent("cut.ts")
+        broken.manager = manager
+        broken.start("/bin/sh", ["-c", "echo 'ERROR: the stream went away' >&2; echo x > '\(cut.path)'; exit 1"], writing: cut)
+        check("a live recording asks before quitting", AppDelegate.runningWork["live"] != nil)
+        for _ in 0..<40 where broken.state == .recording { try? await Task.sleep(for: .milliseconds(100)) }
+        check("a live recording that broke off says so", broken.recordingProblem?.contains("went away") == true && FileManager.default.fileExists(atPath: cut.path)
+              && AppDelegate.runningWork["live"] == nil, "the error; got \(broken.recordingProblem ?? "nothing")")
+        broken.stop()
+        let never = LiveSession(), nothing = folder.appendingPathComponent("never.ts")
+        never.manager = manager
+        never.start("/bin/sh", ["-c", "echo 'ERROR: not live' >&2; exit 1"], writing: nothing)
+        for _ in 0..<40 where never.state == .recording { try? await Task.sleep(for: .milliseconds(100)) }
+        never.stop()
+        let left = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix("never") }
+        check("a live recording that never started leaves no file", left.isEmpty, "none; got \(left)")
+        // Recorded from the start, YouTube's picture and sound are joined under another name.
+        let asked = folder.appendingPathComponent("start.ts")
+        try? Data("x".utf8).write(to: asked.appendingPathExtension("mp4"))
+        check("a joined recording is found", LiveSession.joined(asked).lastPathComponent == "start.mp4")
+        // New downloads are looked at until that's switched off.
+        let suite = "pluck-selftest-auto-\(UUID().uuidString)"
+        if let defaults = UserDefaults(suiteName: suite) {
+            let first = VisualIndexer.isAutomatic(defaults)
+            defaults.set(false, forKey: VisualIndexer.autoKey)
+            check("new downloads are looked at until it's switched off", first && !VisualIndexer.isAutomatic(defaults))
+            defaults.removePersistentDomain(forName: suite)
+        }
+        // Quitting asks only while something runs, never in the way of an update or a test.
+        check("quitting asks only for running work", AppDelegate.asksBeforeQuitting(work: ["live": "x"], updating: false, testing: false)
+              && !AppDelegate.asksBeforeQuitting(work: [:], updating: false, testing: false)
+              && !AppDelegate.asksBeforeQuitting(work: ["live": "x"], updating: true, testing: false)
+              && !AppDelegate.asksBeforeQuitting(work: ["live": "x"], updating: false, testing: true))
+        // A marked timeline's clip fills its frames, whatever its own rate.
+        let gaps = (1...2000).filter { frames in
+            let source = MarkedTimeline.sourceLength(frames, rate: 25, clipRate: 29.97)
+            return Int((Double(source) / 29.97 * 25).rounded()) != frames
+        }
+        check("marked timeline clips leave no gaps", gaps.isEmpty, "none; got \(gaps.prefix(5))")
+        // Two groups with one name each keep their own best shot.
+        func shot(_ start: Double) -> VisualIndex.Shot { VisualIndex.Shot(start: start, end: start + 2, description: "", keywords: [], framing: VisualIndex.Framing.allCases[0], movement: .still) }
+        let shots = (0..<4).map { shot(Double($0) * 10) }
+        let picks = shots.map { ShootPlan.Pick(path: "/a.mov", shot: $0, topic: "Same") }
+        let topics = [ShootPlan.Topic(name: "Same", shots: [("/a.mov", shots[0]), ("/a.mov", shots[1])]), ShootPlan.Topic(name: "Same", shots: [("/a.mov", shots[2]), ("/a.mov", shots[3])])]
+        let kept = ShootPlan.trimmed(picks, topics: topics, budget: 2)
+        check("shoot plan picks no shot twice", kept.count == 2 && Set(kept.map(\.shot.start)).count == 2, "2 shots; got \(kept.map(\.shot.start))")
+
         LiveSession.stallAfter = 1
         defer { LiveSession.stallAfter = 60 }
         let quiet = LiveSession()
@@ -193,6 +241,49 @@ extension EditSelfTest {
         for _ in 0..<40 where quiet.transcriptionProblem == nil { try? await Task.sleep(for: .milliseconds(250)) }
         check("stalled recording shows a problem", quiet.transcriptionProblem != nil, "a problem; got none")
         quiet.stop()
+    }
+
+    /// The log script Resolve gets, run twice by the Mac's python3 against a stand-in for Resolve (its clips in a file):
+    /// a description of your own stays, Pluck's own is renewed.
+    private static func logKeepsOwnWords(folder: URL) {
+        let state = folder.appendingPathComponent("state.json")
+        try? """
+        import json, os
+        P = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+        S = json.load(open(P))
+        class It:
+            def __init__(self, d=None): self.d = d
+            def __getattr__(self, name): return lambda *a: It()
+            def GetName(self): return "P"
+            def GetClipList(self): return [It(d) for d in S]
+            def GetSubFolderList(self): return []
+            def GetClipProperty(self, k): return self.d["path"]
+            def GetMetadata(self): return dict(self.d["meta"])
+            def GetThirdPartyMetadata(self): return dict(self.d["third"])
+            def SetMetadata(self, m): self.d["meta"].update(m); json.dump(S, open(P, "w"))
+            def SetThirdPartyMetadata(self, m): self.d["third"].update(m); json.dump(S, open(P, "w"))
+            def DeleteMarkerByCustomData(self, c): return False
+        def scriptapp(name): return It()
+        """.write(to: folder.appendingPathComponent("DaVinciResolveScript.py"), atomically: true, encoding: .utf8)
+        try? #"[{"path":"/own","meta":{"Description":"mine"},"third":{}},{"path":"/new","meta":{},"third":{}}]"#.write(to: state, atomically: true, encoding: .utf8)
+        var said = ""
+        for words in ["one", "two"] {
+            let process = Process(), input = Pipe(), output = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = ["-B", "-c", ResolveBridge.script, folder.path]
+            process.standardInput = input
+            process.standardOutput = output
+            process.standardError = output
+            guard (try? process.run()) != nil else { break }
+            let clips = ["/own", "/new"].map { ["path": $0, "description": words] }
+            try? input.fileHandleForWriting.write(contentsOf: (try? JSONSerialization.data(withJSONObject: ["action": "logClips", "clips": clips])) ?? Data())
+            try? input.fileHandleForWriting.close()
+            said = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+        }
+        let list = (try? JSONSerialization.jsonObject(with: Data(contentsOf: state))) as? [[String: Any]] ?? []
+        let now = list.map { ($0["meta"] as? [String: Any])?["Description"] as? String ?? "" }
+        check("logging twice keeps your own description", now == ["mine", "two"], "mine, two; got \(now) \(said.suffix(300))")
     }
 
     /// 4. Stems come out a chunk at a time: with a stand-in model that hands the mix back as every

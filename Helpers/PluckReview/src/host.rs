@@ -67,6 +67,7 @@ struct HPeer {
     email: String,
     stills: VecDeque<Instant>,
     beacons: VecDeque<Instant>,
+    moves: VecDeque<Instant>, // viewing, name and identify
     fetches: HashMap<u64, Fetched>, // binary fetches in flight that need something when served
     pw: Value, // the link's passwordHash when this peer became ready: a change ends the session
     acct: accounts_ops::Acct, // signed in with a passkey (accounts plan)
@@ -343,6 +344,9 @@ fn jpeg_data_url(dir: &Path, rel: &Value) -> Option<String> {
 }
 
 /// Keep at most `max` times within `per`; false (and nothing recorded) when that's used up.
+/// `viewing`, `name` and `identify` per minute from one browser (faster than anyone clicks).
+const MOVES: usize = 120;
+
 fn rate(q: &mut VecDeque<Instant>, per: Duration, max: usize) -> bool {
     let since = Instant::now().checked_sub(per);
     q.retain(|t| since.is_none_or(|s| *t > s));
@@ -422,8 +426,8 @@ impl Host {
         for f in std::fs::read_dir(h.pending_dir()).into_iter().flatten().flatten() {
             h.unlogged.extend(std::fs::read(f.path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()));
         }
+        h.reload(); // (first: how long activity is kept is in the manifest)
         h.compact();
-        h.reload();
         h
     }
 
@@ -673,8 +677,35 @@ impl Host {
         self.jobs.retain(|_, j| j["state"] != "failed");
         let by = self.ident.by();
         match self.save(&raw, &by) {
-            Ok(()) => json!({"ok": true, "missing": missing, "stale": stale, "storeSeq": self.raw["storeSeq"]}),
+            Ok(()) => {
+                if own { self.note_changed_fields(&base); }
+                json!({"ok": true, "missing": missing, "stale": stale, "storeSeq": self.raw["storeSeq"]})
+            }
             Err(e) => json!({"error": e}),
+        }
+    }
+
+    /// A status or field the log holds counts before the asset's own. A Mac up to 4.1.7 changes only the asset, so what it
+    /// changed is logged here; else a client keeps seeing the value from before.
+    fn note_changed_fields(&mut self, before: &Value) {
+        let assets = |m: &Value| -> std::collections::HashMap<String, Value> {
+            Self::arr(m, "projects").flat_map(|p| Self::arr(p, "assets")).filter_map(|a| Some((a["id"].as_str()?.to_owned(), a.clone()))).collect()
+        };
+        let (old, new) = (assets(before), assets(&self.raw));
+        let mut changed = vec![];
+        for (id, a) in &new {
+            let Some(was) = old.get(id) else { continue };
+            if self.status.get(id).is_some_and(|s| a["status"] != was["status"] && a["status"].is_string() && a["status"] != s.as_str()) {
+                changed.push((id.clone(), "status".to_owned(), a["status"].clone(), a["by"].clone()));
+            }
+            for (f, logged) in self.fields.get(id).into_iter().flatten() {
+                if a["fields"][f] != was["fields"][f] && a["fields"][f] != *logged {
+                    changed.push((id.clone(), f.clone(), a["fields"][f].clone(), a["by"].clone()));
+                }
+            }
+        }
+        for (asset, field, value, by) in changed {
+            self.append(json!({"field": {"id": uuid(), "asset": asset, "field": field, "value": value, "by": by, "at": now_iso()}}));
         }
     }
 
@@ -1178,6 +1209,7 @@ impl Host {
             o.remove("authorToken");
             o.remove("link");
             o.remove("deletedReplies"); // sync only
+            o.remove("fieldAt");
             // Stored {"👍":["<authorToken|owner>",…]} → [{"emoji","count","mine"}], in the fixed order.
             if let Some(r) = o.get("reactions").and_then(Value::as_object) {
                 let list: Vec<Value> = EMOJI.iter().filter_map(|e| {
@@ -1581,7 +1613,8 @@ impl Host {
                 let old = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
                 let newer = old.as_ref().is_none_or(|o| new["at"].as_str().unwrap_or("") > o["at"].as_str().unwrap_or(""));
                 if newer {
-                    if let Err(e) = std::fs::write(&path, new.to_string()) {
+                    let tmp = self.data.join("library.json.part");
+                    if let Err(e) = std::fs::write(&tmp, new.to_string()).and_then(|_| std::fs::rename(&tmp, &path)) {
                         return json!({"error": format!("can't write library.json: {e}")});
                     }
                 }
@@ -1647,7 +1680,7 @@ impl Host {
                     self.peers.insert(id.clone(), HPeer {
                         room: room.into(), nonce, fp_mac: fp_mac.into(), fp_browser: fp_browser.into(),
                         authed: false, ready: false, token: None, name: String::new(), wrong: 0, viewing: None, writes: VecDeque::new(),
-                        email: String::new(), stills: VecDeque::new(), beacons: VecDeque::new(), fetches: HashMap::new(), pw: Value::Null,
+                        email: String::new(), stills: VecDeque::new(), beacons: VecDeque::new(), moves: VecDeque::new(), fetches: HashMap::new(), pw: Value::Null,
                         ..Default::default()
                     });
                     self.send(&id, hello);
@@ -1786,16 +1819,22 @@ impl Host {
                 if let Some(e) = m["email"].as_str().filter(|_| p.acct.person.is_none()) {
                     p.email = clean(e, 120);
                 }
-                self.presence(&room);
+                if rate(&mut p.moves, Duration::from_secs(60), MOVES) {
+                    self.presence(&room);
+                }
                 Ok(if t == "identify" { json!({"ok": true}) } else { json!({}) })
             }
             "viewing" => {
                 let a = m["asset"].as_str().filter(|a| self.asset_in_scope(link, a).is_some()).map(str::to_owned);
                 let changed = self.peers[peer].viewing != a;
-                self.peers.get_mut(peer).unwrap().viewing = a.clone();
-                self.presence(&room);
-                if let (true, Some(a)) = (changed, a) {
-                    self.activity(peer, "viewed", json!(a), Value::Null, Value::Null);
+                let p = self.peers.get_mut(peer).unwrap();
+                p.viewing = a.clone();
+                // Over the limit it's still answered, only not told to the others nor logged.
+                if rate(&mut p.moves, Duration::from_secs(60), MOVES) {
+                    self.presence(&room);
+                    if let (true, Some(a)) = (changed, a) {
+                        self.activity(peer, "viewed", json!(a), Value::Null, Value::Null);
+                    }
                 }
                 Ok(json!({}))
             }
@@ -2522,10 +2561,13 @@ impl Host {
         let mut entry = entry;
         for k in ["comment", "deleted"] {
             if let Some(x) = entry.get_mut(k) {
-                let prev = self.comments.iter().find(|c| c["id"] == x["id"]).and_then(|c| c["rev"].as_u64()).unwrap_or(0);
-                x["rev"] = json!(prev + 1);
+                let prev = self.comments.iter().find(|c| c["id"] == x["id"]);
+                x["rev"] = json!(prev.and_then(|c| c["rev"].as_u64()).unwrap_or(0) + 1);
                 x["at"] = json!(now_iso());
                 x["by"] = json!(self.ident.by());
+                if let (Some(prev), "comment") = (prev, k) {
+                    crate::store::stamp_comment(prev, x);
+                }
             }
         }
         let before = self.comments.iter().find(|c| c["id"] == entry["comment"]["id"]).cloned();
@@ -3825,6 +3867,52 @@ mod tests {
         h.entries.push(json!({"seq": 90_002, "activity": {"link": "L3", "at": at(10), "kind": "opened"}}));
         h.compact();
         assert_eq!(l3(&h), 1, "only the 10-day-old one stays");
+        // DE-8: a restart goes by the manifest's setting too, not the default 90 days.
+        m["activityDays"] = json!(180);
+        h.publish(&m, &json!({}));
+        h.append(json!({"activity": {"id": "X120", "link": "L3", "at": at(120), "kind": "opened"}}));
+        let (tx, _rx2) = mpsc::unbounded_channel();
+        let again = Host::new(&h.data, Arc::new(Roots(vec![])), tx, None);
+        assert!(again.entries.iter().any(|e| e["activity"]["id"] == "X120"), "120 days old, kept for 180");
+    }
+
+    /// DE-14: a browser that floods `viewing` and `name` is still answered and stays connected, but isn't logged on and on.
+    #[test]
+    fn viewing_is_answered_but_not_logged_without_end() {
+        let (mut h, mut rx) = test_host();
+        h.publish(&sample(json!([link("L1", "R1", json!({"kind": "project", "id": "P"}))])), &json!({}));
+        named_peer(&mut h, "p1", "R1", "t1", "Anna");
+        cmds(&mut rx);
+        for i in 0..400u64 {
+            h.request("p1", &json!({"id": 10 + i, "t": "viewing", "asset": if i % 2 == 0 { "A" } else { "B" }}));
+        }
+        h.request("p1", &json!({"id": 900, "t": "name", "name": "Anna B"}));
+        let out = sent(&mut rx);
+        assert!((10..410).chain([900]).all(|id| out.iter().any(|s| s["msg"]["re"] == id && s["msg"].get("error").is_none())), "every one answered");
+        assert_eq!(h.entries.iter().filter(|e| e["activity"]["kind"] == "viewed").count(), MOVES);
+        assert_eq!((h.peers["p1"].viewing.as_deref(), h.peers["p1"].name.as_str()), (Some("B"), "Anna B"), "and it's where it says");
+    }
+
+    /// DE-13: a browser's complete and the editor's edit of the same comment, made at once, both stay.
+    #[test]
+    fn a_complete_and_an_edit_at_once_both_stay() {
+        let (mut h, mut rx) = test_host();
+        let mut t = link("L1", "R1", json!({"kind": "project", "id": "P"}));
+        t["audience"] = json!("team");
+        h.publish(&sample(json!([t])), &json!({}));
+        named_peer(&mut h, "p1", "R1", "t1", "Anna");
+        let c = json!({"id": "C1", "asset": "A", "version": "V", "text": "Old", "author": "Dee", "replies": [], "completed": false,
+            "created": "2026-01-01T09:00:00Z", "rev": 1, "at": "2026-01-01T09:00:00Z", "by": "M"});
+        h.sync(&json!({"op": "append", "entries": [{"comment": c}]}));
+        h.request("p1", &json!({"id": 5, "t": "comment-complete", "comment": "C1", "completed": true}));
+        let shown = answer(&mut rx, "p1", 5);
+        assert!(shown["comment"]["completed"] == true && shown["comment"].get("fieldAt").is_none(), "{shown}");
+        let mut edit = c.clone();
+        (edit["text"], edit["rev"], edit["at"]) = (json!("New"), json!(2), json!("2099-01-01T00:00:00Z"));
+        crate::store::stamp_comment(&c, &mut edit);
+        h.sync(&json!({"op": "append", "entries": [{"comment": edit}]}));
+        let now = h.comments.iter().find(|x| x["id"] == "C1").unwrap();
+        assert_eq!((&now["text"], &now["completed"]), (&json!("New"), &json!(true)));
     }
 
     #[test]
@@ -4251,6 +4339,28 @@ mod tests {
         h.sync(&json!({"op": "publish", "merge": true, "manifest": {"format": 1}, "tombstones": [{"kind": "asset", "id": "B", "project": "P", "rev": 9, "at": now_iso(), "by": "M"}]}));
         let c = h.sync(&json!({"op": "changes", "since": seq}));
         assert_eq!((c["removed"][0]["id"].clone(), c["assets"].as_array().unwrap().len()), (json!("B"), 0));
+    }
+
+    #[test]
+    fn a_status_an_older_mac_publishes_counts_over_the_log() {
+        let (mut h, _rx) = test_host();
+        let publish = |h: &mut Host, rev: u64, status: &str| {
+            let mut m = sample(json!([]));
+            m["projects"][0]["rev"] = json!(1);
+            m["projects"][0]["assets"][0]["rev"] = json!(rev);
+            m["projects"][0]["assets"][0]["status"] = json!(status);
+            h.sync(&json!({"op": "publish", "merge": true, "manifest": m, "tombstones": []}));
+        };
+        let shown = |h: &Host| h.status_of(&h.raw["projects"][0]["assets"][0]);
+        publish(&mut h, 5, "inReview");
+        h.sync(&json!({"op": "append", "entries": [{"field": {"id": "f1", "asset": "A", "field": "status", "value": "approved", "by": "Anna", "at": now_iso()}}]}));
+        publish(&mut h, 6, "inReview");
+        assert_eq!(shown(&h), "approved", "a publish that doesn't touch the status leaves what the client set");
+        publish(&mut h, 7, "needsChanges");
+        assert_eq!(shown(&h), "needsChanges", "a status changed on the asset counts");
+        let lines = h.entries.len();
+        publish(&mut h, 8, "needsChanges");
+        assert_eq!(h.entries.len(), lines, "and is logged once");
     }
 
     #[test]

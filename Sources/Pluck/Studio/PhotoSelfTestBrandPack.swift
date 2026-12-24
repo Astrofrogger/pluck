@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import ImageIO
 
 /// Brand Pack's presets (-PluckScreenshotOnly brandpack): every preset, for every kind of graphic
@@ -57,6 +58,41 @@ extension PhotoSelfTest {
         let a = MotionPreset.all[0].style(BrandPalette(colours: [MotionColor(r: 0.8, g: 0.1, b: 0.1)]))
         let b = MotionPreset.all[0].style(BrandPalette(colours: [MotionColor(r: 0.1, g: 0.6, b: 0.2)]))
         check("brandpack: presets follow the palette", a.accent != b.accent)
+        // A dark brand's words straight on the picture are white, also in the Fusion title.
+        if let template = MotionTemplate.all.first(where: { $0.id == "editorial" }) {
+            var dark = MotionStyle(), white = dark
+            dark.text = MotionColor(r: 0.05, g: 0.05, b: 0.05)
+            white.text = .white
+            let made = FusionExport.macro(template, style: dark, placement: template.placement)
+            check("brandpack: Fusion title over the picture reads", made != nil && made == FusionExport.macro(template, style: white, placement: template.placement))
+        }
+        // An H.264 logo video without a background chosen: on the colour the logo reads on.
+        if let ffmpeg = AppDelegate.shared?.manager.tool("ffmpeg") {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-logoback-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            for (item, light) in zip(logos, [true, false]) {
+                guard let logo = testLogo(item.colours) else { continue }
+                let plan = logo.plan(logo.suggestedStyle, outro: .none, length: 1)
+                let made = try? await LogoAnimatorView.write(.reveal, logo, plan: plan, folder: folder, name: item.name, size: CGSize(width: 320, height: 180), frameRate: 25,
+                                                             background: nil, file: .h264, sound: .none, feel: logo.profile.personality(), ffmpeg: ffmpeg) { _ in }
+                var corner = -1
+                if let made, let frame = try? await AVAssetImageGenerator(asset: AVURLAsset(url: made)).image(at: .zero).image {
+                    corner = NSBitmapImageRep(cgImage: frame).colorAt(x: 4, y: 4).map { Int($0.brightnessComponent * 255) } ?? -1
+                }
+                check("brandpack: \(item.name) logo on a background it reads on (H.264)", light ? corner > 240 : (5...40).contains(corner), "\(corner)")
+            }
+            check("brandpack: a file with transparency stays transparent", testLogo(logos[0].colours).map { LogoAnimatorView.background(nil, file: .automatic, logo: $0) == nil } == true)
+            // An encoder that stops by itself: its own message, and no half file.
+            let broken = folder.appendingPathComponent("broken.mov"), stub = folder.appendingPathComponent("ffmpeg")
+            try? "#!/bin/sh\nfor last; do :; done\necho half > \"$last\"\necho 'No space left on device' >&2\nexit 1\n".write(to: stub, atomically: true, encoding: .utf8)
+            chmod(stub.path, 0o755)
+            var said = ""
+            do {
+                try await LogoAnimation.writeVideo(to: broken, size: CGSize(width: 640, height: 360), frameRate: 25, length: 1, transparent: true, ffmpeg: stub.path, progress: { _ in }) { _, _ in }
+            } catch { said = error.localizedDescription }
+            check("brandpack: a full disk is said, no half file left", said.contains("No space left") && !FileManager.default.fileExists(atPath: broken.path), said)
+        }
         note("brandpack sheets: \(out.appendingPathComponent("brandpack-sheet-dark.png").path)")
     }
 

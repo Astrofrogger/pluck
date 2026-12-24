@@ -11,12 +11,15 @@ enum OffloadReport {
     /// Written into every copy that's still connected.
     @MainActor static func write(_ job: OffloadJob) {
         Task {
-            let first = job.targets.first { FileManager.default.fileExists(atPath: $0) }
+            let first = await Task.detached { job.targets.first { FileManager.default.fileExists(atPath: $0) } }.value
             let pictures = await thumbnails(job, in: first)
+            // (Drawn here: AppKit's text. Written off the main thread: a slow or gone drive never stalls the window.)
             let data = pdf(job, pictures: pictures)
-            for target in job.targets where FileManager.default.fileExists(atPath: target) {
-                try? data.write(to: URL(fileURLWithPath: target).appendingPathComponent(fileName(job)), options: .atomic)
-            }
+            await Task.detached(priority: .utility) {
+                for target in job.targets where FileManager.default.fileExists(atPath: target) {
+                    try? data.write(to: URL(fileURLWithPath: target).appendingPathComponent(fileName(job)), options: .atomic)
+                }
+            }.value
         }
     }
 
@@ -89,6 +92,7 @@ enum OffloadReport {
             (String(localized: "Checksum"), "xxHash64 · " + String(localized: "every copy read back from the drive")
                 + (job.checkedAgainstMHL.map { " · " + String(localized: "\($0) files checked against the MHL they came with") } ?? "")),
             (String(localized: "Result"), problems > 0 ? String(localized: "\(problems) files couldn’t be copied.")
+                : job.grew == true ? String(localized: "The card has new files that aren’t copied yet.")
                 : job.partial == true ? String(localized: "Every video and sound file matches on every drive. Only those were copied: the card isn’t complete here.")
                 : String(localized: "Every file matches on every drive.")),
         ]
@@ -191,11 +195,16 @@ struct OffloadCheck: Identifiable, Equatable {
     var changed: [String] = []
     var missing: [String] = []
     var extra: [String] = []
+    /// Files that are there but couldn't be read to the end.
+    var unreadable: [String] = []
     /// Checksums Pluck can't work out (xxh3, xxh128).
     var unchecked = 0
     var problem: String?
 
-    var isGood: Bool { finished && problem == nil && changed.isEmpty && missing.isEmpty }
+    /// Every file on the list read back the same: one that couldn't be read or checked isn't good.
+    var isGood: Bool {
+        finished && problem == nil && matched > 0 && unchecked == 0 && changed.isEmpty && missing.isEmpty && unreadable.isEmpty
+    }
 }
 
 /// The files and checksums in a folder's MHL files: MHL 1.1 next to the files, or ASC MHL 2 in its
@@ -208,27 +217,33 @@ enum MHL {
         var hash: String
     }
 
-    static func items(in folder: URL) -> [Item]? {
+    static func items(in folder: URL) -> [Item]? { read(in: folder)?.items }
+
+    /// The same, with the lists that can't be read to their end (cut off or damaged: files can be missing from them).
+    static func read(in folder: URL) -> (items: [Item], damaged: [String])? {
         let manager = FileManager.default
         var lists: [URL] = []
         let ascmhl = folder.appendingPathComponent("ascmhl")
         for place in [folder, ascmhl] {
             let found = (try? manager.contentsOfDirectory(at: place, includingPropertiesForKeys: nil)) ?? []
-            lists += found.filter { $0.pathExtension.lowercased() == "mhl" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            // (Not the "._" files macOS leaves on some shares.)
+            lists += found.filter { $0.pathExtension.lowercased() == "mhl" && !$0.lastPathComponent.hasPrefix("._") }.sorted { $0.lastPathComponent < $1.lastPathComponent }
         }
         guard !lists.isEmpty else { return nil }
-        var byPath: [String: Item] = [:]
+        var byPath: [String: Item] = [:], damaged: [String] = []
         for list in lists {
             let reader = Reader()
             let parser = XMLParser(contentsOf: list)
             parser?.delegate = reader
-            parser?.parse()
+            if parser?.parse() != true { damaged.append(list.lastPathComponent) }
             for item in reader.items { byPath[item.path] = item }
         }
-        return byPath.values.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        return (byPath.values.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }, damaged)
     }
 
-    /// The hash kinds Pluck can check, in the order it prefers them.
+    /// The hash kinds Pluck can work out.
+    static let computable: Set<String> = ["xxhash64be", "xxhash64", "xxh64", "md5", "sha1", "c4"]
+    /// The hash kinds Pluck knows, in the order it prefers them.
     private static let kinds = ["xxhash64be", "xxhash64", "xxh64", "md5", "sha1", "xxh3", "xxh128", "c4"]
 
     private final class Reader: NSObject, XMLParserDelegate {
@@ -265,7 +280,7 @@ enum MHL {
 
     /// A file's checksum of this kind, or nil when Pluck can't work it out.
     static func hash(_ path: String, kind: String, progress: (Int64) -> Void, stopped: () -> Bool) -> String? {
-        guard ["xxhash64be", "xxhash64", "xxh64", "md5", "sha1", "c4"].contains(kind), let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        guard computable.contains(kind), let handle = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? handle.close() }
         _ = fcntl(handle.fileDescriptor, F_NOCACHE, 1)
         var xxh = XXH64(), md5 = Insecure.MD5(), sha1 = Insecure.SHA1(), sha512 = SHA512()

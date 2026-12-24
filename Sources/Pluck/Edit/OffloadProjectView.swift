@@ -74,7 +74,10 @@ struct OffloadProjectSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button(isNew ? "Create" : "Done") {
                     let store = OffloadProjects.shared
-                    store.save(cleaned)
+                    // (With the cameras learned while this was open.)
+                    var made = cleaned
+                    if let now = store.project(made.id) { made.cameras = now.cameras }
+                    store.save(made)
                     if isNew { store.active = project.id }
                     dismiss()
                 }
@@ -193,7 +196,9 @@ struct OffloadQuestionCard: View {
                     .buttonStyle(StudioFlatButtonStyle(prominent: chosen))
                     .modifier(DefaultIf(on: chosen))
                 }
+                if question.answering { PlumSpinner().help("Reading the card") }
             }
+            .disabled(question.answering)
             if let problem { OffloadNote(symbol: "exclamationmark.triangle", text: Text(problem), colour: Design.Studio.warn) }
         }
         .padding(16)

@@ -26,7 +26,7 @@ final class FrameRewriter: @unchecked Sendable {
              edit: (Frame) async throws -> CIImage) async throws {
         let asset = AVURLAsset(url: input)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Failure.noVideo }
-        let (natural, transform, rate, range) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate, .timeRange)
+        let (natural, transform, rate, range, timescale) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate, .timeRange, .naturalTimeScale)
         let upright = CGRect(origin: .zero, size: natural).applying(transform)
         let size = CGSize(width: (abs(upright.width) / 2).rounded() * 2, height: (abs(upright.height) / 2).rounded() * 2)
 
@@ -58,6 +58,7 @@ final class FrameRewriter: @unchecked Sendable {
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: Int(size.width), kCVPixelBufferHeightKey as String: Int(size.height),
         ])
+        writerInput.mediaTimeScale = Self.timescale(timescale)
         writer.add(writerInput)
         guard reader.startReading(), writer.startWriting() else {
             throw Failure.writing(writer.error?.localizedDescription ?? reader.error?.localizedDescription ?? "")
@@ -70,7 +71,7 @@ final class FrameRewriter: @unchecked Sendable {
         while let sample = readerOutput.copyNextSampleBuffer(), let pixels = CMSampleBufferGetImageBuffer(sample) {
             try Task.checkCancellation()
             let time = CMSampleBufferGetPresentationTimeStamp(sample)
-            let seconds = time.seconds - range.start.seconds
+            let place = CMTimeSubtract(time, range.start), seconds = place.seconds
             var image = CIImage(cvPixelBuffer: pixels).oriented(orientation)
             image = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
             let edited = try await edit(Frame(image: image, seconds: seconds)).cropped(to: CGRect(origin: .zero, size: size))
@@ -80,8 +81,12 @@ final class FrameRewriter: @unchecked Sendable {
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
             guard let buffer else { throw Failure.writing(String(localized: "There isn’t enough memory to process this video.")) }
             context.render(edited, to: buffer)
-            while !writerInput.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
-            guard adaptor.append(buffer, withPresentationTime: CMTime(seconds: seconds, preferredTimescale: 600)) else {
+            while !writerInput.isReadyForMoreMediaData {
+                // (A writer that failed, on a full disk, never gets ready again.)
+                guard writer.status == .writing else { throw Failure.writing(writer.error?.localizedDescription ?? "") }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            guard adaptor.append(buffer, withPresentationTime: place) else {
                 throw Failure.writing(writer.error?.localizedDescription ?? "")
             }
             written += 1
@@ -91,6 +96,12 @@ final class FrameRewriter: @unchecked Sendable {
         writerInput.markAsFinished()
         await writer.finishWriting()
         guard writer.status == .completed, written > 0 else { throw Failure.writing(writer.error?.localizedDescription ?? "") }
+    }
+
+    /// The time scale to write in: the source's own (600ths of a second can't hold 23.976 or 29.97
+    /// frame times), or the writer's choice (0) for an odd one.
+    static func timescale(_ source: CMTimeScale, times count: Int = 1) -> CMTimeScale {
+        source > 0 && source <= 1_000_000 ? source * CMTimeScale(count) : 0
     }
 
     /// The rotation a phone video is stored with, as an image orientation.
@@ -118,6 +129,13 @@ final class FrameRewriter: @unchecked Sendable {
 }
 
 extension FrameRewriter {
+    /// The start of the ffmpeg command that puts a remade picture (input 0) and the original's
+    /// sound (input 1) together. The original is always there: its tags come from it. No
+    /// `-shortest`: sound that ends early would cut the picture off.
+    static func combining(_ picture: URL, with source: URL, sound: Bool = true) -> [String] {
+        ["-y", "-v", "error", "-i", picture.path, "-i", source.path, "-map", "0:v"] + (sound ? ["-map", "1:a?"] : [])
+    }
+
     /// ffmpeg output arguments that keep the source's (input `index`) start timecode, reel name and
     /// tags (creation date, camera) on a remade copy, so DaVinci Resolve can conform and relink it.
     /// Where it was filmed is left out. A .mov keeps the reel name too; an .mp4 the timecode only.

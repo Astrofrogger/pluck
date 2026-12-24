@@ -150,13 +150,19 @@ struct MotionTemplate: Identifiable, Hashable {
 
     var defaults: [String: String] { Dictionary(uniqueKeysWithValues: fields.map { ($0.key, $0.placeholder) }) }
 
+    /// Words straight on the picture are white when the brand's text colour is dark (it's for the cards).
+    func overPicture(_ style: MotionStyle) -> MotionStyle {
+        guard !fullFrame, Self.overPicture.contains(id), style.text.contrast(Self.pictureStandIn) < 4.5 else { return style }
+        var style = style
+        style.text = .white
+        return style
+    }
+
     /// One frame. Cards: the moving background, a slow camera push, a bloom as it starts, grain
     /// over it all. Then the graphic at its place and size.
     func render(t: Double, in context: CGContext, canvas: CGSize, style: MotionStyle, placement: MotionPlacement,
                 logo: LogoAnimation? = nil, logoPlan: LogoAnimation.Plan? = nil) {
-        var style = style.drawn
-        // Words straight on the picture are white when the brand's text colour is dark (it's for the cards).
-        if !fullFrame, Self.overPicture.contains(id), style.text.contrast(Self.pictureStandIn) < 4.5 { style.text = .white }
+        let style = overPicture(style.drawn)
         var placement = placement
         if !fullFrame {
             // Over the picture: kept inside the title-safe area for the frame's shape.

@@ -37,12 +37,20 @@ final class LUTBench {
     func undo() -> LUTGrade? { lastRemembered = .distantPast; return history.popLast() }
     func forgetHistory() { history = []; lastRemembered = .distantPast }
 
+    /// The newest grade waiting to be drawn.
+    private var next: LUTProject?
+
+    /// One picture at a time, always the newest grade next: the picture follows during a drag, however fast it changes.
     func update(_ project: LUTProject) {
-        task?.cancel()
+        next = project
+        guard task == nil else { return }
         task = Task {
-            try? await Task.sleep(for: .milliseconds(30))
-            guard !Task.isCancelled else { return }
-            await draw(project)
+            while let project = next {
+                next = nil
+                await draw(project)
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+            task = nil
         }
     }
 
@@ -125,6 +133,9 @@ struct LUTsPage: View {
     @State private var exporting = false
     @State private var adding = false
     @State private var clip: LUTFrames.Clip?
+    /// Clips still to choose a frame of, and files that couldn't be read.
+    @State private var clipsLeft: [URL] = []
+    @State private var unread: [String] = []
     @State private var dropTargeted = false
     @State private var renaming = false
     @State private var newName = ""
@@ -177,6 +188,8 @@ struct LUTsPage: View {
         .sheet(item: Binding(get: { clip.map(ClipChoice.init) }, set: { clip = $0?.clip })) { choice in
             LUTClipSheet(clip: choice.clip) { clip = nil }
         }
+        .onChange(of: clip == nil) { _, closed in if closed { Task { await nextClip() } } }
+        .alert(String(localized: "Couldn’t read \(unread.formatted(.list(type: .and)))"), isPresented: Binding(get: { clip == nil && !unread.isEmpty }, set: { if !$0 { unread = [] } })) {}
         .fileImporter(isPresented: $adding, allowedContentTypes: [.image, .movie], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { add(urls) }
         }
@@ -494,9 +507,17 @@ struct LUTsPage: View {
     /// Stills straight in; a clip opens its frame chooser.
     private func add(_ urls: [URL]) {
         let clips = urls.filter { LUTFrames.videoTypes.contains($0.pathExtension.lowercased()) }
-        library.addStills(urls.filter { !clips.contains($0) })
-        if let first = clips.first {
-            Task { clip = await LUTFrames.Clip(first) }
+        unread += library.addStills(urls.filter { !clips.contains($0) }).map(\.lastPathComponent)
+        clipsLeft += clips
+        if clip == nil { Task { await nextClip() } }
+    }
+
+    /// The frame chooser for the next clip that can be read.
+    private func nextClip() async {
+        while clip == nil, !clipsLeft.isEmpty {
+            let file = clipsLeft.removeFirst()
+            clip = await LUTFrames.Clip(file)
+            if clip == nil { unread.append(file.lastPathComponent) }
         }
     }
 

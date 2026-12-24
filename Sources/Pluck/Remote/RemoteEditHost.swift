@@ -17,14 +17,22 @@ enum RemoteEditHost {
              "shares": await shares(for: device)]
         }
         OfficeActions.register("browse") { arguments, device in
-            let place = try share(arguments["share"])
-            let folder = try OfficeActions.require(\.browse, device, share: place, path: try OfficeActions.text(arguments["path"], empty: true))
-            let entries = try await Task.detached { try list(folder, in: place.root) }.value
-            // (Folders this Mac may not see aren't listed: OfficeAccess folder roles.)
-            return ["entries": entries.filter { entry in
-                guard let name = entry["name"] as? String, let real = realPath(folder.appendingPathComponent(name).path) else { return false }
-                return OfficeActions.allowed(\.browse, device, share: place, file: URL(fileURLWithPath: real))
-            }]
+            let place = try share(arguments["share"]), path = try OfficeActions.text(arguments["path"], empty: true)
+            // (The same check as OfficeActions.require and allowed, off the main thread: a NAS that hangs must not hang Pluck.)
+            let grants = OfficeAccess.shared.grants, top = OfficeAccess.folderKey(root: place.root, share: place.id, relative: "")
+            return ["entries": try await Task.detached {
+                func seen(_ file: URL) -> Bool {
+                    let relative = relative(file, in: place.root)
+                    return OfficeAccess.rights(for: device, grants: grants, place: relative.isEmpty ? top : top + "/" + relative.lowercased()).browse
+                }
+                let folder = try resolve(path, in: place.root)
+                guard seen(folder) else { throw OfficeLink.Failure.office(String(localized: "The host Mac doesn’t allow this Mac to do that.")) }
+                // (Folders this Mac may not see aren't listed: OfficeAccess folder roles.)
+                return try list(folder, in: place.root).filter { entry in
+                    guard let name = entry["name"] as? String, let real = realPath(folder.appendingPathComponent(name).path) else { return false }
+                    return seen(URL(fileURLWithPath: real))
+                }
+            }.value]
         }
         OfficeActions.register("mediaInfo") { arguments, device in
             let place = try share(arguments["share"])
@@ -229,12 +237,13 @@ enum RemoteEditHost {
         }
         return try await Task.detached { () -> [String: Any] in
             guard let handle = FileHandle(forReadingAtPath: file.path),
-                  let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value else {
+                  let values = try? FileManager.default.attributesOfItem(atPath: file.path), let size = (values[.size] as? NSNumber)?.int64Value else {
                 throw OfficeLink.Failure.office(String(localized: "That file isn’t ready on the host Mac (yet)."))
             }
             defer { try? handle.close() }
             try handle.seek(toOffset: UInt64(min(offset, size)))
-            return [OfficeActions.bytesKey: try handle.read(upToCount: length) ?? Data(), "size": size]
+            return [OfficeActions.bytesKey: try handle.read(upToCount: length) ?? Data(), "size": size,
+                    "modified": ((values[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0).rounded()]
         }.value
     }
 }

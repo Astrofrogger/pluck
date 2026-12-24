@@ -75,7 +75,7 @@ final class EditorExports {
         // HDR with nothing else to do to the picture: still made SDR (an 8-bit file tagged HLG looks wrong everywhere).
         if !audioOnly, pictureChain == nil, let toneMap = EditorRenderSettings.toneMap(file.path) {
             pictureChain = { input, start, end, k in
-                ["\(input)trim=start=\(String(format: "%.4f", start)):end=\(String(format: "%.4f", end)),setpts=PTS-STARTPTS,\(toneMap)[v\(k)]"]
+                ["\(input)trim=start=\(String(format: "%.6f", start)):end=\(String(format: "%.6f", end)),setpts=PTS-STARTPTS,\(toneMap)[v\(k)]"]
             }
         }
         progress = 0

@@ -35,7 +35,12 @@ use tokio_rustls::{TlsAcceptor, rustls};
 
 use crate::{devices::Devices, host, keys, log, report, roots::Roots, store::PROTOCOL, update, upload_root::UploadRoot};
 
+/// The first line, before anyone is known.
 const MAX_LINE: usize = 1 << 20;
+/// A line of a paired session: a publish of a big project is one line (DE-3; Pluck before 4.1.8 doesn't split it).
+const MAX_OP: usize = 16 << 20;
+/// An answer to this host's own question (a page of the log, the whole manifest).
+const MAX_ANSWER: usize = 64 << 20;
 pub const MAX_PUT: u64 = 256 << 30;
 const BACKUP_OPS: &[&str] = &["_accounts", "manifest", "changes", "pull", "append", "get", "status", "outage-macs", "outage-begin", "outage-part", "outage-end"];
 const OUTAGE_OPS: &[&str] = &["upload-begin", "upload-part", "upload-end", "upload-cancel"];
@@ -191,9 +196,9 @@ pub async fn accept_loop(ctx: Arc<Ctx>, listener: TcpListener, iroh: Option<crat
     }
 }
 
-async fn line<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Result<Option<Value>> {
+async fn line<R: AsyncBufReadExt + Unpin>(r: &mut R, max: usize) -> Result<Option<Value>> {
     let mut buf = vec![];
-    let n = match (&mut *r).take(MAX_LINE as u64).read_until(b'\n', &mut buf).await {
+    let n = match (&mut *r).take(max as u64).read_until(b'\n', &mut buf).await {
         // A client that just drops the connection between requests (no TLS close_notify) has simply left.
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && buf.is_empty() => 0,
         r => r?,
@@ -256,7 +261,7 @@ async fn to_host(ctx: &Ctx, op: Value) -> Result<Value> {
 pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(s: S, ctx: &Ctx, node: Option<String>) -> Result<()> {
     let (r, mut w) = tokio::io::split(s);
     let mut r = BufReader::new(r);
-    let h = tokio::time::timeout(Duration::from_secs(10), line(&mut r)).await??.unwrap_or_default();
+    let h = tokio::time::timeout(Duration::from_secs(10), line(&mut r, MAX_LINE)).await??.unwrap_or_default();
     if h["protocol"].as_u64().is_some_and(|p| p < 2) {
         w.write_all(format!("{}\n", json!({"error": "incompatible", "protocol": PROTOCOL})).as_bytes()).await?;
         w.flush().await?;
@@ -284,7 +289,7 @@ async fn ops<R: AsyncBufReadExt + Unpin, W: AsyncWrite + Unpin>(r: &mut R, w: &m
                                                                 mine: &mut Vec<String>) -> Result<()> {
     let bundle = ctx.bundle();
     let mac = who.role == "mac";
-    while let Some(op) = tokio::time::timeout(IDLE, line(r)).await.context("idle")?? {
+    while let Some(op) = tokio::time::timeout(IDLE, line(r, MAX_OP)).await.context("idle")?? {
         if who.device.as_deref().is_some_and(|d| !ctx.devices.exists(d)) {
             anyhow::bail!("device removed");
         }
@@ -335,7 +340,10 @@ async fn ops<R: AsyncBufReadExt + Unpin, W: AsyncWrite + Unpin>(r: &mut R, w: &m
                 let _t = ctx.busy.transfer();
                 let size = op["size"].as_u64().filter(|s| *s <= MAX_PUT);
                 let (Some(path), Some(size)) = (path, size) else { anyhow::bail!("bad put") }; // can't skip the bytes safely
-                let tmp = path.with_extension("part-upload");
+                // (The whole name plus the suffix: `poster.jpg` and `poster.png` never share a half file.)
+                let mut tmp = path.clone().into_os_string();
+                tmp.push(".part-upload");
+                let tmp = std::path::PathBuf::from(tmp);
                 tokio::fs::create_dir_all(path.parent().unwrap_or(&bundle)).await?;
                 let mut f = tokio::fs::File::create(&tmp).await?;
                 let n = tokio::io::copy(&mut (&mut *r).take(size), &mut f).await?;
@@ -599,7 +607,7 @@ impl Client {
         let mut c = Client { r: BufReader::new(r), w, hello: Value::Null };
         c.w.write_all(format!("{hello}\n").as_bytes()).await?;
         c.w.flush().await?;
-        let h = tokio::time::timeout(Duration::from_secs(20), line(&mut c.r)).await??.context("closed: wrong key or code")?;
+        let h = tokio::time::timeout(Duration::from_secs(20), line(&mut c.r, MAX_LINE)).await??.context("closed: wrong key or code")?;
         anyhow::ensure!(h["ok"] == true, "refused: {h}");
         c.hello = h;
         Ok(c)
@@ -610,13 +618,13 @@ impl Client {
         self.w.write_all(format!("{op}\n").as_bytes()).await?;
         self.w.write_all(bytes).await?;
         self.w.flush().await?;
-        tokio::time::timeout(Duration::from_secs(120), line(&mut self.r)).await??.context("closed")
+        tokio::time::timeout(Duration::from_secs(120), line(&mut self.r, MAX_ANSWER)).await??.context("closed")
     }
 
     pub async fn ask(&mut self, op: &Value) -> Result<Value> {
         self.w.write_all(format!("{op}\n").as_bytes()).await?;
         self.w.flush().await?; // a big op (append, publish) would otherwise stall half-sent
-        tokio::time::timeout(Duration::from_secs(120), line(&mut self.r)).await??.context("closed")
+        tokio::time::timeout(Duration::from_secs(120), line(&mut self.r, MAX_ANSWER)).await??.context("closed")
     }
 
     /// A ranged `get` (whole file when `range` is None); Ok(None) when the host hasn't got it.
@@ -662,7 +670,7 @@ pub mod tests {
 
     async fn ask<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(r: &mut R, w: &mut W, v: Value) -> Value {
         w.write_all(format!("{v}\n").as_bytes()).await.unwrap();
-        line(r).await.unwrap().unwrap()
+        line(r, MAX_OP).await.unwrap().unwrap()
     }
 
     #[tokio::test]
@@ -705,9 +713,17 @@ pub mod tests {
         assert_eq!(ask(&mut r, &mut w, json!({"op": "get", "path": "uploads/L1/a.png"})).await["error"], "later");
         w.write_all(format!("{}\n", json!({"op": "put", "path": "copies/V/poster.jpg", "size": 3})).as_bytes()).await.unwrap();
         w.write_all(b"abc").await.unwrap();
-        assert_eq!(line(&mut r).await.unwrap().unwrap()["error"], "later");
+        assert_eq!(line(&mut r, MAX_OP).await.unwrap().unwrap()["error"], "later");
         assert!(!data.join("bundle/copies/V/poster.jpg").exists() && c.busy.transfers.load(std::sync::atomic::Ordering::Relaxed) == 0);
         c.busy.preparing.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Two files that differ only in extension, one of them cut half way: the other's bytes are its own.
+        w.write_all(format!("{}\n", json!({"op": "put", "path": "copies/V/poster.jpg", "size": 3})).as_bytes()).await.unwrap();
+        w.write_all(b"abc").await.unwrap();
+        assert_eq!(line(&mut r, MAX_OP).await.unwrap().unwrap()["ok"], true);
+        assert!(data.join("bundle/copies/V/poster.jpg").exists() && !data.join("bundle/copies/V/poster.jpg.part-upload").exists());
+        // DE-3: a paired session's line may be over 1 MiB (a publish of thousands of clips); the first line may not.
+        assert!(ask(&mut r, &mut w, json!({"op": "list", "pad": "x".repeat(3 << 20)})).await["files"].is_array());
+        assert!(line(&mut &vec![b'x'; 2 << 20][..], MAX_LINE).await.is_err());
         assert_eq!(ask(&mut r, &mut w, json!({"op": "delete", "path": "uploads/L1/a.png"})).await["ok"], true);
         assert!(!data.join("uploads/L1/a.png").exists());
         drop(task);
@@ -754,7 +770,7 @@ pub mod tests {
         assert!(ask(&mut r, &mut w, json!({"op": "list"})).await["files"].is_array());
         assert_eq!(rotate_key(&c)["ok"], true);
         w.write_all(b"{\"op\":\"list\"}\n").await.unwrap();
-        assert!(line(&mut r).await.unwrap_or(None).is_none(), "the old key's session is cut");
+        assert!(line(&mut r, MAX_OP).await.unwrap_or(None).is_none(), "the old key's session is cut");
         assert!(task.await.unwrap().is_err());
         let _ = std::fs::remove_dir_all(data);
     }
@@ -811,7 +827,7 @@ pub mod tests {
         assert_eq!(ask(&mut r, &mut w, json!({"device": id, "key": key})).await["ok"], true);
         assert_eq!(c.devices.remove(&id)["ok"], true);
         w.write_all(b"{\"op\":\"manifest\"}\n").await.unwrap();
-        assert!(line(&mut r).await.unwrap_or(None).is_none(), "cut");
+        assert!(line(&mut r, MAX_OP).await.unwrap_or(None).is_none(), "cut");
         assert!(task.await.unwrap().is_err());
         let _ = std::fs::remove_dir_all(data);
     }

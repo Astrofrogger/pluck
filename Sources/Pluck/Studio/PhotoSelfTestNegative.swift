@@ -57,8 +57,8 @@ extension PhotoSelfTest {
         let saved = (try? JSONEncoder().encode(plain)).map { String(decoding: $0, as: UTF8.self) } ?? ""
         check("negative: none, nothing saved", !saved.contains("negative") && PhotoSelfTest.sameJSON(none, plain), saved)
         let fresh = try? JSONEncoder().encode(PhotoAdjustments())
-        let again = fresh.flatMap { try? JSONDecoder().decode(PhotoAdjustments.self, from: $0) }.flatMap { try? JSONEncoder().encode($0) }
-        check("negative: none, defaults unchanged", PhotoAdjustments().isDefault && fresh != nil && fresh == again
+        let again = fresh.flatMap { try? JSONDecoder().decode(PhotoAdjustments.self, from: $0) }
+        check("negative: none, defaults unchanged", PhotoAdjustments().isDefault && again.map { PhotoSelfTest.sameJSON($0, PhotoAdjustments()) } == true
               && !String(decoding: fresh ?? Data(), as: UTF8.self).contains("negative"))
         check("negative: none, the same image and key", PhotoNegative.apply(nil, to: negativeImage) === negativeImage
               && PhotoNegative.key("k", nil) == "k" && PhotoNegative.key("k", PhotoNegative()) != "k")

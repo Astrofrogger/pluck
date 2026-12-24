@@ -134,26 +134,39 @@ final class SmartAlbumCache {
     static let shared = SmartAlbumCache()
     private var results: [UUID: (key: Key, paths: [String])] = [:]
 
+    /// Only what the album's own rules look at (nil: they don't), so photos being looked at in the background don't fill an album
+    /// of picks again and again.
     private struct Key: Equatable {
         var album: SmartAlbum
-        var catalog: Int
-        var facts: Int
-        var checks: Int
-        var people: Int
-        var photos: Int
-        var labels: Int
+        var photos: [String]
+        var marks: Int?, facts: Int?, checks: Int?, people: Int?, labels: Int?
+        /// "This Year" and "Last 30 Days" change with the day.
+        var day: Date?
     }
 
     func photos(_ album: SmartAlbum, from all: [String]) -> [String] {
         let catalog = PhotoCatalog.shared
-        let key = Key(album: album, catalog: catalog.revision, facts: PhotoFacts.shared.revision, checks: PhotoChecks.shared.checks.count,
-                      people: PhotoPeople.shared.revision, photos: all.count, labels: PhotoIndex.shared.count)
+        var key = Key(album: album, photos: all)
+        for rule in album.rules {
+            switch rule.field {
+            case .rating, .flag, .label, .edited: key.marks = catalog.marks
+            case .keyword: key.marks = catalog.marks; key.labels = PhotoIndex.shared.count
+            case .camera, .lens: key.facts = PhotoFacts.shared.revision; _ = PhotoFacts.shared.facts
+            case .date: key.facts = PhotoFacts.shared.revision; key.checks = PhotoChecks.shared.checks.count; key.day = Calendar.current.startOfDay(for: .now)
+            case .faces: key.checks = PhotoChecks.shared.checks.count; key.people = PhotoPeople.shared.revision; _ = PhotoPeople.shared.faces
+            case .person: key.people = PhotoPeople.shared.revision; _ = PhotoPeople.shared.faces
+            case .fileType: break
+            }
+        }
         if let known = results[album.id], known.key == key { return known.paths }
         let now = Date.now
         let paths = all.filter { path in
             let file = PhotoCatalog.file(of: path)
-            let facts = SmartRule.Facts(record: catalog.record(path), fact: PhotoFacts.shared.fact(path), check: PhotoChecks.shared.check(file),
-                                        labels: PhotoIndex.shared.entries[file]?.labels ?? [], people: PhotoPeople.shared.people(in: path))
+            // (Read only when asked for: a photo's record is big.)
+            let facts = SmartRule.Facts(record: key.marks != nil ? catalog.record(path) : PhotoRecord(), fact: PhotoFacts.shared.facts[file],
+                                        check: key.checks != nil ? PhotoChecks.shared.check(file) : nil,
+                                        labels: key.labels != nil ? PhotoIndex.shared.entries[file]?.labels ?? [] : [],
+                                        people: key.people != nil ? PhotoPeople.shared.people(in: path) : [])
             let met = album.rules.lazy.map { $0.matches(path, facts, now: now) }
             return album.rules.isEmpty ? false : album.matchAll ? met.allSatisfy { $0 } : met.contains(true)
         }

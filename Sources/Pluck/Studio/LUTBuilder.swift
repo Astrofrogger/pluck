@@ -16,6 +16,16 @@ struct LUTGrade: Codable, Hashable {
     var lookOnly: Bool { to.sceneReferred }
 }
 
+extension LUTGrade {
+    // Saved before a setting existed, or with one that can't be read: it keeps its default (LUTs never vanish after an update).
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T { (try? c.decodeIfPresent(T.self, forKey: key)) ?? fallback }
+        name = value(.name, name); from = value(.from, from); to = value(.to, to); size = value(.size, size)
+        adjust = value(.adjust, adjust); filmOn = value(.filmOn, filmOn); film = value(.film, film)
+    }
+}
+
 /// A 3D table: `size`³ colours, red fastest (the .cube order), in the output's code values.
 struct LUTCube {
     let size: Int

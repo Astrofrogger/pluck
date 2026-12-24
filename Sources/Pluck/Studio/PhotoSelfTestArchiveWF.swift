@@ -257,6 +257,11 @@ extension PhotoSelfTest {
         try? fm.createDirectory(at: badFolder, withIntermediateDirectories: true)
         try? Data("not json".utf8).write(to: ArchiveProject.url(badFolder.path))
         let wroteBad = ArchiveProject.setHold(badFolder.path, true)
+        // A project file that can't be written: said, not silently left as it was.
+        let holdModel = ArchiveModel(center: ShrinkCenter(store: projects.deletingLastPathComponent().appendingPathComponent("hold-runs.json")))
+        holdModel.hold(ShrinkFolders.Project(folder: badFolder.path, client: "C", name: "P", share: badFolder.path), true)
+        for _ in 0..<100 where holdModel.problems.isEmpty { try? await Task.sleep(for: .milliseconds(20)) }
+        check("archive wf: Hold that couldn't be saved is said", !wroteBad && holdModel.problems.count == 1, "\(wroteBad) \(holdModel.problems)")
         check("archive wf: .pluck-project.json keeps Deliver's and unknown keys when Archive sets its own; one that isn't JSON is never written over",
               merged["hold"] as? Bool == true && merged["delivered"] as? String == "2026-03-01" && merged["later"] != nil && !wroteBad
               && (try? String(contentsOf: ArchiveProject.url(badFolder.path), encoding: .utf8)) == "not json", "\(merged)")

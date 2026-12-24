@@ -16,10 +16,10 @@ enum CameraSyncExport {
         var recorder = false
     }
 
-    /// The timeline's rate: the cameras' most common one.
+    /// The timeline's rate: the cameras' most common one (as many of two rates: the lower, every time).
     static func rate(_ cameras: [SyncCamera]) -> Double {
         let rates = cameras.flatMap(\.clips).filter(\.hasVideo).map { standard($0.fps) }.filter { $0 > 0 }
-        return Dictionary(grouping: rates, by: { $0 }).max { $0.value.count < $1.value.count }?.key ?? 25
+        return Dictionary(grouping: rates, by: { $0 }).max { ($0.value.count, -$0.key) < ($1.value.count, -$1.key) }?.key ?? 25
     }
 
     /// The standard rate within 1% of `fps` (a phone's variable 29.98 or 29.87 is 30000/1001, exactly), else to 0.001.
@@ -288,16 +288,19 @@ enum CameraSyncExport {
     /// What the Resolve script is told to make one set's multicam clip: every clip at its place, as frames of the set's rate from
     /// midnight (`first`: the multicam's own first frame, see `startFrame`), its camera the angle. `timeline`: a timeline to put it in.
     /// `sound`: a recorder's clips, for that timeline's tracks under the multicam (its sound follows the angle cut to: a
-    /// recorder, no picture, is never heard in it).
+    /// recorder, no picture, is never heard in it). `onTimeline`: the places in that timeline, whose rate can be another one.
     static func multicamInstruction(name: String, used: [Placement], label: String, rate: Double, first: Int, drop: Bool, timeline: String?,
-                                    options: ResolveSendOptions, rushes: String, rates: [String: Double] = [:]) -> [String: Any] {
-        let recorder = used.filter { $0.recorder && $0.audioTrack != nil }
+                                    options: ResolveSendOptions, rushes: String, rates: [String: Double] = [:],
+                                    onTimeline: [Placement]? = nil, timelineRate: Double? = nil, timelineStart: String? = nil) -> [String: Any] {
+        let there = timeline == nil ? used : onTimeline ?? used
+        let recorder = there.filter { $0.recorder && $0.audioTrack != nil }
         let tracks = Array(Set(recorder.compactMap(\.audioTrack))).sorted()
-        let sound = zip(recorder, resolveItems(recorder, rate: rate, sourceRates: rates)).map { placement, item in
+        let sound = zip(recorder, resolveItems(recorder, rate: timelineRate ?? rate, sourceRates: rates)).map { placement, item in
             item.merging(["track": tracks.firstIndex(of: placement.audioTrack!)! + 2, "name": placement.camera]) { $1 }
         }
         return ["action": "multicam", "name": name, "clips": used.map { [$0.clip.path, first + $0.record, $0.camera] as [Any] },
-                "frameRate": rate, "startTimecode": timecode(first, rate: rate, drop: drop), "timeline": timeline ?? "", "bin": rushes,
+                "frameRate": rate, "startTimecode": timecode(first, rate: rate, drop: drop), "timeline": timeline ?? "",
+                "timelineStart": timelineStart ?? "", "bin": rushes, "markers": options.markToCheck ? markers(there) : [], "ltc": ltcChannels(used),
                 "bins": used.map { [$0.clip.path, rushesParts(camera: $0.camera, day: label, layout: options.layout)] as [Any] },
                 "leave": options.leaveKnown, "timelineBin": binParts(options.timelineBin), "metadata": angles(used),
                 "sound": timeline == nil ? [] : sound]
@@ -310,19 +313,53 @@ enum CameraSyncExport {
                            projects: answer["projects"] as? [String] ?? [], version: answer["version"] as? [Int] ?? [])
     }
 
+    /// The multicam's own first frame: the earliest clip's timecode, or 01:00:00:00 when the clips aren't in timecode, or when
+    /// they don't all fit in one day of it (a show past midnight: its angles are synced by timecode, which starts over there).
+    static func multicamStart(_ set: [SyncCamera], used: [Placement], rate: Double) -> (first: Int, drop: Bool) {
+        let end = used.map { $0.record + $0.frames }.max() ?? 0
+        if let first = startFrame(set, rate: rate), first >= 0, Double(first + end) / rate <= 86400 { return (first, dropFrame(set, rate: rate)) }
+        return (Int(3600 * rate.rounded()), false)
+    }
+
+    /// Two cameras given the same name, the second numbered: in Resolve a camera is known by its name (its angle in a multicam).
+    static func distinctNames(_ cameras: [SyncCamera]) -> [SyncCamera] {
+        var taken = Set<String>()
+        return cameras.map { camera in
+            var camera = camera, number = 2
+            let name = camera.name
+            while !taken.insert(camera.name).inserted { camera.name = "\(name) \(number)"; number += 1 }
+            return camera
+        }
+    }
+
+    /// What a send made. `oneCamera`: the sets without a multicam clip as only one camera filmed them; `failed`: those Resolve didn't make one of.
+    struct Sent {
+        var timelines: [String] = [], multicams: [String] = [], placed = 0, asked = 0, oneCamera: [String] = [], failed: [String] = []
+    }
+
+    /// Runs an instruction with a script in Resolve (the tests' stand-in runs it elsewhere). A stopped send ends the script.
+    nonisolated(unsafe) static var bridge: ([String: Any], String) async throws -> [String: Any] = { try await ResolveBridge.run($0, script: $1, stoppable: true) }
+
+    /// One step of a send: none starts once it is stopped.
+    private static func ask(_ instruction: [String: Any], _ script: String) async throws -> [String: Any] {
+        try Task.checkCancellation()
+        return try await bridge(instruction, script)
+    }
+
     /// Imports the footage into the project open in Resolve (or a new one) under the rushes bin, laid out as chosen, and
     /// builds a timeline and/or a multicam clip per set (see `sets`). Returns their names.
     static func sendToResolve(_ cameras: [SyncCamera], name: String, options: ResolveSendOptions = ResolveSendOptions(), newProject: String? = nil,
-                              gap: Double = 3 * 3600) async throws -> (timelines: [String], multicams: [String], placed: Int, asked: Int) {
-        let sets = sets(cameras, gap: gap)
+                              gap: Double = 3 * 3600) async throws -> Sent {
+        let sets = sets(distinctNames(cameras), gap: gap)
         guard !sets.isEmpty else { throw ResolveBridge.Failure(message: String(localized: "No clip is synced yet.")) }
         // A new project first, at the rate of the cameras (its timelines then take it).
         if let newProject {
-            _ = try await ResolveBridge.run(["action": "newProject", "name": newProject, "frameRate": rate(cameras)], script: ResolveBridge.preamble + script)
+            let rate = rate(cameras)
+            _ = try await ask(["action": "newProject", "name": newProject, "frameRate": rate, "drop": dropFrame(cameras, rate: rate)], ResolveBridge.preamble + script)
         }
         let bin = binParts(options.rushesBin).first ?? String(localized: "Sync Cameras")
         let paths = Array(Set(sets.flatMap { $0.flatMap(\.clips).map(\.path) })).sorted()
-        let imported = try await ResolveBridge.run(["action": "import", "paths": paths, "bin": bin])
+        let imported = try await ask(["action": "import", "paths": paths, "bin": bin], ResolveBridge.script)
         guard !(imported["clips"] as? [Any] ?? []).isEmpty else {
             throw ResolveBridge.Failure(message: String(localized: "DaVinci Resolve couldn’t import the footage."))
         }
@@ -332,54 +369,61 @@ enum CameraSyncExport {
             let text = (entry["fps"] as? String) ?? (entry["fps"] as? NSNumber)?.stringValue ?? ""
             if let fps = Double(text.split(separator: " ").first ?? ""), fps > 0 { rates[path] = fps }
         }
-        let labels = setNames(sets)
-        var timelines: [String] = [], multicams: [String] = [], placed = 0, asked = 0
-        for (set, label) in zip(sets, labels) {
+        var sent = Sent()
+        for (set, label) in zip(sets, setNames(sets)) {
             let setName = sets.count == 1 ? name : name + " " + label
-            let rate = rate(set)
+            let rate = rate(set), used = placements(set, rate: rate, recorderFirst: options.recorderFirst)
+            let multicam = options.make != .timeline && Set(used.map(\.camera)).count >= 2
+            if options.make != .timeline, !multicam { sent.oneCamera.append(setName) }
+            // (Both, filmed by one camera: its timeline all the same.)
+            if options.make == .multicam, !multicam { continue }
             // Both: the timeline is the multicam clip in a timeline (not the cameras stacked).
-            if options.make == .timeline {
-                let made = try await ResolveBridge.createTimeline(setName, frameRate: rate)
+            var timeline: (rate: Double, name: String)?
+            if options.make != .multicam {
+                let made = try await ResolveBridge.createTimeline(setName, frameRate: rate, drop: dropFrame(set, rate: rate)) { try await ask($0, ResolveBridge.script) }
                 // Resolve kept another rate: the places in that one. (Its 29.97 is 30000/1001.)
-                let timelineRate = abs(made.rate - rate) > 0.01 ? standard(made.rate) : rate
-                let used = placements(set, rate: timelineRate, recorderFirst: options.recorderFirst)
-                let start = startFrame(set, rate: timelineRate).map { timecode($0, rate: timelineRate, drop: dropFrame(set, rate: timelineRate)) }
-                let answer = try await ResolveBridge.run(timelineInstruction(name: made.name, used: used, label: label, rate: timelineRate, start: start, rates: rates,
-                                                                             options: options, rushes: bin),
-                                                         script: ResolveBridge.preamble + script)
-                timelines.append(answer["timeline"] as? String ?? made.name)
-                placed += answer["placed"] as? Int ?? 0
-                asked += answer["asked"] as? Int ?? 0
+                timeline = (abs(made.rate - rate) > 0.01 ? standard(made.rate) : rate, made.name)
             }
-            if options.make != .timeline {
-                let used = placements(set, rate: rate, recorderFirst: options.recorderFirst)
-                guard Set(used.map(\.camera)).count >= 2 else { continue }
-                let holder = options.make == .both ? try await ResolveBridge.createTimeline(setName, frameRate: rate).name : nil
-                // (Not in timecode: from 01:00:00:00.)
-                let first = startFrame(set, rate: rate) ?? Int(3600 * rate.rounded())
-                let answer = try await ResolveBridge.run(multicamInstruction(name: setName + " " + String(localized: "Multicam"), used: used, label: label, rate: rate,
-                                                                             first: first, drop: dropFrame(set, rate: rate), timeline: holder,
-                                                                             options: options, rushes: bin, rates: rates),
-                                                         script: ResolveBridge.preamble + script)
-                if let made = answer["multicam"] as? String { multicams.append(made) }
-                if let timeline = answer["timeline"] as? String {
-                    timelines.append(timeline)
-                    placed += answer["placed"] as? Int ?? 0
-                    asked += answer["asked"] as? Int ?? 0
-                }
+            let timelineRate = timeline?.rate ?? rate
+            let onTimeline = placements(set, rate: timelineRate, recorderFirst: options.recorderFirst)
+            let start = startFrame(set, rate: timelineRate).map { timecode($0, rate: timelineRate, drop: dropFrame(set, rate: timelineRate)) }
+            let instruction: [String: Any]
+            if multicam {
+                let own = multicamStart(set, used: used, rate: rate)
+                instruction = multicamInstruction(name: setName + " " + String(localized: "Multicam"), used: used, label: label, rate: rate, first: own.first, drop: own.drop,
+                                                  timeline: timeline?.name, options: options, rushes: bin, rates: rates,
+                                                  onTimeline: onTimeline, timelineRate: timelineRate, timelineStart: start)
+            } else {
+                instruction = timelineInstruction(name: timeline?.name ?? setName, used: onTimeline, label: label, rate: timelineRate, start: start, rates: rates,
+                                                  options: options, rushes: bin)
             }
+            let answer = try await ask(instruction, ResolveBridge.preamble + script)
+            sent.asked += answer["asked"] as? Int ?? used.count
+            if multicam {
+                guard let made = answer["multicam"] as? String else { sent.failed.append(setName); continue }
+                sent.multicams.append(made)
+            }
+            if let made = answer["timeline"] as? String { sent.timelines.append(made) }
+            sent.placed += answer["placed"] as? Int ?? answer["count"] as? Int ?? 0
         }
-        if options.make == .multicam && multicams.isEmpty {
-            throw ResolveBridge.Failure(message: String(localized: "DaVinci Resolve didn’t make a multicam clip. Send it as a timeline instead."))
+        if sent.timelines.isEmpty && sent.multicams.isEmpty {
+            throw ResolveBridge.Failure(message: sent.failed.isEmpty ? oneCameraText(sent.oneCamera)
+                : String(localized: "DaVinci Resolve didn’t make a multicam clip. Send it as a timeline instead."))
         }
-        return (timelines, multicams, placed, asked)
+        return sent
+    }
+
+    static func oneCameraText(_ sets: [String]) -> String {
+        String(localized: "Only one camera filmed \(sets.formatted(.list(type: .and))): no multicam clip.")
     }
 
     static let script = #"""
 def clips_in(folder):
+    # (Not the copies made for a multicam: those aren't sorted into the rushes, nor put in a timeline. Asked for their own bin, they are given.)
     found = list(folder.GetClipList() or [])
     for sub in folder.GetSubFolderList() or []:
-        found += clips_in(sub)
+        if sub.GetName() != "Multicam sources":
+            found += clips_in(sub)
     return found
 
 if action == "info":
@@ -408,7 +452,8 @@ if action == "newProject":
     if created is None:
         out({"error": "Couldn't create the project " + cmd["name"]})
     if cmd.get("frameRate"):
-        created.SetSetting("timelineFrameRate", ("%.3f" % cmd["frameRate"]).rstrip("0").rstrip("."))
+        text = ("%.3f" % cmd["frameRate"]).rstrip("0").rstrip(".")
+        any(created.SetSetting("timelineFrameRate", t) for t in ([text + " DF", text] if cmd.get("drop") else [text]))
     out({"project": created.GetName()})
 
 project = pm.GetCurrentProject()
@@ -447,36 +492,19 @@ def sort_rushes(known):
         except Exception:
             pass
 
-if action == "syncTimeline":
-    timeline = None
-    for index in range(1, project.GetTimelineCount() + 1):
-        found = project.GetTimelineByIndex(index)
-        if found and found.GetName() == cmd["name"]:
-            timeline = found
-    if timeline is None:
-        out({"error": "Couldn't find the timeline " + cmd["name"]})
+def go_to(timeline):
+    # Clips are added to whichever timeline is open: never to another one than asked.
     project.SetCurrentTimeline(timeline)
-    # (A track Resolve won't add, a locked timeline, ends here: asking again would wait forever.)
-    while timeline.GetTrackCount("video") < cmd["videoTracks"]:
-        if not timeline.AddTrack("video"):
-            out({"error": "DaVinci Resolve didn't add a track to the timeline " + cmd["name"] + ". Is it locked?"})
-    while timeline.GetTrackCount("audio") < cmd["audioTracks"]:
-        if not timeline.AddTrack("audio", "stereo"):
-            out({"error": "DaVinci Resolve didn't add a track to the timeline " + cmd["name"] + ". Is it locked?"})
-    for index, name in cmd.get("videoNames", []):
-        timeline.SetTrackName("video", index, name)
-    for index, name in cmd.get("audioNames", []):
-        timeline.SetTrackName("audio", index, name)
-    known = Paths(clips_in(pool.GetRootFolder()))
-    # The timeline starts at the earliest clip's timecode (the places are counted from its start frame).
-    if cmd.get("startTimecode"):
-        timeline.SetStartTimecode(cmd["startTimecode"])
-    start = timeline.GetStartFrame()
+    current = project.GetCurrentTimeline()
+    if current is None or current.GetName() != timeline.GetName():
+        out({"error": "DaVinci Resolve didn't open the timeline " + timeline.GetName() + ". Is it locked?"})
+
+def mute_ltc(clips):
     # Timecode recorded as sound (LTC) isn't heard: in each of the clip's tracks that channel is replaced by the track's
     # other channel, a track of LTC only is muted. Before placing, so the timeline's items take it.
     # shortcut: channels counted over all embedded streams as Resolve's docs show for one; check a two-stream file in real Resolve.
     for path, channel in cmd.get("ltc", []):
-        clip = known.get(path)
+        clip = clips.get(path)
         if clip is None:
             continue
         try:
@@ -496,6 +524,40 @@ if action == "syncTimeline":
                 clip.SetAudioMapping(json.dumps({"track_mapping": tracks}))
         except Exception:
             pass
+
+def add_markers(target):
+    for frame, name, note in cmd.get("markers", []):
+        try:
+            target.AddMarker(frame, "Yellow", name, note, 1)
+        except Exception:
+            pass
+
+if action == "syncTimeline":
+    timeline = None
+    for index in range(1, project.GetTimelineCount() + 1):
+        found = project.GetTimelineByIndex(index)
+        if found and found.GetName() == cmd["name"]:
+            timeline = found
+    if timeline is None:
+        out({"error": "Couldn't find the timeline " + cmd["name"]})
+    go_to(timeline)
+    # (A track Resolve won't add, a locked timeline, ends here: asking again would wait forever.)
+    while timeline.GetTrackCount("video") < cmd["videoTracks"]:
+        if not timeline.AddTrack("video"):
+            out({"error": "DaVinci Resolve didn't add a track to the timeline " + cmd["name"] + ". Is it locked?"})
+    while timeline.GetTrackCount("audio") < cmd["audioTracks"]:
+        if not timeline.AddTrack("audio", "stereo"):
+            out({"error": "DaVinci Resolve didn't add a track to the timeline " + cmd["name"] + ". Is it locked?"})
+    for index, name in cmd.get("videoNames", []):
+        timeline.SetTrackName("video", index, name)
+    for index, name in cmd.get("audioNames", []):
+        timeline.SetTrackName("audio", index, name)
+    known = Paths(clips_in(pool.GetRootFolder()))
+    # The timeline starts at the earliest clip's timecode (the places are counted from its start frame).
+    if cmd.get("startTimecode"):
+        timeline.SetStartTimecode(cmd["startTimecode"])
+    start = timeline.GetStartFrame()
+    mute_ltc(known)
     infos = []
     for item in cmd["items"]:
         clip = known.get(item["path"])
@@ -514,11 +576,7 @@ if action == "syncTimeline":
         except Exception:
             pass
     # shortcut: markers by frame from the timeline's start, tracks turned off as "muted"; check both in real Resolve.
-    for frame, name, note in cmd.get("markers", []):
-        try:
-            timeline.AddMarker(frame, "Yellow", name, note, 1)
-        except Exception:
-            pass
+    add_markers(timeline)
     for index in cmd.get("muted", []):
         try:
             timeline.SetTrackEnable("audio", index, False)
@@ -542,23 +600,21 @@ if action == "multicam":
             tens, rest = divmod(frames, base * 600 - d * 9)
             frames += d * 9 * tens + (d * ((rest - d) // (base * 60 - d)) if rest > d else 0)
         return "%02d:%02d:%02d%s%02d" % (frames // (base * 3600), frames // (base * 60) % 60, frames // base % 60, ";" if drop else ":", frames % base)
-    def originals(folder):
-        # (Not the copies of an earlier send: those aren't sorted into the rushes, nor put in the timeline.)
-        found = list(folder.GetClipList() or [])
-        for sub in folder.GetSubFolderList() or []:
-            if sub.GetName() != "Multicam sources":
-                found += originals(sub)
-        return found
-    known = Paths(originals(pool.GetRootFolder()))
+    known = Paths(clips_in(pool.GetRootFolder()))
     sort_rushes(known)
     top = folder_at([cmd["bin"]]) if cmd.get("bin") else pool.GetRootFolder()
-    sources = folder_at(["Multicam sources", cmd["name"]], top)
+    # A bin of its own each time: an earlier multicam goes on reading its copies' timecode.
+    earlier = folder_at(["Multicam sources"], top)
+    taken = set(f.GetName() for f in earlier.GetSubFolderList() or [])
+    title, number = cmd["name"], 2
+    while title in taken:
+        title = "%s %d" % (cmd["name"], number)
+        number += 1
+    sources = pool.AddSubFolder(earlier, title)
+    pool.SetCurrentFolder(sources)
+    pool.ImportMedia(sorted(set(path for path, _, _ in cmd["clips"])))
     copies = Paths(clips_in(sources))
-    missing = sorted(set(path for path, _, _ in cmd["clips"] if path not in copies))
-    if missing:
-        pool.SetCurrentFolder(sources)
-        pool.ImportMedia(missing)
-        copies = Paths(clips_in(sources))
+    mute_ltc(copies)
     picked = []
     for path, frames, camera in cmd["clips"]:
         clip = copies.get(path)
@@ -585,7 +641,7 @@ if action == "multicam":
         # (Else it lands in whichever bin was sorted last.)
         pool.SetCurrentFolder(folder_at(cmd["timelineBin"]) if cmd.get("timelineBin") else top)
         try:
-            made = pool.CreateMulticamClip(picked, {"name": cmd["name"], "startTimecode": cmd["startTimecode"], "frameRate": cmd["frameRate"],
+            made = pool.CreateMulticamClip(picked, {"name": title, "startTimecode": cmd["startTimecode"], "frameRate": cmd["frameRate"],
                                                     "angleSyncMode": resolve.MULTICAM_ANGLE_SYNC_TIMECODE,
                                                     "angleNameMode": resolve.MULTICAM_ANGLE_NAME_CAMERA,
                                                     "detectSameCameraClipsMode": resolve.MULTICAM_DETECT_BY_CAMERA_NUMBER,
@@ -598,15 +654,18 @@ if action == "multicam":
             pool.DeleteTimelines([holder])
         out({"multicam": None, "count": len(picked)})
     answer = {"multicam": made[0].GetName(), "count": len(picked)}
-    if holder:
-        project.SetCurrentTimeline(holder)
-        holder.SetStartTimecode(cmd["startTimecode"])
+    if not holder:
+        add_markers(made[0])
+    else:
+        go_to(holder)
+        holder.SetStartTimecode(cmd.get("timelineStart") or cmd["startTimecode"])
         put = [p for p in (pool.AppendToTimeline([{"mediaPoolItem": made[0], "recordFrame": holder.GetStartFrame()}]) or []) if p]
         # The recorder's own clips on the tracks under it, at their places.
         sound = [item for item in cmd.get("sound", []) if known.get(item["path"]) is not None]
         while sound and holder.GetTrackCount("audio") < max(item["track"] for item in sound):
             if not holder.AddTrack("audio", "stereo"):
                 break
+        mute_ltc(Paths([known[item["path"]] for item in sound]))
         for item in sound:
             holder.SetTrackName("audio", item["track"], item["name"])
         heard = [p for p in (pool.AppendToTimeline([{"mediaPoolItem": known.get(item["path"]), "startFrame": item["sourceIn"], "endFrame": item["sourceOut"],
@@ -619,6 +678,7 @@ if action == "multicam":
                     pool.MoveClips([item], folder_at(cmd["timelineBin"]))
             except Exception:
                 pass
+        add_markers(holder)
         answer.update({"timeline": holder.GetName(), "placed": (len(picked) if put else 0) + len(heard), "asked": len(cmd["clips"]) + len(cmd.get("sound", []))})
     out(answer)
 

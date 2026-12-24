@@ -6,20 +6,44 @@ enum PhotoSaving {
     /// One queue for every write, so a later save never lands before an earlier one.
     nonisolated static let writer = DispatchQueue(label: "Pluck.PhotoSaving", qos: .utility)
 
-    /// Writes in the background, after any write asked for before it.
-    nonisolated static func write(_ url: URL, _ make: @escaping () -> Data?) {
-        writer.async { store(url, make) }
+    private struct Waiting {
+        let make: () -> Data?
+        let done: ((String?) -> Void)?
+    }
+    nonisolated private static let lock = NSLock()
+    /// The newest save of each file that hasn't started yet: a newer one takes its place, so saves never pile up.
+    nonisolated(unsafe) private static var waiting: [URL: Waiting] = [:]
+    /// Files written so far (tests).
+    nonisolated(unsafe) private(set) static var writes = 0
+
+    /// Writes in the background, after any write asked for before it. `done` (on the writer): nil, or why it couldn't be saved.
+    nonisolated static func write(_ url: URL, done: ((String?) -> Void)? = nil, _ make: @escaping () -> Data?) {
+        let first = lock.withLock { waiting.updateValue(Waiting(make: make, done: done), forKey: url) == nil }
+        guard first else { return }
+        writer.async {
+            guard let next = lock.withLock({ waiting.removeValue(forKey: url) }) else { return }
+            let problem = store(url, next.make)
+            next.done?(problem)
+        }
     }
 
-    /// Writes now (and waits), after any write asked for before it.
-    nonisolated static func writeNow(_ url: URL, _ make: () -> Data?) {
-        writer.sync { store(url, make) }
+    /// Writes now (and waits), instead of a write of this file still waiting. Nil, or why it couldn't be saved.
+    @discardableResult
+    nonisolated static func writeNow(_ url: URL, _ make: () -> Data?) -> String? {
+        _ = lock.withLock { waiting.removeValue(forKey: url) }
+        return writer.sync { store(url, make) }
     }
 
-    nonisolated private static func store(_ url: URL, _ make: () -> Data?) {
-        guard let data = make() else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+    nonisolated private static func store(_ url: URL, _ make: () -> Data?) -> String? {
+        guard let data = make() else { return String(localized: "The file couldn’t be made.") }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            writes += 1
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
 
     /// A file that's there but couldn't be read (or only in part) is kept beside it under a new name, so the next save
@@ -40,10 +64,12 @@ enum PhotoSaving {
 
     /// Everything the Photo page keeps, written now (call when Pluck quits: a save waiting a moment would be lost).
     @MainActor static func saveAllNow() {
+        // (The catalogue first: a sidecar on a drive that doesn't answer may never end. Then again, with what came of them.)
         PhotoCatalog.shared.saveNow()
-        PhotoCatalog.shared.writeWaitingSidecars()
+        if PhotoCatalog.shared.writeWaitingSidecars() { PhotoCatalog.shared.saveNow() }
         PhotoPeople.shared.saveNow()
         PhotoFacts.shared.saveNow()
+        LUTLibrary.saveNow()
     }
 }
 

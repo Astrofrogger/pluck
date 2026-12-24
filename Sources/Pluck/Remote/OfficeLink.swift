@@ -187,9 +187,9 @@ enum OfficeLink {
         nonisolated(unsafe) private static var memory: [String: Data] = [:]
         private static var inMemory: Bool { ScreenshotMode.scene != nil }
 
-        static func save(_ data: Data, as account: String) {
+        static func save(_ data: Data, as account: String, replacing: Bool = true) {
             if inMemory { memory[account] = data; return }
-            PluckVault.shared.save(data, as: account, service: service)
+            PluckVault.shared.save(data, as: account, service: service, replacing: replacing)
         }
 
         static func load(_ account: String) -> Data? {

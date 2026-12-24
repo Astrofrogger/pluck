@@ -96,7 +96,7 @@ enum BrandBookImport {
             let context = i + 1 < lines.count ? line + " " + lines[i + 1] : line
             let number = matches(#"(\d+(?:[.,]\d+)?)\s*((?:px|pixels?|mm|pt|x)\b|%)"#, in: context.lowercased()).first
             if ["clear space", "clearspace", "clear zone", "exclusion zone", "protection zone", "safe zone"].contains(where: lower.contains) {
-                if let number, let value = Double(number[1].replacingOccurrences(of: ",", with: ".")), number[2].hasPrefix("p") || number[2] == "%" {
+                if let number, let value = Double(number[1].replacingOccurrences(of: ",", with: ".")), (number[2].hasPrefix("p") && number[2] != "pt") || number[2] == "%" {
                     let space = BrandProfile.ClearSpace(amount: value, percent: number[2] == "%")
                     found.append(Suggestion(kind: .clearSpace(space), label: String(localized: "Clear space \(number[1]) \(number[2])"), source: context))
                 } else {
@@ -157,6 +157,24 @@ enum BrandBookImport {
     /// An image XObject as a picture: JPEG and JPEG 2000 as they are, else the decoded samples
     /// (gray, RGB or CMYK, 8 bits), with its soft mask as alpha when it has one.
     private static func image(_ stream: CGPDFStreamRef) -> CGImage? {
+        guard let picture = samples(stream), let dictionary = CGPDFStreamGetDictionary(stream) else { return nil }
+        var mask: CGPDFStreamRef?
+        guard CGPDFDictionaryGetStream(dictionary, "SMask", &mask), let mask, let alpha = samples(mask) else { return picture }
+        // (The mask can have its own size, and be a JPEG as the picture can.)
+        let box = CGRect(x: 0, y: 0, width: picture.width, height: picture.height)
+        guard let gray = CGContext(data: nil, width: picture.width, height: picture.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                   space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let context = CGContext(data: nil, width: picture.width, height: picture.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return picture }
+        gray.draw(alpha.copy(colorSpace: CGColorSpaceCreateDeviceGray()) ?? alpha, in: box)
+        guard let scaled = gray.makeImage() else { return picture }
+        context.clip(to: box, mask: scaled)
+        context.draw(picture, in: box)
+        return context.makeImage()
+    }
+
+    /// The picture itself, without its mask.
+    private static func samples(_ stream: CGPDFStreamRef) -> CGImage? {
         guard let dictionary = CGPDFStreamGetDictionary(stream) else { return nil }
         var subtype: UnsafePointer<CChar>?
         guard CGPDFDictionaryGetName(dictionary, "Subtype", &subtype), let subtype, String(cString: subtype) == "Image" else { return nil }
@@ -170,7 +188,11 @@ enum BrandBookImport {
         guard CGPDFDictionaryGetInteger(dictionary, "Width", &w), CGPDFDictionaryGetInteger(dictionary, "Height", &h), w > 0, h > 0 else { return nil }
         if !CGPDFDictionaryGetInteger(dictionary, "BitsPerComponent", &bits) { bits = 8 }
         guard bits == 8 else { return nil }
-        var spaceName: UnsafePointer<CChar>?
+        var spaceName: UnsafePointer<CChar>?, spaceArray: CGPDFArrayRef?
+        // (Numbers into a table of colours, not colours.)
+        if CGPDFDictionaryGetArray(dictionary, "ColorSpace", &spaceArray), let spaceArray,
+           CGPDFArrayGetName(spaceArray, 0, &spaceName), let name = spaceName, String(cString: name) == "Indexed" { return nil }
+        spaceName = nil
         var components = 3
         if CGPDFDictionaryGetName(dictionary, "ColorSpace", &spaceName), let spaceName {
             switch String(cString: spaceName) {
@@ -184,12 +206,6 @@ enum BrandBookImport {
             guard [1, 3, 4].contains(components) else { return nil }
         }
         guard data.count >= w * h * components else { return nil }
-        var alpha: [UInt8]?
-        var mask: CGPDFStreamRef?
-        if CGPDFDictionaryGetStream(dictionary, "SMask", &mask), let mask {
-            var maskFormat = CGPDFDataFormat.raw
-            if let maskData = CGPDFStreamCopyData(mask, &maskFormat) as Data?, maskFormat == .raw, maskData.count >= w * h { alpha = [UInt8](maskData.prefix(w * h)) }
-        }
         let bytes = [UInt8](data)
         var rgba = [UInt8](repeating: 255, count: w * h * 4)
         for i in 0..<(w * h) {
@@ -203,16 +219,11 @@ enum BrandBookImport {
                 rgba[i * 4 + 2] = UInt8((255 - Int(bytes[p + 2])) * k / 255)
             default: rgba[i * 4] = bytes[p]; rgba[i * 4 + 1] = bytes[p + 1]; rgba[i * 4 + 2] = bytes[p + 2]
             }
-            if let alpha {
-                let a = Int(alpha[i])
-                rgba[i * 4 + 3] = alpha[i]
-                for c in 0..<3 { rgba[i * 4 + c] = UInt8(Int(rgba[i * 4 + c]) * a / 255) }
-            }
         }
         guard let provider = CGDataProvider(data: Data(rgba) as CFData) else { return nil }
         return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
                        space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                       bitmapInfo: CGBitmapInfo(rawValue: (alpha == nil ? CGImageAlphaInfo.noneSkipLast : .premultipliedLast).rawValue),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 }

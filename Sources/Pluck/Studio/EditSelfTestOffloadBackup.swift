@@ -97,6 +97,12 @@ extension EditSelfTest {
               "\(expected.count) new (card 2 only), one job, all there and checked; got pending \(pending.files)/\(pending.bytes), "
                 + "\(started.count) jobs \(started.first?.title ?? ""), done \(job != nil), problems \(job?.problems.count ?? -1), "
                 + "everything \(everything), after \(after.files), again \(again.count), MHL \(listed)")
+        // The main drive not there: said, never "Up to date".
+        let gone = main.deletingLastPathComponent().appendingPathComponent("Main away")
+        try? FileManager.default.moveItem(at: main, to: gone)
+        let absent = await Task.detached { OffloadBackup.pending(project: made, to: backup) }.value
+        try? FileManager.default.moveItem(at: gone, to: main)
+        check("backup without the main drive isn't up to date", absent.files == 0 && absent.unreadable != nil, absent.unreadable ?? "nothing said")
         check("backup isn't a card", job?.project == nil && job?.backup == made.id && job?.cascade != true && job?.quick != true
               && OffloadWrap.stats(project: made, jobs: OffloadCenter.shared.jobs, days: nil).cards == 2,
               "not counted in the wrap; got \(OffloadWrap.stats(project: made, jobs: OffloadCenter.shared.jobs, days: nil).cards) cards")

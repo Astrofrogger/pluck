@@ -806,6 +806,8 @@ final class DeliverServer {
         guard let data = try? Deliver.encoder.encode(comment), var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }
         json["authorToken"] = nil
         json["link"] = nil
+        json["deletedReplies"] = nil // (sync only, both)
+        json["fieldAt"] = nil
         json["frame"] = comment.frame ?? NSNull()
         json["endFrame"] = comment.endFrame ?? NSNull()
         json["internal"] = comment.isInternal
@@ -847,9 +849,9 @@ final class DeliverServer {
         let plain = store.copies(version.id)
         var folder = plain
         // A link with a burned-in watermark plays and downloads its own copies (never the plain ones).
-        if link.watermark?.burned == true, ["index", "init", "segment", "poster", "strip", "image", "proxy"].contains(what), ready(version) != nil {
+        if link.watermark?.burned == true, ["index", "init", "segment", "poster", "strip", "image", "proxy", "still"].contains(what), ready(version) != nil {
             folder = DeliverCopies.marked(plain, link: link.id)
-            guard FileManager.default.fileExists(atPath: folder.appendingPathComponent("ready").path) else {
+            guard DeliverCopies.isMarked(folder) else {
                 markMaker?(asset.id, version.id, link.id)
                 throw Deliver.Failure("notReady", progress: 0)
             }
@@ -887,7 +889,18 @@ final class DeliverServer {
             peer.stills.append(.now)
             peer.fetches.insert(id)
             Task {
-                guard let made = await still(asset, version, frame), let size = (try? FileManager.default.attributesOfItem(atPath: made.path)[.size] as? NSNumber)?.int64Value else {
+                guard var made = await still(asset, version, frame) else {
+                    peer.fetches.remove(id)
+                    return fail(peer, id, .init("notFound"))
+                }
+                if let mark = link.watermark, mark.burned {
+                    guard let marked = await DeliverCopies.burned(made, mark: mark, text: DeliverCopies.watermarkText(mark, link: link)) else {
+                        peer.fetches.remove(id)
+                        return fail(peer, id, .init("notFound"))
+                    }
+                    made = marked
+                }
+                guard let size = (try? FileManager.default.attributesOfItem(atPath: made.path)[.size] as? NSNumber)?.int64Value else {
                     peer.fetches.remove(id)
                     return fail(peer, id, .init("notFound"))
                 }

@@ -183,10 +183,29 @@ extension PhotoSelfTest {
         check("pull: a copy that doesn't match its checksum is not kept", !RemotePullManager.copyChecked(scratch, to: base.appendingPathComponent("copy-bad"), checksum: String(repeating: "0", count: 64))
               && !fm.fileExists(atPath: base.appendingPathComponent("copy-bad").path) && RemotePullManager.copyChecked(scratch, to: base.appendingPathComponent("copy-good"), checksum: nil))
         pulls.setAlso(base.appendingPathComponent("Unplugged", isDirectory: true), for: id)
+        // Changed or deleted here: never fetched again by itself, only when it's asked for again.
+        let mine = Data("my cut".utf8)
         try? fm.removeItem(at: local.appendingPathComponent("Day 1/A001.mov"))
+        try? mine.write(to: local.appendingPathComponent("Day 1/A002.mov"))
+        _ = await pulls.pass(pulls.jobs.first { $0.id == job.id }!)
+        check("pull: a proxy deleted or changed here isn't fetched again by itself", !fm.fileExists(atPath: local.appendingPathComponent("Day 1/A001.mov").path)
+              && (try? Data(contentsOf: local.appendingPathComponent("Day 1/A002.mov"))) == mine)
+        pulls.pull(share: share, paths: ["Day 1"], format: .light, into: local)
         _ = await pulls.pass(pulls.jobs.first { $0.id == job.id }!)
         check("pull: a missing second drive doesn't stop the first", pulls.progress[job.id]?.note != nil
               && (try? Data(contentsOf: local.appendingPathComponent("Day 1/A001.mov"))) == proxies["A001.mov"], "\(String(describing: pulls.progress[job.id]?.note))")
+        check("pull: asked for again, they come again", (try? Data(contentsOf: local.appendingPathComponent("Day 1/A002.mov"))) == proxies["A002.mov"])
+        // Pulls of originals from a build that didn't note what arrived.
+        let old = base.appendingPathComponent("Old", isDirectory: true)
+        try? fm.createDirectory(at: old, withIntermediateDirectories: true)
+        fm.createFile(atPath: old.appendingPathComponent("a.mov").path, contents: mine)
+        let before417 = RemotePullManager.Job(share: "s", shareName: "S", format: .original, paths: ["a.mov", "b.mov"], destination: old.path,
+                                              originals: ["a.mov", "b.mov"].map { RemoteManifestEntry(share: "s", path: $0, proxy: $0, reel: $0, size: 1000) })
+        let gone = RemotePullManager.carriedOver(before417)
+        fm.createFile(atPath: old.appendingPathComponent("b.mov.part").path, contents: mine)
+        let going = RemotePullManager.carriedOver(before417)
+        check("pull: an older pull of originals never takes over a file changed here, and waits when one is gone",
+              gone.got == ["a.mov"] && gone.paused && going.got == ["a.mov"] && !going.paused && RemotePullManager.carriedOver(gone) == gone)
         pulls.setAlso(nil, for: id)
         // Send to several office Macs: the list, and the single office of builds before.
         let one = UUID(), two = UUID()
@@ -235,6 +254,12 @@ extension PhotoSelfTest {
         pin = pins.pins.first ?? pin
         check("pins: a raised limit fetches the rest", !pin.full && pin.here.count == 4
               && names.allSatisfy { (try? Data(contentsOf: root.appendingPathComponent("Day 1/" + $0))) == proxies[$0] }, "\(pin.here.count) \(pin.problem ?? "")")
+        // Pinned again (another limit): what's here already stays, nothing comes twice.
+        func inode(_ name: String) -> Int? { (try? fm.attributesOfItem(atPath: root.appendingPathComponent("Day 1/" + name).path)[.systemFileNumber] as? NSNumber)?.intValue }
+        let inodes = names.map(inode)
+        try? await pins.pin(share: share, path: "Day 1", originals: false, limit: 1_000_000_000)
+        pin = pins.pins.first ?? pin
+        check("pins: a folder pinned again fetches nothing that's here", pins.pins.count == 1 && pin.here.count == 4 && names.map(inode) == inodes, "\(pin.here.count)")
         // A proxy made again on the host: fetched again.
         let changed = OfficeLink.randomBytes(5000), file = OfficeProxies.shared.proxy("Day 1/A001.mov", folder: id, format: .light)
         fm.createFile(atPath: file.path, contents: changed)

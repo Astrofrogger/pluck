@@ -26,9 +26,25 @@ final class PhotoPreviewBuilder {
         PhotoRender.removeOlderPreviews(than: url.deletingPathExtension().deletingPathExtension().appendingPathExtension("jpg"))
     }
 
-    /// These photos (the album shown), the first first.
-    func enqueue(_ paths: [String]) {
-        waiting = paths
+    /// How many photos ahead of the one in view, and behind it, get theirs (each is a megabyte or two: not a whole library's).
+    nonisolated static let ahead = 150, behind = 50
+    /// Below this much room on the disk none are made.
+    nonisolated static let leastFree: Int64 = 10_000_000_000
+
+    /// The photos of `paths` near this one: it and the ones after it, then the ones before.
+    nonisolated static func near(_ focus: String?, in paths: [String]) -> [String] {
+        let at = focus.flatMap(paths.firstIndex(of:)) ?? 0
+        return Array(paths[at..<min(at + ahead, paths.count)] + paths[max(at - behind, 0)..<at].reversed())
+    }
+
+    nonisolated private static var hasRoom: Bool {
+        let free = try? PhotoCatalog.folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+        return free.map { $0 > leastFree } ?? true
+    }
+
+    /// The photos (of the album shown) near the one in view.
+    func enqueue(_ paths: [String], around focus: String?) {
+        waiting = Self.near(focus, in: paths)
         guard !working else { return }
         working = true
         Task {
@@ -46,7 +62,7 @@ final class PhotoPreviewBuilder {
                 if record.filmOn, await Task.detached(priority: .utility, operation: { FilmRoute.resolved(film) }).value != .instant { continue }
                 let size = PhotoRender.previewSize
                 await Task.detached(priority: .utility) {
-                    guard let image = PhotoRender.image(path, record: record, maxSize: size),
+                    guard Self.hasRoom, let image = PhotoRender.image(path, record: record, maxSize: size),
                           let picture = PhotoRender.picture(image, maxSize: size, space: PhotoRender.screenSpace) else { return }
                     Self.save(picture, to: screen)
                 }.value

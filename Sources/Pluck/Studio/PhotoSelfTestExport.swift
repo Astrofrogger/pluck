@@ -50,6 +50,67 @@ extension PhotoSelfTest {
         check("suffix and name clash", c?.deletingPathExtension().lastPathComponent == "street-web" && d != nil && d != c,
               "street-web, then another name; got \(c?.lastPathComponent ?? "-"), \(d?.lastPathComponent ?? "-")")
 
+        // Eight photos of the same name from different folders, saved at once: eight files.
+        let many = folder.appendingPathComponent("many", isDirectory: true)
+        let same: [URL] = (0..<8).map { i in
+            try? FileManager.default.createDirectory(at: folder.appendingPathComponent("card\(i)"), withIntermediateDirectories: true)
+            return black("card\(i)/IMG_0001.png", 1200, 800)
+        }
+        let made8 = await withTaskGroup(of: URL?.self) { group in
+            for photo in same { group.addTask { try? await PhotoRender.export(photo.path, record: PhotoRecord(), to: many, settings: PhotoExportSettings()) } }
+            return await group.reduce(into: Set<URL>()) { if let url = $1 { $0.insert(url) } }
+        }
+        let there = (try? FileManager.default.contentsOfDirectory(atPath: many.path)) ?? []
+        check("same names saved at once keep every photo", made8.count == 8 && there.count == 8 && made8.allSatisfy { size(of: $0)?.0 == 1200 },
+              "8 files; got \(made8.count) names, \(there)")
+
+        // A "/" in the name given, and a folder that can't be written: what went wrong is said, nothing is left behind.
+        var named = PhotoExportSettings()
+        named.naming = .custom
+        named.name = "Client A/B"
+        let slashed = try? await PhotoRender.export(photo.path, record: PhotoRecord(), to: out, settings: named)
+        check("slash in the export name", slashed?.lastPathComponent == "Client A-B-001.jpg", "Client A-B-001.jpg; got \(slashed?.lastPathComponent ?? "-")")
+        let locked = folder.appendingPathComponent("locked", isDirectory: true)
+        try? FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o555])
+        var why = ""
+        do { _ = try await PhotoRender.export(photo.path, record: PhotoRecord(), to: locked, settings: PhotoExportSettings()) } catch { why = error.localizedDescription }
+        let two = PhotoEditing.exportFailure([("/x/one.jpg", "a"), ("/x/two.jpg", "b")]) ?? ""
+        check("a failed export says where and which", why.contains("locked") && (try? FileManager.default.contentsOfDirectory(atPath: locked.path))?.isEmpty == true
+              && two.contains("2") && two.contains("one.jpg") && PhotoEditing.exportFailure([]) == nil, "the folder's name, nothing in it; got “\(why)”, “\(two)”")
+
+        PhotoEditing.shared.exporting = true
+        let asks = AppDelegate.runningWork["photoExport"] != nil
+        PhotoEditing.shared.exporting = false
+        check("quitting during an export asks", asks && AppDelegate.runningWork["photoExport"] == nil)
+
+        // A logo that's gone: not saved unmarked.
+        var logoless = PhotoExportSettings()
+        var gone = PhotoWatermark()
+        gone.kind = .image
+        gone.imagePath = folder.appendingPathComponent("gone.png").path
+        logoless.watermark = gone
+        let unmarked = try? await PhotoRender.export(photo.path, record: PhotoRecord(), to: out, settings: logoless)
+        gone.imagePath = photo.path
+        check("a missing logo stops the export", unmarked == nil && !gone.logoMissing, "no file; got \(unmarked?.lastPathComponent ?? "-")")
+
+        // All but Location: no place names either; All keeps them.
+        let placed8 = folder.appendingPathComponent("placed.jpg")
+        if let to = CGImageDestinationCreateWithURL(placed8 as CFURL, UTType.jpeg.identifier as CFString, 1, nil),
+           let from = CGImageSourceCreateWithURL(photo as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(from, 0, nil) {
+            CGImageDestinationAddImage(to, image, [kCGImagePropertyIPTCDictionary: [kCGImagePropertyIPTCCity: "Bruges", kCGImagePropertyIPTCHeadline: "Canal"]] as CFDictionary)
+            CGImageDestinationFinalize(to)
+        }
+        func iptc(_ keeping: PhotoExportSettings.Metadata) async -> [CFString: Any] {
+            var s = PhotoExportSettings()
+            s.metadata = keeping
+            guard let url = try? await PhotoRender.export(placed8.path, record: PhotoRecord(), to: out, settings: s), let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return [:] }
+            return p[kCGImagePropertyIPTCDictionary] as? [CFString: Any] ?? [:]
+        }
+        let all = await iptc(.all), without = await iptc(.noLocation)
+        check("no location, no place names", all[kCGImagePropertyIPTCCity] as? String == "Bruges" && without[kCGImagePropertyIPTCCity] == nil
+              && without[kCGImagePropertyIPTCHeadline] as? String == "Canal", "the city only with All; got \(all) / \(without)")
+
         // A white mark on a black photo lands in the bottom right ninth.
         let dark = black("dark.png", 600, 400)
         var marked = PhotoExportSettings()

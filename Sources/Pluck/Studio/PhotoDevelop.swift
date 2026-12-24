@@ -253,12 +253,18 @@ struct PhotoAdjustments: Codable, Hashable {
     /// Update does, so its own look (a RAW's profile, the old mist) stays.
     func current(isRaw: Bool) -> PhotoAdjustments { process < Self.currentProcess ? updated(isRaw: isRaw) : self }
 
-    /// These settings for another photo, which keeps its own decoder.
-    func keepingDecoder(of other: PhotoAdjustments) -> PhotoAdjustments {
+    /// These settings (a preset's) for another photo, which keeps what belongs to it: its decoder, its frame (crop,
+    /// straightening, perspective, lens), its spots, Liquify, negative and border, and its own masks. `known`: every
+    /// preset's masks, so ones an earlier preset put there (and left as they were) make way for this one's.
+    func keepingOwn(of other: PhotoAdjustments, known: Set<PhotoMask> = []) -> PhotoAdjustments {
         var copy = self
         copy.rawDecoder = other.rawDecoder
-        // (Spots belong to their photo.)
-        copy.spots = other.spots
+        copy.crop = other.crop; copy.cropRect = other.cropRect; copy.cropPortrait = other.cropPortrait
+        copy.straighten = other.straighten; copy.perspective = other.perspective; copy.fillEdges = other.fillEdges
+        copy.lens = other.lens
+        copy.spots = other.spots; copy.liquify = other.liquify; copy.negative = other.negative; copy.border = other.border
+        if masks.isEmpty { copy.masks = other.masks.filter { !known.contains($0) } }
+        else if !other.masks.allSatisfy(known.contains) { copy.masks = other.masks }
         return copy
     }
 
@@ -450,6 +456,8 @@ struct BrushStroke: Codable, Hashable {
     var size = 0.05
     var softness = 0.5
     var erase = false
+    /// Its own softness counts, whatever the other strokes' (nil: a mask painted before, all as soft as its softest stroke).
+    var ownEdge: Bool?
 }
 
 /// A crop, as shares (0…1) of the picture: where its corner is, and how big it is.

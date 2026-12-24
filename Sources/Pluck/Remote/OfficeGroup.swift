@@ -169,7 +169,7 @@ final class OfficeGroup {
     private func save() {
         let saved = Saved(me: me, shared: state, previous: previous.first, previousKeys: previous, adoptedFolder: adoptedFolder,
                           identity: identity.rawRepresentation)
-        if let data = try? JSONEncoder().encode(saved) { OfficeLink.Keychain.save(data, as: Self.account) }
+        if let data = try? JSONEncoder().encode(saved) { OfficeLink.Keychain.save(data, as: Self.account, replacing: false) }
     }
 
     // MARK: - Coding
@@ -718,6 +718,11 @@ final class OfficeGroup {
         }.map(\.0)
         guard let first, sorted.contains(first) else { return sorted }
         return [first] + sorted.filter { $0 != first }
+    }
+
+    /// Who has each share now, with what's known of the office Macs that didn't answer (`away`).
+    nonisolated static func owners(_ now: [String: Set<UUID>], before: [String: Set<UUID>], away: Set<UUID>) -> [String: Set<UUID>] {
+        now.merging(before.mapValues { $0.intersection(away) }.filter { !$0.value.isEmpty }) { $0.union($1) }
     }
 
     /// Each office Mac's shares as one list (same id: the same NAS folder), with who has each; a share only one Mac

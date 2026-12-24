@@ -96,7 +96,13 @@ final class PhotoSAM {
                 config.computeUnits = .all
                 guard let e = try? MLModel(contentsOf: compiled(packages[0].name), configuration: config),
                       let p = try? MLModel(contentsOf: compiled(packages[1].name), configuration: config),
-                      let d = try? MLModel(contentsOf: compiled(packages[2].name), configuration: config) else { return nil }
+                      let d = try? MLModel(contentsOf: compiled(packages[2].name), configuration: config) else {
+                    // A damaged copy: taken away, so it can be downloaded again (as PhotoRemove's).
+                    for package in packages { try? FileManager.default.removeItem(at: compiled(package.name)) }
+                    let message = String(localized: "The download didn’t check out. Try again.")
+                    Task { @MainActor in shared.state = .failed(message) }
+                    return nil
+                }
                 models = (e, p, d)
             }
             guard let models else { return nil }

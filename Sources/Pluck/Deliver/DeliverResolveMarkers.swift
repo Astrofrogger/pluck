@@ -27,7 +27,7 @@ enum DeliverResolveMarkers {
             let at = Int((Double(frame) * factor).rounded())
             let duration = max(1, Int((Double((comment.endFrame ?? frame) - frame + 1) * factor).rounded()))
             let color = comment.completed ? "Green" : comment.isInternal ? "Purple" : "Red"
-            let note = ([comment.text] + comment.replies.map { "— \($0.author): \($0.text)" }).joined(separator: "\n")
+            let note = ([comment.text] + comment.replies.filter { includeInternal || !$0.isInternal }.map { "— \($0.author): \($0.text)" }).joined(separator: "\n")
             return Marker(frame: at, color: color, name: "\(comment.author): \(comment.text.prefix(40))", note: note, duration: duration, data: "pluck:\(comment.id.uuidString)")
         }
     }
@@ -82,9 +82,9 @@ enum DeliverResolveMarkers {
         })
         let (placed, moved, skipped) = place(ours, occupied: occupied)
         let answer = try await bridge(["action": "addMarkers", "markers": placed.map(\.json), "remove": old.sorted()])
-        remember(placed.map(\.data), timeline: name, forget: old)
-        return Result(timeline: name, added: answer["added"] as? Int ?? 0, moved: moved + (answer["moved"] as? [String] ?? []),
-                      skipped: skipped + (answer["skipped"] as? [String] ?? []))
+        let refused = answer["skipped"] as? [String] ?? []
+        remember(placed.map(\.data).filter { !refused.contains($0) }, timeline: name, forget: old)
+        return Result(timeline: name, added: answer["added"] as? Int ?? 0, moved: moved + (answer["moved"] as? [String] ?? []), skipped: skipped + refused)
     }
 }
 

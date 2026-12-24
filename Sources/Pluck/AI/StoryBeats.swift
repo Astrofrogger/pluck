@@ -113,7 +113,7 @@ enum StoryFinder {
         // Named outright: told only "the transcript's language", the model drifts into English.
         let language = Locale(identifier: "en").localizedString(forLanguageCode: titleLanguage ?? Locale(identifier: transcript.language).language.languageCode?.identifier ?? "en") ?? "English"
         var found: [(StoryBeat, Int)] = []
-        for (index, part) in parts.enumerated() {
+        try await OnDeviceWriter.each(parts) { index, part in
             let session = LanguageModelSession(instructions: """
                 You are a documentary editor reading an interview transcript to make a paper edit. \
                 Pick the passages worth using to build a story: a line that grabs attention (hook), \

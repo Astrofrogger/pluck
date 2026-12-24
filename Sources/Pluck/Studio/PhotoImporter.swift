@@ -78,7 +78,8 @@ enum PhotoImporter {
     }
 
     nonisolated static func sidecarDate(_ url: URL) -> Date? {
-        for sidecar in PhotoXMP.sidecars(for: url.path) {
+        // (A JPEG beside its RAW: the date this import shifted is in the RAW's.)
+        for sidecar in [url.deletingPathExtension().appendingPathExtension("xmp"), url.appendingPathExtension("xmp")] {
             guard let data = try? Data(contentsOf: sidecar), let xmp = CGImageMetadataCreateFromXMPData(data as CFData) else { continue }
             for path in ["exif:DateTimeOriginal", "xmp:CreateDate"] {
                 if let text = CGImageMetadataCopyStringValueWithPath(xmp, nil, path as CFString) as String?, let date = parse(text) { return date }
@@ -236,13 +237,44 @@ enum PhotoImporter {
                 }
                 // A camera's clock shifted: the date goes into the copy's sidecar, not the photo.
                 if planned.offset != 0 {
-                    try PhotoXMP.writeDate(target(item.primary, n).path, taken: stamp(planned.date, "yyyy-MM-dd'T'HH:mm:ss"), offset: planned.offset)
+                    let copy = target(item.primary, n).path, taken = stamp(planned.date, "yyyy-MM-dd'T'HH:mm:ss")
+                    do { try PhotoXMP.writeDate(copy, taken: taken, offset: planned.offset) } catch PhotoXMP.Problem.unreadable {
+                        // (The card's sidecar is damaged: its copy stays beside the photo, a new one has the date.)
+                        PhotoSaving.setAside(PhotoXMP.sidecars(for: copy)[0], move: true)
+                        try PhotoXMP.writeDate(copy, taken: taken, offset: planned.offset)
+                    }
                 }
             } catch {
                 return .failure(error)
             }
         }
         return .success(main)
+    }
+
+    /// These copied one after the other, each result as it comes; the ones not copied (failed, or not reached). Ends early
+    /// when told to stop, when the disk is full and when the card or folder is gone: the rest would only fail too.
+    @MainActor static func copyAll(_ planned: [Planned], to folder: URL, backup: URL?, byDate: Bool, rename: Bool, stop: () -> Bool,
+                                   each: (Planned, Result<String, Error>) async -> Void) async -> [Planned] {
+        var left: [Planned] = []
+        for (index, photo) in planned.enumerated() {
+            if stop() { return left + planned[index...] }
+            let (result, over) = await Task.detached(priority: .userInitiated) { () -> (Result<String, Error>, Bool) in
+                let result = copy(photo, to: folder, backup: backup, byDate: byDate, rename: rename)
+                guard case .failure(let error) = result else { return (result, false) }
+                return (result, isFull(error) || !FileManager.default.fileExists(atPath: photo.item.primary.deletingLastPathComponent().path))
+            }.value
+            await each(photo, result)
+            if case .failure = result { left.append(photo) }
+            if over { return left + planned[(index + 1)...] }
+        }
+        return left
+    }
+
+    nonisolated static func isFull(_ error: Error) -> Bool {
+        let error = error as NSError
+        if error.domain == NSCocoaErrorDomain, error.code == NSFileWriteOutOfSpaceError { return true }
+        if error.domain == NSPOSIXErrorDomain, [Int(ENOSPC), Int(EDQUOT)].contains(error.code) { return true }
+        return (error.userInfo[NSUnderlyingErrorKey] as? Error).map(isFull) ?? false
     }
 
     /// Copied as Offload does: to a hidden part file, onto the disk itself, read back from the disk (not

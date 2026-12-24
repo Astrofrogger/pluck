@@ -18,6 +18,9 @@ enum PlayerSelfTest {
         rawNumbers()
         await stuckDecoder()
         thumbnailDecoderRestarts()
+        await closingIsOff()
+        logNumbers()
+        await exports()
         lines.append("done")
         write()
         NSApp.terminate(nil)
@@ -214,6 +217,106 @@ enum PlayerSelfTest {
         let after = await blocked.value
         check("stuck decoder: close doesn't wait", closed < 0.5 && after.error != nil && Date.now.timeIntervalSince(start) < 3,
               "close \(closed) s, frame \(after)")
+    }
+
+    /// Closing decoders that wait for a frame still being read doesn't hold up the app.
+    private static func closingIsOff() async {
+        final class Slow: RawSource, @unchecked Sendable {
+            let info = RawClipInfo(format: "r3d", width: 16, height: 16, fps: 24, frames: 1)
+            let closed = DispatchSemaphore(value: 0)
+            func frame(_ index: Int, scale: Int, settings: RawSettings) throws -> CGImage { throw RawProblem(text: "") }
+            func close() { Thread.sleep(forTimeInterval: 1); closed.signal() }
+        }
+        let slow = Slow(), start = Date.now
+        RawPlayer.close([slow])
+        let took = Date.now.timeIntervalSince(start)
+        let done = await Task.detached { slow.closed.wait(timeout: .now() + 5) == .success }.value
+        check("closing a slow decoder doesn't wait", took < 0.5 && done, "\(took) s, closed \(done)")
+    }
+
+    /// A log frame's numbers stay as the decoder gave them, into an export's Rec.709 too.
+    private static func logNumbers() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-lognumbers-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let stub = folder.appendingPathComponent("pluck-raw")
+        // Every sample 0x6666: 40 %.
+        try? """
+        #!/bin/sh
+        read line
+        echo '{"ok":true,"format":"r3d","width":16,"height":16,"fps":24,"frames":10}'
+        while read line; do
+          file=$(echo "$line" | sed 's/.*"buffer":"\\([^"]*\\)".*/\\1/; s/\\\\//g')
+          head -c 2048 /dev/zero | tr '\\000' 'f' | dd of="$file" conv=notrunc 2>/dev/null
+          echo '{"ok":true,"width":16,"height":16}'
+        done
+        """.write(to: stub, atomically: true, encoding: .utf8)
+        chmod(stub.path, 0o755)
+        var settings = RawSettings()
+        settings.look = .log
+        guard let source = try? RawHelperSource(url: folder.appendingPathComponent("a.r3d"), helper: stub),
+              let image = try? source.frame(0, scale: 1, settings: settings) else { return check("log frame keeps its numbers", false, "no frame") }
+        defer { source.close() }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        pixel.withUnsafeMutableBytes {
+            CGContext(data: $0.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.itur_709)!,
+                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
+        check("log frame keeps its numbers", abs(Int(pixel[0]) - 102) <= 1, "102; got \(pixel[0])")
+    }
+
+    /// An export of a part has the part's length, its sound and its timecode; a stopped one isn't "done" and leaves an older
+    /// file alone; the out point set while playing holds.
+    private static func exports() async {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-export-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        RawTools.prepare()
+        guard let ffmpeg = RawTools.ffmpeg else { return check("export has sound and timecode", false, "no ffmpeg") }
+        let clip = folder.appendingPathComponent("A001.mov")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: ffmpeg)
+        process.arguments = ["-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=30000/1001:d=4", "-f", "lavfi", "-i", "sine=d=4",
+                             "-ac", "2", "-c:v", "prores_ks", "-c:a", "pcm_s16le", "-timecode", "01:00:58;00", clip.path]
+        try? process.run()
+        process.waitUntilExit()
+        let player = RawPlayer()
+        player.open(clip)
+        for _ in 0..<80 where player.info == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        guard player.info != nil else { return check("export has sound and timecode", false, "the clip didn't open") }
+        // 01:01:00;02 is frame 60: the drop-frame count leaves ;00 and ;01 out.
+        let found = player.jump(to: "01:01:00:02")
+        check("a drop-frame clip's timecode typed with colons", found && player.index == 60, "60; got \(player.index)")
+        player.markIn()
+        player.show(89)
+        player.markOut()
+        for codec in [RawExport.Codec.h264, .proresHQ] {
+            let out = folder.appendingPathComponent("out-\(codec.rawValue)." + codec.fileExtension)
+            player.export(to: out, codec: codec, scale: 1)
+            for _ in 0..<150 where player.exportProgress != nil { try? await Task.sleep(for: .milliseconds(200)) }
+            let made = try? MovieSource(url: out)
+            check("export has sound and timecode (\(codec.rawValue))", player.exported == out && made?.info.audioChannels == 2 && made?.info.timecode == "01:01:00;02"
+                  && made?.info.frames == 30, "\(player.exportProblem ?? "") \(String(describing: made?.info))")
+        }
+        // Stopped straight away, over an older file.
+        let old = folder.appendingPathComponent("old.mov")
+        try? Data("old".utf8).write(to: old)
+        player.export(to: old, codec: .proresHQ, scale: 1)
+        player.stopExport()
+        for _ in 0..<150 where player.exportProgress != nil { try? await Task.sleep(for: .milliseconds(200)) }
+        check("a stopped export isn't done", player.exported == nil && (try? Data(contentsOf: old)) == Data("old".utf8), "\(String(describing: player.exported))")
+
+        player.clearIn()
+        player.clearOut()
+        player.show(0)
+        player.play()
+        try? await Task.sleep(for: .milliseconds(400))
+        player.markOut()
+        let end = player.outPoint ?? 0
+        var past = 0
+        for _ in 0..<20 { try? await Task.sleep(for: .milliseconds(50)); past = max(past, player.index) }
+        player.close()
+        check("an out point set while playing holds", past <= end, "\(end); got to \(past)")
     }
 
     /// The helper answers a stuck frame and ends: the thumbnail decoder must not write to it again

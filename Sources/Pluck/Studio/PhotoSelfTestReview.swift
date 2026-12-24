@@ -1007,7 +1007,7 @@ extension PhotoSelfTest {
         _ = ask("p_c", ["t": "played", "asset": spot.id.uuidString, "version": spot.current.id.uuidString, "from": 0, "to": 40])
         let kinds = Set(store.activity(client.id).map(\.kind))
         let hostEntry = Deliver.Activity(link: client.id, name: "Host viewer", kind: "opened")
-        let once = store.logOnce(hostEntry), twice = store.logOnce(hostEntry)
+        let once = store.logOnce([hostEntry]) == 1, twice = store.logOnce([hostEntry]) == 1
         check("parity: activity log", kinds.isSuperset(of: ["opened", "viewed", "played", "commented", "downloaded"]) && once && !twice
               && store.activity(client.id).contains { $0.kind == "played" && $0.detail?.to == 40 && $0.name == "Anna" }
               && store.activity(team.id).contains { $0.kind == "approved" } && store.views(client.id).opened == 2, "\(kinds)")
@@ -1290,6 +1290,7 @@ extension PhotoSelfTest {
               && (try? fcp?.nodes(forXPath: "//marker"))?.count == timed && (try? xmeml?.nodes(forXPath: "//marker"))?.count == timed && timed >= 2
               && avid.count == timed && avid.allSatisfy { $0.split(separator: "\t").count == 5 } && DeliverExport.text(list, clip: exportClip).contains("General")
               && pdfMade && (PDFDocument(url: pdfFile)?.pageCount ?? 0) >= 1, csv)
+        await nasFrameCheck(clip, copies: spotCopies, store: store, base: base)
         let filtered = DeliverCommentsPanel.filter(list, completed: false, search: "ref", author: nil, tag: nil, drawings: false, internalOnly: false, sort: "time")
         let tagged = DeliverCommentsPanel.filter(list, completed: nil, search: "", author: nil, tag: "music", drawings: false, internalOnly: false, sort: "author")
         check("parity: filter and search", filtered.map(\.text) == ["See ref"] && tagged.count == 1, "\(filtered.map(\.text))")
@@ -1675,7 +1676,7 @@ final class ReviewFakeHost {
             return answer
         case "append":
             for entry in request["entries"] as? [[String: Any]] ?? [] {
-                let body = (entry["comment"] ?? entry["approval"] ?? entry["activity"] ?? entry["deleted"]) as? [String: Any] ?? [:]
+                let body = (entry["comment"] ?? entry["approval"] ?? entry["activity"] ?? entry["deleted"] ?? entry["field"]) as? [String: Any] ?? [:]
                 let key = "\(entry.keys.sorted().first ?? ""):\(body["id"] as? String ?? ""):\(body["rev"] as? Int ?? 0)"
                 guard accepted.insert(key).inserted else { continue }
                 acceptedCount += 1
@@ -1909,6 +1910,8 @@ extension PhotoSelfTest {
         let teaser = store.content(project.id).assets.first { $0.name == "Teaser" }
         check("round3: changes from the host merge in", teaser != nil && teaser?.current.path.hasPrefix("host:") == true, "\(store.content(project.id).assets.map(\.name))")
         await reviewFixes2(fake: fake, store: store, publish: publish, sync: reloaded, host: host, project: project.id, base: base)
+
+        await deliverAuditHostTest()
 
         // A long push holds the round; a comment written on the NAS meanwhile (on an asset that's new there too) still
         // comes in at once by refresh, its own session, the asset first; the push then finishes.

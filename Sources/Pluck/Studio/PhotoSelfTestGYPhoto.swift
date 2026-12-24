@@ -88,6 +88,33 @@ extension PhotoSelfTest {
               "\(files.count) \(discarded.count)")
         store.listeners.removeAll()
         for key in keys { catalog.update([key]) { $0 = PhotoRecord() } }
+
+        // Each photo's place is kept as soon as it's shared (a crash or a full disk halfway: no second gallery next time).
+        var known: [Int] = []
+        let slow: (String, URL) async throws -> URL = { key, folder in
+            known.append(PhotoClientShare.read(PhotoClientShare.file).keys.filter(keys.contains).count)
+            return try await export(key, folder)
+        }
+        PhotoClientShare.entries = [:]
+        PhotoClientShare.save()
+        _ = try? await PhotoClientShare.share(keys, title: "Again", store: store, exported: slow)
+        check("client share: kept after each photo", known == [0, 1, 2], "\(known)")
+        // The review project can't be read: nothing looks deleted.
+        if let entry = PhotoClientShare.entries[keys[0]]?.first, let project = entry.project {
+            let file = store.folder(project).appendingPathComponent("project.json"), whole = try? Data(contentsOf: file)
+            try? Data("{ half".utf8).write(to: file)
+            let reopened = DeliverStore(root: store.root)
+            PhotoClientShare.pullDecisions(store: reopened)
+            check("client share: a project that can't be read loses nothing", PhotoClientShare.entries[keys[0]]?.first?.files == entry.files
+                  && (entry.files ?? []).allSatisfy { fm.fileExists(atPath: $0) } && !(entry.files ?? []).isEmpty)
+            try? whole?.write(to: file)
+        } else { check("client share: a project that can't be read loses nothing", false, "no entry") }
+        // The list itself unreadable: kept aside.
+        try? Data("{ half".utf8).write(to: PhotoClientShare.file)
+        let nothing = PhotoClientShare.read(PhotoClientShare.file)
+        let aside = ((try? fm.contentsOfDirectory(atPath: PhotoCatalog.folder.path)) ?? []).filter { $0.hasPrefix("Client Shares") && $0.contains("unreadable") }
+        check("client share: an unreadable list is kept aside", nothing.isEmpty && aside.count == 1, "\(aside)")
+        for name in aside { try? fm.removeItem(at: PhotoCatalog.folder.appendingPathComponent(name)) }
     }
 
     static func sidecarFailureTest() async {
@@ -124,7 +151,8 @@ extension PhotoSelfTest {
             try? await Task.sleep(for: .milliseconds(300))
             written = fm.fileExists(atPath: sidecar.path)
         }
-        check("sidecars: written once the folder can be", written && catalog.sidecarsFailed.isEmpty && PhotoXMP.read(photo.path)?.rating == 4,
+        // (The gallery test's made-up photos aren't there: theirs stay to write.)
+        check("sidecars: written once the folder can be", written && !catalog.sidecarsFailed.contains(photo.path) && PhotoXMP.read(photo.path)?.rating == 4,
               "\(written) \(catalog.sidecarsFailed.count)")
         catalog.update([photo.path]) { $0 = PhotoRecord() }
     }

@@ -13,6 +13,7 @@ extension EditSelfTest {
         await unreadableFolderRefuses(base)
         await cascadeWithFailureKeepsCard(base)
         await failedFlushIsAProblem(base)
+        await waitsAndCarriesOn(base)
         for job in OffloadCenter.shared.jobs where !before.contains(job.id) { OffloadCenter.shared.remove(job.id) }
         try? FileManager.default.removeItem(at: base)
     }
@@ -41,6 +42,66 @@ extension EditSelfTest {
         check("offload: the file that failed to flush copies when tried again",
               again?.problems.isEmpty == true && again?.isComplete == true && again?.files.allSatisfy { $0.done == [true, true] } == true,
               "\(String(describing: again?.problems.map(\.problem)))")
+    }
+
+    /// A drive that comes back without macOS saying so (a server's share): the offload waiting for it carries on by itself.
+    /// The card put back while its offload isn't done doesn't start another; one taken off the list leaves no half files.
+    private static func waitsAndCarriesOn(_ base: URL) async {
+        let fm = FileManager.default, center = OffloadCenter.shared
+        let card = base.appendingPathComponent("Card Wait", isDirectory: true), drive = base.appendingPathComponent("Drive Wait", isDirectory: true)
+        let away = base.appendingPathComponent("Drive Wait Away", isDirectory: true)
+        safetyFile(Data("waited for".utf8), "CLIP/W.MOV", in: card)
+        try? fm.createDirectory(at: away, withIntermediateDirectories: true)
+        let every = center.lookEvery
+        center.lookEvery = .milliseconds(200)
+        defer { center.lookEvery = every }
+        let job = OffloadJob(name: "Wait", source: card.path, sourceVolume: "Card", roots: [drive.path], rootVolumes: ["Drive"],
+                             files: [OffloadFile(path: "CLIP/W.MOV", size: 10, modified: .now, done: [false])])
+        center.enqueue(job)
+        var waited = false
+        for _ in 0..<200 where !waited {
+            if case .waiting = center.state(job) { waited = true } else { try? await Task.sleep(for: .milliseconds(50)) }
+        }
+        try? fm.moveItem(at: away, to: drive)
+        let done = waited ? await settledJob(job.id) : nil
+        check("offload: a share that comes back by itself is noticed", waited && done?.finished != nil && done?.problems.isEmpty == true
+              && fm.fileExists(atPath: drive.appendingPathComponent("Wait/CLIP/W.MOV").path), "waited \(waited) \(center.state(job))")
+
+        var open = OffloadJob(name: "Open", source: "/Volumes/A001", sourceVolume: "A001", roots: [drive.path], rootVolumes: ["Drive"],
+                              files: [OffloadFile(path: "CLIP/X.MOV", size: 10, modified: .now, done: [false])])
+        open.sourceUUID = "u1"
+        var finished = open; finished.finished = .now
+        let volume = URL(fileURLWithPath: "/Volumes/A001")
+        check("offload: a card put back isn't offloaded a second time", OffloadCenter.unfinished([open], card: volume, uuid: "u1")
+              && !OffloadCenter.unfinished([open], card: volume, uuid: "u2") && !OffloadCenter.unfinished([open], card: volume, uuid: nil)
+              && !OffloadCenter.unfinished([finished], card: volume, uuid: "u1"))
+
+        // Shot on after the offload was made: the new clip isn't in it, so it may not say the card is safe to format.
+        safetyFile(Data("first".utf8), "Shot/CLIP/A.MOV", in: drive.deletingLastPathComponent())
+        safetyFile(Data("second".utf8), "Shot/CLIP/B.MOV", in: drive.deletingLastPathComponent())
+        let shot = drive.deletingLastPathComponent().appendingPathComponent("Shot")
+        func shotJob(_ name: String, _ files: [(String, Int64)]) -> OffloadJob {
+            OffloadJob(name: name, source: shot.path, sourceVolume: "Shot", roots: [drive.path], rootVolumes: ["Drive"],
+                       files: files.map { OffloadFile(path: $0.0, size: $0.1, modified: .now, done: [false]) })
+        }
+        let some = shotJob("Shot some", [("CLIP/A.MOV", 5)]), all = shotJob("Shot all", [("CLIP/A.MOV", 5), ("CLIP/B.MOV", 6)])
+        center.enqueue(some)
+        let someDone = await settledJob(some.id)
+        center.enqueue(all)
+        let allDone = await settledJob(all.id)
+        check("offload: a card shot on since isn't called safe to format", someDone?.finished != nil && someDone?.grew == true && someDone?.partial == true
+              && allDone?.finished != nil && allDone?.grew == nil && allDone?.partial == nil, "\(String(describing: someDone?.grew)) \(String(describing: allDone?.grew))")
+
+        var cut = job
+        cut.id = UUID(); cut.name = "Cut"; cut.sourceUUID = "another-card"
+        safetyFile(Data("half".utf8), "Cut/CLIP/.W.MOV.pluckpart", in: drive)
+        safetyFile(Data("whole".utf8), "Cut/CLIP/OTHER.MOV", in: drive)
+        center.enqueue(cut)
+        for _ in 0..<200 { if case .waiting = center.state(cut) { break }; try? await Task.sleep(for: .milliseconds(25)) }
+        center.cancel(cut.id)
+        for _ in 0..<100 where fm.fileExists(atPath: drive.appendingPathComponent("Cut/CLIP/.W.MOV.pluckpart").path) { try? await Task.sleep(for: .milliseconds(20)) }
+        check("offload: one taken off the list leaves no half-written files", !fm.fileExists(atPath: drive.appendingPathComponent("Cut/CLIP/.W.MOV.pluckpart").path)
+              && fm.fileExists(atPath: drive.appendingPathComponent("Cut/CLIP/OTHER.MOV").path) && !center.jobs.contains { $0.id == cut.id })
     }
 
     private static func safetyFile(_ data: Data, _ path: String, in folder: URL) {

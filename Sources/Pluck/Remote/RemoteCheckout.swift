@@ -44,7 +44,10 @@ final class RemoteCheckout {
 
     init(folder: URL) {
         self.folder = folder
-        projects = (try? JSONDecoder().decode([Project].self, from: Data(contentsOf: index))) ?? []
+        do { projects = try JSONDecoder().decode([Project].self, from: Data(contentsOf: index)) } catch {
+            // (A list that can't be read is kept aside: the next save would write over it.)
+            try? FileManager.default.moveItem(at: index, to: folder.appendingPathComponent("projects-damaged-\(Int(Date.now.timeIntervalSince1970)).json"))
+        }
     }
 
     func file(_ id: UUID, version: Int) -> URL {

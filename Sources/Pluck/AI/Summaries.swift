@@ -40,19 +40,13 @@ enum OnDeviceWriter {
         // With speakers known, lines say who's talking, so the summary can too.
         let lines = transcript.hasSpeakers ? transcript.labeled(transcript.cues()).map(\.text) : transcript.cues().map(\.text)
         let parts = chunks(of: lines, size: wordsPerPart)
-        var notes: [String] = []
-        if parts.count > 1 {
-            for (index, part) in parts.enumerated() {
-                let session = LanguageModelSession(instructions: """
-                    You condense part of a video transcript into short factual notes. \
-                    Keep names, numbers and conclusions. Write in \(userLanguage).
-                    """)
-                let reply = try await session.respond(to: "Transcript part \(index + 1) of \(parts.count):\n\(part)")
-                notes.append(reply.content)
-                progress(Double(index + 1) / Double(parts.count + 1))
-            }
+        let material = try await condensed(parts, progress: progress) { part, index, count in
+            let session = LanguageModelSession(instructions: """
+                You condense part of a video transcript into short factual notes. \
+                Keep names, numbers and conclusions. Write in \(userLanguage).
+                """)
+            return try await session.respond(to: "Transcript part \(index + 1) of \(count):\n\(part)").content
         }
-        let material = parts.count > 1 ? notes.joined(separator: "\n\n") : parts.first ?? ""
         let session = LanguageModelSession(instructions: """
             You summarize videos for someone deciding whether to watch them. Be specific and \
             neutral; don't invent anything that isn't in the material. Write in \(userLanguage).
@@ -65,6 +59,43 @@ enum OnDeviceWriter {
         return (overview.content.summary, overview.content.keyPoints)
     }
 
+    /// The parts made into notes that fit one request; the notes of a long video (each part gives some) are condensed
+    /// again until they do.
+    static func condensed(_ parts: [String], progress: @escaping @Sendable (Double) -> Void = { _ in },
+                          note: (_ part: String, _ index: Int, _ count: Int) async throws -> String) async throws -> String {
+        var parts = parts
+        // (Each round makes them fewer; six is far more than any video needs.)
+        for _ in 0..<6 where parts.count > 1 {
+            var notes: [String] = []
+            try await each(parts) { index, part in
+                let made = try await note(part, index, parts.count)
+                notes.append(made)
+                progress(Double(index + 1) / Double(parts.count + 1))
+            }
+            // Split up again by line: a note is several.
+            parts = chunks(of: notes.flatMap { $0.components(separatedBy: "\n") + [""] }, size: wordsPerPart)
+        }
+        return (parts.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Goes over a transcript's parts. One the model refuses (it does for some ordinary subjects)
+    /// is left out; only when none worked is there something to report.
+    static func each<Part>(_ parts: [Part], _ work: (Int, Part) async throws -> Void) async throws {
+        var worked = 0, failure: Error?
+        for (index, part) in parts.enumerated() {
+            try Task.checkCancellation()
+            do {
+                try await work(index, part)
+                worked += 1
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                failure = error
+            }
+        }
+        if worked == 0, let failure { throw failure }
+    }
+
     /// Chapters with real start times: the model only picks among the transcript's own
     /// timestamps, which are then matched back to the exact second.
     static func chapters(_ transcript: Transcript, progress: @escaping @Sendable (Double) -> Void) async throws -> [Transcript.Chapter] {
@@ -74,7 +105,7 @@ enum OnDeviceWriter {
         // Smaller parts than for summaries: the model then looks at every topic change closely.
         let parts = chunks(of: lines, size: 400)
         var found: [Transcript.Chapter] = []
-        for (index, part) in parts.enumerated() {
+        try await each(parts) { index, part in
             let session = LanguageModelSession(instructions: """
                 You split a timestamped video transcript into chapters, like the chapters on a \
                 YouTube video. Start a new chapter wherever the subject changes; a chapter usually \
@@ -84,7 +115,7 @@ enum OnDeviceWriter {
                 """)
             let plan = try await session.respond(to: "Transcript:\n\(part)", generating: ChapterPlan.self)
             for idea in plan.content.chapters {
-                guard let seconds = seconds(from: idea.start) else { continue }
+                guard let seconds = Self.seconds(from: idea.start) else { continue }
                 // Snap to the nearest real line start.
                 let start = cues.min { abs($0.start - seconds) < abs($1.start - seconds) }?.start ?? seconds
                 found.append(Transcript.Chapter(start: start, title: idea.title.trimmingCharacters(in: .whitespacesAndNewlines)))

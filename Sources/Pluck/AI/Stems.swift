@@ -196,14 +196,10 @@ extension AIStudio {
                 try await Stems.separate(raw, into: folder) { progress in
                     Task { @MainActor in item.aiProgress = progress }
                 } model: { try await separator.separateSegment($0) }
-                item.aiStatus = nil
-                item.aiProgress = nil
+                finishJob(item)
                 NSWorkspace.shared.activateFileViewerSelecting([folder])
-            } catch is CancellationError {
             } catch {
-                item.aiStatus = nil
-                item.aiProgress = nil
-                presentStemError(error, for: item)
+                failJob(item, error, title: String(localized: "“\(item.title)” couldn’t be separated"))
             }
         }
     }
@@ -220,13 +216,5 @@ extension AIStudio {
             }
             return sum
         }
-    }
-
-    private func presentStemError(_ error: Error, for item: DownloadItem) {
-        let alert = NSAlert()
-        alert.messageText = String(localized: "“\(item.title)” couldn’t be separated")
-        alert.informativeText = error.localizedDescription
-        alert.alertStyle = .warning
-        alert.runModal()
     }
 }

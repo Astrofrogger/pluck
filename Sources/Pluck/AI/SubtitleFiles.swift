@@ -26,7 +26,11 @@ enum SubtitleFiles {
     // MARK: - Reading
 
     static func cues(in url: URL) throws -> [Transcript.Cue] {
-        guard let text = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .windowsCP1252)) else {
+        guard let data = try? Data(contentsOf: url) else { throw Failure.unreadable(url.lastPathComponent) }
+        // UTF-16 starts with a byte order mark (Windows' Notepad calls it "Unicode").
+        let wide = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
+        guard let text = wide ? String(data: data, encoding: .utf16)
+            : String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) else {
             throw Failure.unreadable(url.lastPathComponent)
         }
         let cues = parse(text)
@@ -40,6 +44,8 @@ enum SubtitleFiles {
         let normalized = text.replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+            // A blank line with a space in it is still a blank line.
+            .replacingOccurrences(of: "\n[ \t]+(?=\n)", with: "\n", options: .regularExpression)
         var cues: [Transcript.Cue] = []
         for block in normalized.components(separatedBy: "\n\n") {
             let lines = block.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)

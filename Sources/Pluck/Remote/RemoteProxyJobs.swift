@@ -125,7 +125,11 @@ final class RemoteProxyJobs {
             let checked = RemoteEditHost.relative(try OfficeActions.require(\.proxies, device, share: place, path: path), in: root)
             let watch = RemoteShares.Watch(path: checked, format: format)
             if arguments["on"] as? Bool ?? true { RemoteShares.shared.addWatch(watch.path, format: format, in: root) }
-            else { RemoteShares.shared.removeWatch(watch, in: root) }
+            else {
+                // (For everyone, the owner too: an Editor's to turn off.)
+                guard OfficeActions.allowed(\.render, device, share: place, relative: checked) else { throw OfficeActions.refused() }
+                RemoteShares.shared.removeWatch(watch, in: root)
+            }
             return ["on": RemoteShares.shared.share(root)?.watch.contains(watch) ?? false]
         }
         RemotePieces.register()

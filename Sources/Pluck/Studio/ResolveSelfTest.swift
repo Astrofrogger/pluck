@@ -43,6 +43,8 @@ enum ResolveSelfTest {
                 for entry in link.sent ?? [] {
                     say("placed \(entry.id.uuidString.prefix(13)) V\(entry.track) \(entry.start)-\(entry.end) source \(entry.sourceStart)-\(entry.sourceEnd) fps \(entry.fps)")
                 }
+                for sound in link.sounds ?? [] { say("sound A\(sound.track) \(sound.start)-\(sound.end)") }
+                say("left \(result.left)")
             }
         } catch {
             say("FAIL \(error.localizedDescription)")

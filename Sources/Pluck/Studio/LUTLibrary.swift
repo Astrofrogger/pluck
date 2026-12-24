@@ -38,9 +38,16 @@ final class LUTLibrary {
     nonisolated static func frameURL(_ id: LUTFrame.ID) -> URL { folder.appendingPathComponent("frames/\(id.uuidString).heic") }
 
     init() {
-        if let data = try? Data(contentsOf: Self.file), let saved = try? JSONDecoder().decode([LUTProject].self, from: data) { projects = saved }
+        projects = Self.read(Self.file)
         if projects.isEmpty { projects = [Self.fresh(named: String(localized: "Look"))] }
         currentID = projects.first?.id
+    }
+
+    /// The LUTs in a file; one that can't be read is kept beside it, so the next save doesn't write over it.
+    nonisolated static func read(_ file: URL) -> [LUTProject] {
+        if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([LUTProject].self, from: data) { return saved }
+        PhotoSaving.setAside(file, move: true)
+        return []
     }
 
     var current: LUTProject {
@@ -110,10 +117,20 @@ final class LUTLibrary {
             try? await Task.sleep(for: .milliseconds(400))
             guard !Task.isCancelled else { return }
             Self.write(projects)
+            Self.waiting = nil
         }
+        Self.waiting = projects
     }
 
-    func saveNow() { saving?.cancel(); Self.write(projects) }
+    /// A change not written yet.
+    private static var waiting: [LUTProject]?
+
+    /// Written now, when a change still waits (Pluck quits).
+    static func saveNow() {
+        guard let projects = waiting else { return }
+        waiting = nil
+        write(projects)
+    }
 
     nonisolated private static func write(_ projects: [LUTProject]) {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -139,10 +156,11 @@ final class LUTLibrary {
     }
 
     /// Stills (TIFF, PNG, EXR, …) as they are: their code values are the input encoding's.
-    func addStills(_ urls: [URL]) {
-        for url in urls {
-            guard let codes = LUTFrames.still(url) else { continue }
-            try? addFrame(codes, name: url.deletingPathExtension().lastPathComponent)
+    /// The ones that couldn't be read.
+    func addStills(_ urls: [URL]) -> [URL] {
+        urls.filter { url in
+            guard let codes = LUTFrames.still(url) else { return true }
+            return (try? addFrame(codes, name: url.deletingPathExtension().lastPathComponent)) == nil
         }
     }
 }
@@ -195,7 +213,7 @@ enum LUTFrames {
 
         func timecode(at seconds: Double) -> String? {
             guard let start else { return nil }
-            return RawPlayer.timecode(start.frame + Int((seconds * Double(start.rate)).rounded(.down)), rate: start.rate, dropFrame: start.dropFrame)
+            return RawPlayer.timecode(start.frame + Int((seconds * fps + 0.001).rounded(.down)), rate: start.rate, dropFrame: start.dropFrame)
         }
 
         /// The frame at a moment as code values: decoded to RGB as the file says (its matrix), its curve left alone.

@@ -300,7 +300,14 @@ extension EditSelfTest {
         _ = await center.offload(card: sony1, project: made.id)
         let asked = center.questions.first { $0.volume == sony1 }
         var answered: String?
-        if let asked { answered = await center.answer(asked.id, operator: b) }
+        let before = center.jobs.count
+        if let asked {
+            // (Clicked twice: one offload.)
+            async let twice = center.answer(asked.id, operator: b)
+            answered = await center.answer(asked.id, operator: b)
+            _ = await twice
+        }
+        check("a camera question answered twice offloads once", center.jobs.count == before + 1, "\(center.jobs.count - before) jobs")
         _ = await finished()
         let jobs = center.jobs.count
         let problem = await center.offload(card: sony2, project: made.id)

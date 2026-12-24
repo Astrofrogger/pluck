@@ -166,6 +166,41 @@ final class PhotoStyles {
         if let index = styles.firstIndex(where: { $0.id == style.id }) { styles[index] = style } else { styles.append(style) }
     }
 
+    /// The training under way, and why the last one didn't work.
+    private(set) var training: (progress: Double, task: Task<Void, Never>?)?
+    var failure: String?
+
+    func train(_ style: PhotoStyle) {
+        guard training == nil else { return }
+        failure = nil
+        training = (0, nil)
+        let id = style.id
+        training?.task = Task {
+            do {
+                let trained = try await PhotoStyleTrainer.train(style) { value in
+                    Task { @MainActor in self.training?.progress = value }
+                }
+                // The style may have been deleted or edited meanwhile; keep the user's latest choices.
+                if var latest = styles.first(where: { $0.id == id }) {
+                    latest.trained = trained.trained
+                    latest.photos = trained.photos
+                    latest.skipped = trained.skipped
+                    latest.covered = trained.covered
+                    latest.shown = trained.shown
+                    update(latest)
+                }
+            } catch is CancellationError {
+            } catch PhotoStyleTrainer.Failure.catalogUnreadable {
+                failure = String(localized: "Pluck can’t open this catalog. Is it still where it was?")
+            } catch PhotoStyleTrainer.Failure.needsKeepersAndDrops {
+                failure = String(localized: "Pick shoots with both photos you kept and photos you didn’t.")
+            } catch {
+                failure = error.localizedDescription
+            }
+            training = nil
+        }
+    }
+
     /// Removes a style and its model.
     func remove(_ style: PhotoStyle) {
         models[style.id] = nil

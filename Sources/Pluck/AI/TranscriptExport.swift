@@ -100,7 +100,7 @@ enum TranscriptExport {
     static func word(_ transcript: Transcript) throws -> Data {
         let document = NSMutableAttributedString()
         let body = NSFont.systemFont(ofSize: 12)
-        func add(_ text: String, font: NSFont = body, color: NSColor = .textColor, after: CGFloat = 6) {
+        func add(_ text: String, font: NSFont = body, color: NSColor = .black, after: CGFloat = 6) {
             let style = NSMutableParagraphStyle()
             style.paragraphSpacing = after
             document.append(NSAttributedString(string: text + "\n", attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style]))

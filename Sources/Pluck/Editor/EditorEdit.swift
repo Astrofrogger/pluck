@@ -151,7 +151,7 @@ enum EditorExport {
         var graph: [String] = []
         var inputs = ""
         for (index, part) in parts.enumerated() {
-            let start = String(format: "%.4f", part.lowerBound), end = String(format: "%.4f", part.upperBound)
+            let start = String(format: "%.6f", part.lowerBound), end = String(format: "%.6f", part.upperBound)
             let length = part.upperBound - part.lowerBound
             if video {
                 if let pictureChain {

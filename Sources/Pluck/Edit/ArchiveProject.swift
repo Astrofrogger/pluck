@@ -159,10 +159,12 @@ enum ArchiveProject {
     static func setHold(_ folder: String, _ on: Bool) -> Bool { write(folder) { $0["hold"] = on } }
 
     /// A client's months changed: each of its closed projects keeps its originals that long after it closed.
-    static func retain(_ folders: [String], months: Int?, now: Date = .now) {
-        for folder in folders {
-            guard let info = read(folder), info.isClosed else { continue }
-            write(folder) { json in
+    /// Gives the folders where it couldn't be saved.
+    @discardableResult
+    static func retain(_ folders: [String], months: Int?, now: Date = .now) -> [String] {
+        folders.filter { folder in
+            guard let info = read(folder), info.isClosed else { return false }
+            return !write(folder) { json in
                 if let months, months > 0, let until = calendar.date(byAdding: .month, value: months, to: info.closedByDeliver ?? now) {
                     json["keepOriginalsUntil"] = dayText(until)
                 } else {

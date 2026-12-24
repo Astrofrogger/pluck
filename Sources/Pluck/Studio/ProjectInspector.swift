@@ -398,7 +398,9 @@ private struct ProjectClipPanel: View {
             }
             HStack {
                 Button("Fit to the Edit") {
-                    model.setMusic(song.id) { $0.at = 0; $0.end = min($0.start + model.duration, $0.end + model.duration) }
+                    // To the end of the edit, or of the song.
+                    let full = model.knownLengths[song.path] ?? .infinity
+                    model.setMusic(song.id) { $0.at = 0; $0.end = max(min($0.start + model.duration, full), $0.start + 0.5) }
                 }
                 .help("Start with the first clip and run to the end")
                 Spacer()
@@ -440,10 +442,8 @@ private struct ProjectClipPanel: View {
                     .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 Spacer()
                 Button("Choose…") {
-                    let panel = NSOpenPanel()
-                    panel.allowedContentTypes = [UTType(filenameExtension: "cube")].compactMap { $0 }
-                    guard panel.runModal() == .OK, let url = panel.url, LUTFile.read(url.path) != nil else { return }
-                    model.setAdjustment(look.id, record: true) { $0.color.lut = url.path }
+                    guard let path = LUTFile.choose() else { return }
+                    model.setAdjustment(look.id, record: true) { $0.color.lut = path }
                 }
                 if look.color.lut != nil {
                     Button { model.setAdjustment(look.id, record: true) { $0.color.lut = nil } } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)

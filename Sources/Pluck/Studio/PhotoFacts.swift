@@ -50,7 +50,10 @@ struct PhotoFact: Codable, Hashable {
 @Observable
 final class PhotoFacts {
     static let shared = PhotoFacts()
+    /// (Shown at most twice a second while many are read: `arrived` holds the ones between.)
     private(set) var facts: [String: PhotoFact] = [:]
+    @ObservationIgnored private var arrived: [String: PhotoFact] = [:]
+    @ObservationIgnored private var shownAt = Date.distantPast
     /// Goes up with each fact found (smart albums use it to know when to look again).
     @ObservationIgnored private(set) var revision = 0
     @ObservationIgnored private var waiting: [String] = []
@@ -79,7 +82,7 @@ final class PhotoFacts {
     /// Reads these files (the ones not read yet), one after the other, in the background.
     func enqueue(_ paths: [String]) {
         let queued = Set(waiting)
-        let new = PhotoCatalog.files(of: paths).filter { facts[$0] == nil && !queued.contains($0) }
+        let new = PhotoCatalog.files(of: paths).filter { facts[$0] == nil && arrived[$0] == nil && !queued.contains($0) }
         guard !new.isEmpty else { return }
         waiting.append(contentsOf: new)
         guard !running else { return }
@@ -87,18 +90,37 @@ final class PhotoFacts {
         Task {
             while !waiting.isEmpty {
                 let path = waiting.removeFirst()
+                defer { if waiting.isEmpty || Date.now.timeIntervalSince(shownAt) > 0.5 { show() } }
                 // A file that's there but can't be read gets an empty fact: not read again every launch. One that isn't
                 // there now (a drive not plugged in) gets none, so it's read when it's back.
                 let found = await Task.detached(priority: .utility) {
                     PhotoFact.read(path) ?? (FileManager.default.fileExists(atPath: path) ? PhotoFact() : nil)
                 }.value
                 guard let found else { continue }
-                facts[path] = found
-                revision += 1
-                scheduleSave()
+                arrived[path] = found
             }
             running = false
         }
+    }
+
+    private func show() {
+        guard !arrived.isEmpty else { return }
+        facts.merge(arrived) { _, new in new }
+        arrived = [:]
+        shownAt = .now
+        revision += 1
+        scheduleSave()
+    }
+
+    /// Files moved through Pluck: what's known of them goes along.
+    func relocate(_ moved: (String) -> String?, one: String?) {
+        let found = (one.map { [$0] } ?? Array(facts.keys)).compactMap { key in facts[key] == nil ? nil : moved(key).map { (key, $0) } }
+        guard !found.isEmpty else { return }
+        var facts = facts
+        for (old, new) in found { facts[new] = facts.removeValue(forKey: old) }
+        self.facts = facts
+        revision += 1
+        scheduleSave()
     }
 
     /// Waits until everything asked for has been read (tests).

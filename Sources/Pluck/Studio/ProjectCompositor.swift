@@ -153,13 +153,10 @@ final class ProjectCompositor: NSObject, AVVideoCompositing, @unchecked Sendable
                     continue
                 }
                 if alpha < 0.999 {
-                    let a = CGFloat(alpha)
-                    placed = placed.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: a),
-                                                                                 "inputRVector": CIVector(x: a, y: 0, z: 0, w: 0),
-                                                                                 "inputGVector": CIVector(x: 0, y: a, z: 0, w: 0),
-                                                                                 "inputBVector": CIVector(x: 0, y: 0, z: a, w: 0)])
+                    // (The alpha alone: the filter works on colours without it.)
+                    placed = placed.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(alpha))])
                 }
-                picture = placed.composited(over: picture)
+                picture = span.main && alpha >= 0.999 ? placed.composited(over: picture) : Self.over(placed, picture)
             }
             // Looks over this part of the timeline, on everything under them.
             for look in instruction.layers.adjustments(at: seconds) { picture = look.apply(picture).cropped(to: frame) }
@@ -176,6 +173,14 @@ final class ProjectCompositor: NSObject, AVVideoCompositing, @unchecked Sendable
 }
 
 extension ProjectCompositor {
+    /// One picture laid over another in the video's own numbers, not in light: half see-through is then the same mix as in the
+    /// export and in DaVinci.
+    static func over(_ top: CIImage, _ under: CIImage) -> CIImage {
+        guard let a = top.matchedFromWorkingSpace(to: video), let b = under.matchedFromWorkingSpace(to: video),
+              let mixed = a.composited(over: b).matchedToWorkingSpace(from: video) else { return top.composited(over: under) }
+        return mixed
+    }
+
     /// A file's frame upright, a camera's log made normal from the file's own numbers.
     static func source(_ buffer: CVPixelBuffer, span: ProjectLayers.Span) -> CIImage {
         if let camera = CameraLog.resolve(span.look?.color.camera, path: span.path) {

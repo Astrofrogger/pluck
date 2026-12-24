@@ -154,6 +154,8 @@ final class OfficeRenderClient {
         members = OfficeLink.Keychain.load(account + "-members").flatMap { try? JSONDecoder().decode([OfficeGroup.Reach].self, from: $0) } ?? []
         revoked = OfficeLink.Keychain.load(account + "-revoked").flatMap { try? JSONDecoder().decode(Set<UUID>.self, from: $0) } ?? []
         primary = UserDefaults.standard.string(forKey: "editAnywhereOfficePrimary").flatMap(UUID.init(uuidString:))
+        shareOwners = (UserDefaults.standard.dictionary(forKey: "editAnywhereShareOwners") as? [String: [String]] ?? [:])
+            .mapValues { Set($0.compactMap(UUID.init(uuidString:))) }
     }
 
     func forget() {
@@ -192,6 +194,7 @@ final class OfficeRenderClient {
         if account != nil {
             UserDefaults.standard.removeObject(forKey: "editAnywhereOfficePrimary")
             UserDefaults.standard.removeObject(forKey: "editAnywhereGroupNodes")
+            UserDefaults.standard.removeObject(forKey: "editAnywhereShareOwners")
         }
         memberStates = [:]
         memberClients.values.forEach { $0.dropKept(); $0.irohTunnel.stop() }
@@ -741,8 +744,9 @@ extension OfficeRenderClient {
         let first: UUID? = Self.pinned(action) ? primary
             : ["projects", "project", "render"].contains(action) ? (renderHost ?? active ?? primary) : (active ?? primary)
         var order = OfficeGroup.order(ids.map { id in (id, memberStates[id] ?? MemberState(online: true)) }, first: first)
-        if let share = (arguments["share"] ?? arguments["folder"]) as? String, let owners = shareOwners[share] {
-            order = order.filter(owners.contains) + order.filter { !owners.contains($0) }
+        // (Only the Macs that have it: another one's "not shared" would end what should wait for them.)
+        if let share = (arguments["share"] ?? arguments["folder"]) as? String, let owners = shareOwners[share], !owners.isDisjoint(with: order) {
+            order = order.filter(owners.contains)
         }
         return order
     }
@@ -801,7 +805,7 @@ extension OfficeRenderClient {
         let out = OfficeGroup.revoked(claims)
         if !out.isSubset(of: revoked) {
             revoked.formUnion(out)
-            if let account, let data = try? JSONEncoder().encode(revoked) { OfficeLink.Keychain.save(data, as: account + "-revoked") }
+            if let account, let data = try? JSONEncoder().encode(revoked) { OfficeLink.Keychain.save(data, as: account + "-revoked", replacing: false) }
         }
         // The paired office Mac's own view first (as before), else any trusted one's.
         let trusted = answers.filter { who($0).map { !revoked.contains($0) } ?? true }
@@ -874,7 +878,9 @@ extension OfficeRenderClient {
         }
         guard !lists.isEmpty else { throw OfficeLink.Failure.unreachable }
         let merged = OfficeGroup.mergeShares(lists, names: Dictionary(members.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a }))
-        shareOwners = merged.owners
+        let away = Set(members.map(\.id)).subtracting(lists.map(\.0))
+        shareOwners = OfficeGroup.owners(merged.owners, before: shareOwners, away: away)
+        if account != nil { UserDefaults.standard.set(shareOwners.mapValues { $0.map(\.uuidString) }, forKey: "editAnywhereShareOwners") }
         return merged.shares
     }
 }

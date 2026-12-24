@@ -189,6 +189,7 @@ struct ProjectArchiveView: View {
             guard !read.uses.isEmpty else { problem = String(localized: "No media was found in \(url.lastPathComponent)."); return }
             var made = ProjectArchive.Sources(name: url.deletingPathExtension().lastPathComponent, uses: read.uses)
             made.projectFiles = [url.path]
+            made.missing = read.missing
             start(made)
             if !read.missing.isEmpty { problem = String(localized: "Not found: \(read.missing.formatted(.list(type: .and))).") }
         }
@@ -209,7 +210,7 @@ struct ProjectArchiveView: View {
     private func planBox(_ plan: ProjectArchive.Plan) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             let media = plan.items.filter { $0.kind == .media }
-            line("film", Text("Media"), Text("\(media.count) used · \(bytes(plan.bytes(.media)))"))
+            line("film", Text("Media"), Text("\(media.filter { $0.partOf == nil }.count) used · \(bytes(plan.bytes(.media)))"))
             HStack(spacing: 14) {
                 StudioSwitchRow(title: "Only the parts used", isOn: $trimmed)
                 if trimmed {
@@ -228,6 +229,7 @@ struct ProjectArchiveView: View {
             }
             if !plan.missing.isEmpty {
                 line("exclamationmark.triangle", Text("Not found"), Text("\(plan.missing.count) files the edit uses aren’t on this Mac"), colour: Design.Studio.warn)
+                    .help(plan.missing.prefix(20).joined(separator: "\n"))
             }
             Divider().overlay(Design.Studio.line).padding(.vertical, 6)
             line("sum", Text("Archive"), Text(verbatim: bytes(plan.bytes)))
@@ -421,9 +423,10 @@ struct ProjectArchiveView: View {
         case .failed(let why):
             row(StudioTile(symbol: "exclamationmark.triangle", colour: Design.Studio.bad), Text("The archive isn’t complete"), Text(why))
         case .done:
-            let files = run.plan?.items.count ?? 0
-            row(StudioTile(symbol: "checkmark", colour: Design.Studio.good), Text("Archived and checked"),
-                Text(verbatim: ([String(localized: "\(files) files on \(run.folders.count) drives · \(bytes(run.plan?.bytes ?? 0))")] + run.notes).joined(separator: "\n"))) {
+            let files = run.plan?.items.count ?? 0, gone = run.plan?.missing.count ?? 0
+            row(StudioTile(symbol: gone > 0 ? "exclamationmark.triangle" : "checkmark", colour: gone > 0 ? Design.Studio.warn : Design.Studio.good),
+                gone > 0 ? Text("Checked, but not everything was found") : Text("Archived and checked"),
+                Text(verbatim: ((gone > 0 ? [String(localized: "\(gone) files the edit uses aren’t in this archive")] : []) + [String(localized: "\(files) files on \(run.folders.count) drives · \(bytes(run.plan?.bytes ?? 0))")] + run.notes).joined(separator: "\n"))) {
                 iconButton("list.bullet.rectangle", label: "Inventory") {
                     if let folder = run.folders.first { NSWorkspace.shared.open(folder.appendingPathComponent("Inventory.html")) }
                 }

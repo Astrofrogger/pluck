@@ -1353,10 +1353,13 @@ struct LogoAnimation: @unchecked Sendable {
                 process.terminate()
                 process.waitUntilExit()
                 try? FileManager.default.removeItem(at: output)
-                throw error
+                // It stopped by itself (a full disk…): what it says, not the broken pipe that came of it.
+                let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                throw error is CancellationError || message.isEmpty ? error : FrameRewriter.Failure.writing(message)
             }
             process.waitUntilExit()
             guard process.terminationStatus == 0 else {
+                try? FileManager.default.removeItem(at: output)
                 let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                 throw FrameRewriter.Failure.writing(message.trimmingCharacters(in: .whitespacesAndNewlines))
             }

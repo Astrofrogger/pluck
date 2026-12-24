@@ -242,7 +242,11 @@ struct ProjectView: View {
                 model.saveFrame(to: URL(fileURLWithPath: file))
             }
         }
-        .onDisappear { model.player.pause() }
+        .onDisappear {
+            model.player.pause()
+            // Recording a voice-over: the take is kept, on the timeline, and the edit builds again.
+            if recorder.isActive { Task { [recorder] in await recorder.stop() } }
+        }
         .onChange(of: Stabilizer.shared.finished) { _, _ in model.refresh() }
     }
 
@@ -688,7 +692,7 @@ private struct ProjectToolbar: View {
             Menu {
                 Button("Videos…", systemImage: "film.stack") { addMedia() }
                 Button("Music…", systemImage: "music.note") { addMusic() }
-                Button("Title at the Playhead (⌘T)", systemImage: "textformat") { model.addTitle(at: model.time) }
+                Button("Title at the Playhead", systemImage: "textformat") { model.addTitle(at: model.time) }
                 Button("Look", systemImage: "camera.filters") { model.addAdjustmentHere() }
                     .help("A look over the clips chosen, between in and out, or for 5 s from the playhead")
                 Divider()

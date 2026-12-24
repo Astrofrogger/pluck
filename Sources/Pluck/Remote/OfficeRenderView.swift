@@ -2105,7 +2105,10 @@ private struct SendPane: View {
                 .studioBox()
             }
             if !sync.files.isEmpty {
-                Text("^[\(sync.files.count) file](inflect: true) waiting to be sent").font(Design.Studio.body).foregroundStyle(Design.Studio.textQuiet)
+                HStack(spacing: 8) {
+                    Text("^[\(sync.files.count) file](inflect: true) waiting to be sent").font(Design.Studio.body).foregroundStyle(Design.Studio.textQuiet)
+                    IconButton(symbol: "minus", label: "Stop Sending These Files") { sync.removeFiles() }
+                }
             }
             // Several office Macs: also to the others' inbox folders, each its own transfer.
             let others = OfficeRenderClient.shared.members.filter { $0.id != sync.office }

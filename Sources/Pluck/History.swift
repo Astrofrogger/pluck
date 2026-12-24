@@ -1,7 +1,7 @@
 import Foundation
 
-/// Keeps the download list across launches: finished, failed and cancelled downloads (the most
-/// recent 200) are saved to Application Support/Pluck/history.json.
+/// Keeps the download list across launches: everything still to do and the most recent 200 finished,
+/// failed and cancelled downloads, in Application Support/Pluck/history.json.
 enum History {
     private struct Entry: Codable {
         var url: String
@@ -29,6 +29,10 @@ enum History {
         var transcriptID: String?
         var spokenLanguage: String?
         var fromOtherDevice: Bool?
+        var listedTitle: String?
+        var listedShow: String?
+        /// Which of its possible file names it has (nil: none yet).
+        var nameNumber: Int?
     }
 
     static let limit = 200
@@ -63,6 +67,9 @@ enum History {
             item.transcriptID = e.transcriptID
             item.spokenLanguage = e.spokenLanguage
             item.fromOtherDevice = e.fromOtherDevice ?? false
+            item.listedTitle = e.listedTitle
+            item.listedShow = e.listedShow
+            item.nameNumber = e.nameNumber ?? 0
             item.progress = e.state == "finished" ? 1 : (e.progress ?? 0)
             item.state = switch e.state {
             case "finished": .finished
@@ -70,6 +77,8 @@ enum History {
             case "paused": .paused
             default: .failed
             }
+            // (Saved before the name was: one that got somewhere has it.)
+            item.ownsName = e.nameNumber != nil || (item.state == .paused && item.progress > 0)
             return item
         }
     }
@@ -79,7 +88,14 @@ enum History {
     @MainActor static func save(_ items: [DownloadItem]) {
         // Everything finished also goes into the library, which keeps it for good.
         LibraryStore.shared.record(items)
-        let entries = items.prefix(limit).map { item -> Entry in
+        // Everything still to do, and the newest of what's done.
+        var done = 0
+        let kept = items.filter { item in
+            guard item.isDone else { return true }
+            done += 1
+            return done <= limit
+        }
+        let entries = kept.map { item -> Entry in
             let state: String
             var error = item.errorMessage
             switch item.state {
@@ -100,11 +116,13 @@ enum History {
                          splitChapters: item.splitChapters, chapterCount: item.chapterCount,
                          conversion: item.conversion, addedToMusic: item.addedToMusic,
                          transcriptID: item.transcriptID, spokenLanguage: item.spokenLanguage,
-                         fromOtherDevice: item.fromOtherDevice ? true : nil)
+                         fromOtherDevice: item.fromOtherDevice ? true : nil,
+                         listedTitle: item.listedTitle, listedShow: item.listedShow,
+                         nameNumber: item.ownsName && !item.usesEarlierFile ? item.nameNumber : nil)
         }
         do {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(Array(entries)).write(to: fileURL, options: .atomic)
+            try JSONEncoder().encode(entries).write(to: fileURL, options: .atomic)
         } catch {
             // Losing the history isn't worth interrupting anyone over.
         }

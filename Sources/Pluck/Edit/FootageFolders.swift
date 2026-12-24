@@ -41,6 +41,9 @@ final class FootageFolders {
     private static let key = "footageFolders"
     @ObservationIgnored private var watchers: [UUID: FolderWatcher] = [:]
     @ObservationIgnored private var pending: [UUID: Task<Void, Never>] = [:]
+    /// Folders that changed while they were being looked through: once more when that's done.
+    @ObservationIgnored private var again: Set<UUID> = []
+    @ObservationIgnored private var started = false
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: Self.key), let saved = try? JSONDecoder().decode([Folder].self, from: data) {
@@ -56,8 +59,17 @@ final class FootageFolders {
             let (there, files) = await Task.detached(priority: .userInitiated) { () -> (Set<UUID>, Set<UUID>) in
                 (Set(all.filter(\.isThere).map(\.id)), Set(all.filter(\.isFile).map(\.id)))
             }.value
+            let before = present
             present = there
             singles = files
+            guard started, let before else { return }
+            // A drive that went takes its watcher with it (what was in the folder stays listed); one that's back is watched
+            // and looked through again.
+            for id in before.subtracting(there) { watchers[id] = nil }
+            for folder in folders where there.contains(folder.id) && !before.contains(folder.id) && watchers[folder.id] == nil {
+                watch(folder)
+                scan(folder)
+            }
         }
     }
 
@@ -76,6 +88,7 @@ final class FootageFolders {
 
     /// Starts looking at the folders (at launch, and when Search opens).
     func start() {
+        started = true
         for folder in folders where watchers[folder.id] == nil { watch(folder); scan(folder) }
     }
 
@@ -113,7 +126,8 @@ final class FootageFolders {
     // MARK: - Looking through
 
     func scan(_ folder: Folder) {
-        guard folder.isThere, !scanning.contains(folder.id) else { return }
+        guard folder.isThere else { return }
+        guard !scanning.contains(folder.id) else { again.insert(folder.id); return }
         scanning.insert(folder.id)
         let root = folder.url, single = folder.isFile
         Task {
@@ -122,6 +136,7 @@ final class FootageFolders {
             photos[folder.id] = pictures
             scanning.remove(folder.id)
             index(videos: found, photos: pictures)
+            if again.remove(folder.id) != nil, folders.contains(where: { $0.id == folder.id }) { scan(folder) }
         }
     }
 

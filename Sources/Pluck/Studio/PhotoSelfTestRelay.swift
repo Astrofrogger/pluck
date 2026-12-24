@@ -5,7 +5,9 @@ extension PhotoSelfTest {
     /// image, hardening, only 443/tcp and 7842/udp), the Proxmox command, the allowlist, and a relay-only round trip
     /// through a local iroh-relay (--dev, when one was built into the scratch folder).
     static func relayTest() async {
-        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        // (PLUCK_SOURCE: a copy outside ~/Documents, where reading it would wait for macOS's privacy question.)
+        let source = ProcessInfo.processInfo.environment["PLUCK_SOURCE"].map { URL(fileURLWithPath: $0) }
+            ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         guard let template = RelaySetup.template ?? (try? String(contentsOf: source.appendingPathComponent("Helpers/PluckRelay/docker/truenas-compose.yml"), encoding: .utf8)) else {
             return check("relay: the compose template", false)
         }

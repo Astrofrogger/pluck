@@ -26,6 +26,9 @@ struct Transcript: Codable, Identifiable, Sendable {
     var language: String
     var duration: Double?
     var created: Date
+    /// When this one was picked over the file's other transcripts (another language); nil for the
+    /// one made last. (Optional: older versions of Pluck read the file without it.)
+    var chosen: Date?
     var words: [Word]
     var summary: String?
     var keyPoints: [String]?
@@ -58,6 +61,8 @@ struct Transcript: Codable, Identifiable, Sendable {
         var speaker: Int
     }
 
+    /// When it became the file's current transcript.
+    var recency: Date { chosen ?? created }
     var text: String { words.map(\.t).joined().trimmingCharacters(in: .whitespaces) }
     var fileURL: URL { URL(fileURLWithPath: filePath) }
 
@@ -289,7 +294,10 @@ enum TranscriptStore {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try? encoder.encode(transcript).write(to: url(for: transcript.id), options: .atomic)
         lock.withLock {
-            index?[transcript.filePath] = transcript.id
+            // A new one is the file's current one; saving again (a correction, a summary) changes nothing there.
+            if index != nil, index?[transcript.filePath]?.contains(transcript.id) != true {
+                index?[transcript.filePath, default: []].insert(transcript.id, at: 0)
+            }
             kept[transcript.id] = transcript
         }
         NotificationCenter.default.post(name: didSave, object: transcript.id)
@@ -297,9 +305,9 @@ enum TranscriptStore {
 
     // MARK: - Finding by file, without reading them all
 
-    /// Which transcript belongs to which file (built once by reading them all, then kept up to
-    /// date as they're saved), and the last few read.
-    nonisolated(unsafe) private static var index: [String: String]?
+    /// Which transcripts belong to which file, the current one first (built once by reading them
+    /// all, then kept up to date as they're saved), and the last few read.
+    nonisolated(unsafe) private static var index: [String: [String]]?
     nonisolated(unsafe) private static var kept: [String: Transcript] = [:]
     private static let lock = NSLock()
 
@@ -325,20 +333,51 @@ enum TranscriptStore {
         return files.filter { $0.pathExtension == "json" }.compactMap { load($0.deletingPathExtension().lastPathComponent) }
     }
 
+    /// The current transcript of each file: the one made or chosen last.
+    static func current() -> [Transcript] {
+        var newest: [String: Transcript] = [:]
+        for transcript in all() where newest[transcript.filePath].map({ $0.recency < transcript.recency }) ?? true {
+            newest[transcript.filePath] = transcript
+        }
+        return Array(newest.values)
+    }
+
     /// The transcript of a file, if one was made (from the index: no reading every transcript).
     static func find(forFile path: String) -> Transcript? {
-        var map = lock.withLock { index }
-        if map == nil {
-            var built: [String: String] = [:]
-            for transcript in all() { built[transcript.filePath] = transcript.id }
-            lock.withLock { index = built }
-            map = built
-        }
-        guard let id = map?[path] else { return nil }
+        guard let id = ids(forFile: path).first else { return nil }
         if let transcript = cached(id), transcript.filePath == path { return transcript }
-        // Gone or changed since: look again next time.
+        // Gone or changed since: look again.
         lock.withLock { index = nil }
-        return nil
+        return versions(forFile: path).first
+    }
+
+    /// Every transcript made of a file (one per spoken language), the current one first.
+    static func versions(forFile path: String) -> [Transcript] {
+        ids(forFile: path).compactMap(cached).filter { $0.filePath == path }
+    }
+
+    private static func ids(forFile path: String) -> [String] {
+        if let known = lock.withLock({ index }) { return known[path] ?? [] }
+        let built = Dictionary(grouping: all().sorted { $0.recency > $1.recency }, by: \.filePath).mapValues { $0.map(\.id) }
+        lock.withLock { index = built }
+        return built[path] ?? []
+    }
+
+    /// Makes this the file's current transcript, over its others (also after a restart).
+    static func choose(_ transcript: Transcript) {
+        guard ids(forFile: transcript.filePath).first != transcript.id else { return }
+        var transcript = load(transcript.id) ?? transcript
+        transcript.chosen = .now
+        lock.withLock { index?[transcript.filePath]?.removeAll { $0 == transcript.id } }
+        save(transcript)
+    }
+
+    /// Changes the transcript as it is on disk now, so words corrected while a long job ran on an
+    /// older copy of it are kept.
+    static func update(_ transcript: inout Transcript, _ change: (inout Transcript) -> Void) {
+        transcript = load(transcript.id) ?? transcript
+        change(&transcript)
+        save(transcript)
     }
 }
 

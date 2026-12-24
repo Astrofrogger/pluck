@@ -162,6 +162,12 @@ final class SendSync {
         resume()
     }
 
+    /// Takes the one-off files off the list (nothing on this Mac is touched).
+    func removeFiles() {
+        files = []
+        save()
+    }
+
     func remove(_ folder: Folder) {
         folders.removeAll { $0.id == folder.id }
         save()
@@ -191,7 +197,8 @@ final class SendSync {
         guard task == nil, client.office != nil, !needsConfirm, !(folders.isEmpty && files.isEmpty),
               ScreenshotMode.scene == nil || ScreenshotMode.scene == "sendtest" else { return }
         task = Task {
-            defer { task = nil; sending = nil }
+            // (Stopped, and something new chosen while the last file wound down: that starts now.)
+            defer { task = nil; sending = nil; if Task.isCancelled { resume() } }
             while !Task.isCancelled, client.office != nil, !needsConfirm, !(folders.isEmpty && files.isEmpty) {
                 await pass()
                 try? await Task.sleep(for: .seconds(problem == nil ? 60 : 120))
@@ -210,30 +217,34 @@ final class SendSync {
         // One-off files first, into the top of this Mac's folder.
         // Each office Mac in turn: one that's away doesn't hold up the others (it catches up on a later pass).
         let targets = destinations
-        var left = files
         for path in files {
             let url = URL(fileURLWithPath: path)
-            guard FileManager.default.fileExists(atPath: path) else { left.removeAll { $0 == path }; continue }
+            // (Stopped meanwhile.)
+            guard files.contains(path) else { continue }
+            guard FileManager.default.fileExists(atPath: path) else { problem = problem ?? Self.missing(url); continue }
             waiting = files.count - 1
             var all = true
             for target in targets {
-                do { try await upload(url, as: names[path] ?? url.lastPathComponent, to: target) } catch {
+                do { try await upload(url, as: names[path] ?? url.lastPathComponent, to: target) { self.files.contains(path) } } catch {
                     if needsConfirm { return }
-                    problem = problem ?? error.localizedDescription
+                    if !(error is CancellationError) { problem = problem ?? error.localizedDescription }
                     all = false
                 }
             }
-            if all { left.removeAll { $0 == path } }
+            // (Only this one: others may have been added while it went.)
+            if all { files.removeAll { $0 == path }; save() }
         }
-        if left != files { files = left; save() }
         for (place, target) in targets.enumerated() {
             for folder in folders {
+                func listed() -> Bool { folders.contains { $0.id == folder.id } }
+                guard listed() else { continue }
+                guard FileManager.default.fileExists(atPath: folder.path) else { problem = problem ?? Self.missing(folder.url); continue }
                 let sent = folder.sent(at: target, first: place == 0)
                 let changed = await Task.detached { Self.changes(in: folder, sent: sent) }.value
                 for (number, change) in changed.enumerated() {
                     waiting = changed.count - number - 1
                     do {
-                        try await upload(folder.url.appendingPathComponent(change.relative), as: folder.remote + "/" + change.relative, to: target)
+                        try await upload(folder.url.appendingPathComponent(change.relative), as: folder.remote + "/" + change.relative, to: target, while: listed)
                         if let index = folders.firstIndex(where: { $0.id == folder.id }) {
                             if place > 0, let target { folders[index].sentTo = folders[index].sentTo ?? [:]; folders[index].sentTo![target.uuidString, default: [:]][change.relative] = change.stamp }
                             else { folders[index].sent[change.relative] = change.stamp }
@@ -241,13 +252,17 @@ final class SendSync {
                         }
                     } catch {
                         if needsConfirm { return }
-                        problem = problem ?? error.localizedDescription
+                        if !(error is CancellationError) { problem = problem ?? error.localizedDescription }
                         break
                     }
                 }
             }
         }
         waiting = 0
+    }
+
+    private static func missing(_ url: URL) -> String {
+        String(localized: "“\(url.lastPathComponent)” isn’t there. Connect its drive, or take it off the list.")
     }
 
     /// Files in a folder that are new or changed since they were sent, leaving out hidden files
@@ -269,9 +284,10 @@ final class SendSync {
     }
 
     /// One file to the host (`office` nil) or another office Mac of its group, in pieces, from where that Mac has got to.
-    private func upload(_ url: URL, as path: String, to office: UUID? = nil) async throws {
+    /// Stops once it isn't `listed` any more.
+    private func upload(_ url: URL, as path: String, to office: UUID?, while listed: () -> Bool) async throws {
         // (Checked per file: the host can change in the middle of a pass.)
-        guard !needsConfirm else { throw CancellationError() }
+        guard !needsConfirm, listed() else { throw CancellationError() }
         let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let size = Int64(values.fileSize ?? 0)
         let modified = (values.contentModificationDate ?? .now).timeIntervalSince1970.rounded()
@@ -287,7 +303,7 @@ final class SendSync {
         defer { try? handle.close() }
         var restarted = false
         repeat {
-            guard !needsConfirm else { throw CancellationError() }
+            guard !needsConfirm, listed() else { throw CancellationError() }
             try handle.seek(toOffset: UInt64(have))
             let chunk = try handle.read(upToCount: OfficeLink.uploadChunk) ?? Data()
             var piece = file

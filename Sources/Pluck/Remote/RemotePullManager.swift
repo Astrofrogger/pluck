@@ -89,6 +89,9 @@ final class RemotePullManager {
         var also: String?
         /// The office Mac it's from (its key; nil: a pull from before): never carried on from another office paired since.
         var office: Data?
+        /// Originals: the files that arrived (their `proxy`), saved as each does. One changed or deleted here since is never
+        /// fetched again by itself, only when it's asked for again (nil: a pull from before; see `carriedOver`).
+        var got: [String]?
         var id: String { share + "|" + format.rawValue + "|" + paths.joined(separator: "\n") }
     }
 
@@ -129,10 +132,25 @@ final class RemotePullManager {
 
     private init() {
         let defaults = UserDefaults.standard
-        if let data = defaults.data(forKey: Self.jobsKey), let saved = try? JSONDecoder().decode([Job].self, from: data) { jobs = saved }
+        let saved = defaults.data(forKey: Self.jobsKey).flatMap { try? JSONDecoder().decode([Job].self, from: $0) } ?? []
+        jobs = saved.map(Self.carriedOver)
         roots = defaults.dictionary(forKey: Self.rootsKey) as? [String: String] ?? [:]
         alsoRoots = defaults.dictionary(forKey: Self.alsoKey) as? [String: String] ?? [:]
         limit = defaults.integer(forKey: Self.limitKey)
+        if jobs != saved { save() }
+    }
+
+    /// A pull of originals from before `got`: what's here arrived (or is the user's own by now) and isn't touched. A file that's
+    /// gone, with nothing half fetched in the whole pull, may have been deleted here: the pull waits, paused, for the user.
+    nonisolated static func carriedOver(_ job: Job) -> Job {
+        guard let originals = job.originals, job.got == nil else { return job }
+        let root = URL(fileURLWithPath: job.destination, isDirectory: true)
+        func there(_ file: URL) -> Bool { FileManager.default.fileExists(atPath: file.path) }
+        var job = job
+        let got = originals.map(\.proxy).filter { there(root.appendingPathComponent($0)) }
+        job.got = got
+        if got.count < originals.count, !originals.contains(where: { there(root.appendingPathComponent($0.proxy).appendingPathExtension("part")) }) { job.paused = true }
+        return job
     }
 
     /// At launch: the hook for the Resolve round trip, and pulls cut short carry on.
@@ -164,17 +182,21 @@ final class RemotePullManager {
 
     /// Copies what's here and not yet there to the second folder, each checked against its checksum (or the copy here).
     /// A second drive that isn't there only leaves a note: the pull here goes on.
-    private func copyAlso(_ entries: [RemoteManifestEntry], of job: Job, from root: URL) async {
+    /// `fresh`: what arrived in this pass; another original that's in the second folder already stays as it is there.
+    private func copyAlso(_ entries: [RemoteManifestEntry], of job: Job, from root: URL, fresh: Set<String> = []) async {
         guard let also = job.also, let top = alsoRoots[job.share] else { return }
         guard FileManager.default.fileExists(atPath: top) else {
             progress[job.id]?.note = String(localized: "The second folder isn’t there (a drive not connected?): copies wait for it.")
             return
         }
         let target = URL(fileURLWithPath: also, isDirectory: true)
+        let originals = job.originals != nil
         let failed = await Task.detached { () -> Int in
             var failed = 0
             for entry in entries where Self.isHere(entry, in: root) && !Self.isHere(entry, in: target) {
-                if !Self.copyChecked(root.appendingPathComponent(entry.proxy), to: target.appendingPathComponent(entry.proxy), checksum: entry.checksum) { failed += 1 }
+                let copy = target.appendingPathComponent(entry.proxy)
+                if originals, !fresh.contains(entry.proxy), Self.size(of: copy) != nil { continue }
+                if !Self.copyChecked(root.appendingPathComponent(entry.proxy), to: copy, checksum: entry.checksum, trash: originals) { failed += 1 }
             }
             for name in [RemoteManifest.fileName] where FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path) {
                 _ = Self.copyChecked(root.appendingPathComponent(name), to: target.appendingPathComponent(name), checksum: nil)
@@ -185,15 +207,17 @@ final class RemotePullManager {
     }
 
     /// A copy next to its place, its SHA-256 compared, then put in place. False (and nothing left) when it doesn't match.
-    nonisolated static func copyChecked(_ source: URL, to target: URL, checksum: String?) -> Bool {
+    /// `trash`: a file there goes to the Trash (or stays, where there's none).
+    nonisolated static func copyChecked(_ source: URL, to target: URL, checksum: String?, trash: Bool = false) -> Bool {
         let fm = FileManager.default
         let partial = target.appendingPathExtension("part")
         try? fm.removeItem(at: partial)
         guard (try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)) != nil,
               (try? fm.copyItem(at: source, to: partial)) != nil else { return false }
         guard let sum = sha256(partial), sum == (checksum?.lowercased() ?? sha256(source)) else { try? fm.removeItem(at: partial); return false }
-        try? fm.removeItem(at: target)
-        return (try? fm.moveItem(at: partial, to: target)) != nil
+        if trash { try? fm.trashItem(at: target, resultingItemURL: nil) } else { try? fm.removeItem(at: target) }
+        guard (try? fm.moveItem(at: partial, to: target)) != nil else { try? fm.removeItem(at: partial); return false }
+        return true
     }
 
     // MARK: - Folders here
@@ -307,11 +331,25 @@ final class RemotePullManager {
         var job = job
         job.also = mirror(job)
         job.office = client.office?.officeKey
+        if job.originals != nil { job.got = [] } else { Self.askAgain(job) }
         jobs.removeAll { $0.id == job.id }
         jobs.append(job)
         progress[job.id] = nil
         save()
         resume()
+    }
+
+    /// Asked for again: what this folder's manifest says arrived and isn't here any more is fetched once more.
+    private static func askAgain(_ job: Job) {
+        let root = URL(fileURLWithPath: job.destination, isDirectory: true)
+        guard var manifest = RemoteManifest.load(in: root), manifest.share == job.share else { return }
+        let before = manifest.entries.count
+        manifest.entries.removeAll { covers(job, $0) && !isHere($0, in: root) }
+        if manifest.entries.count != before { try? manifest.save(in: root) }
+    }
+
+    nonisolated private static func covers(_ job: Job, _ entry: RemoteManifestEntry) -> Bool {
+        job.paths.contains { $0.isEmpty || entry.path == $0 || entry.path.hasPrefix($0 + "/") }
     }
 
     func setPaused(_ job: Job, _ paused: Bool) {
@@ -374,9 +412,7 @@ final class RemotePullManager {
             do {
                 let manifest = try await RemotePullClient.manifest(share: job.share, format: job.format)
                 // (The host's paths are trusted only inside the folder here.)
-                entries = manifest.entries.filter { entry in
-                    ProxySync.isSafe(entry.proxy) && job.paths.contains { $0.isEmpty || entry.path == $0 || entry.path.hasPrefix($0 + "/") }
-                }
+                entries = manifest.entries.filter { ProxySync.isSafe($0.proxy) && Self.covers(job, $0) }
                 pending = manifest.pending
             } catch {
                 state.problem = error.localizedDescription
@@ -385,7 +421,17 @@ final class RemotePullManager {
             }
         }
         let root = URL(fileURLWithPath: job.destination, isDirectory: true)
-        let todo = entries.filter { !Self.isHere($0, in: root) }
+        // What arrived before: originals by the pull's own list, proxies by the manifest here (the same proxy still). Changed or
+        // deleted here since, it isn't fetched again.
+        let record = job.originals != nil ? [:] : Dictionary((RemoteManifest.load(in: root).flatMap { $0.share == job.share ? $0.entries : nil } ?? [])
+            .map { ($0.proxy, $0) }, uniquingKeysWith: { first, _ in first })
+        if job.originals != nil { arrived(entries.filter { Self.isHere($0, in: root) }.map(\.proxy), of: job) }
+        func settled(_ entry: RemoteManifestEntry) -> Bool {
+            if Self.isHere(entry, in: root) { return true }
+            if job.originals != nil { return jobs.first { $0.id == job.id }?.got?.contains(entry.proxy) == true }
+            return record[entry.proxy].map { $0.size == entry.size && $0.checksum?.lowercased() == entry.checksum?.lowercased() } == true
+        }
+        let todo = entries.filter { !settled($0) }
         state.files = entries.count
         state.filesHere = entries.count - todo.count
         state.totalBytes = entries.reduce(0) { $0 + $1.size }
@@ -399,10 +445,10 @@ final class RemotePullManager {
             var queue = todo[...]
             for _ in 0..<min(Self.parallel, queue.count) {
                 let entry = queue.removeFirst()
-                group.addTask { await self.fetchFile(entry, of: job, in: root) }
+                group.addTask { await self.fetchFile(entry, of: job, in: root, before: record[entry.proxy]) }
             }
             while await group.next() != nil, let entry = queue.popFirst() {
-                group.addTask { await self.fetchFile(entry, of: job, in: root) }
+                group.addTask { await self.fetchFile(entry, of: job, in: root, before: record[entry.proxy]) }
             }
         }
 
@@ -418,28 +464,39 @@ final class RemotePullManager {
             let pieces = originals.map { var entry = $0; entry.proxy = folder + "/" + entry.proxy; return entry }
             do { try writeManifest(pieces, of: job, in: root.deletingLastPathComponent()) } catch { progress[job.id]?.problem = error.localizedDescription }
         }
-        await copyAlso(final, of: now, from: root)
+        await copyAlso(final, of: now, from: root, fresh: Set(todo.map(\.proxy)))
         if now.originals != nil, let also = now.also {
             // (Parts of originals: the share's manifest beside "Originals" goes too.)
             await copyAlso([], of: Job(share: now.share, shareName: now.shareName, format: now.format, paths: [], destination: root.deletingLastPathComponent().path,
                                         also: URL(fileURLWithPath: also).deletingLastPathComponent().path), from: root.deletingLastPathComponent())
         }
-        let done = !final.isEmpty && here.count == final.count && pending == 0
-        progress[job.id]?.filesHere = here.count
+        let kept = final.filter(settled).count
+        let done = !final.isEmpty && kept == final.count && pending == 0
+        progress[job.id]?.filesHere = kept
         progress[job.id]?.finished = done
         return !done && isRunning(job)
+    }
+
+    private func arrived(_ files: [String], of job: Job) {
+        guard let index = jobs.firstIndex(where: { $0.id == job.id }) else { return }
+        let new = files.filter { jobs[index].got?.contains($0) != true }
+        guard !new.isEmpty else { return }
+        jobs[index].got = (jobs[index].got ?? []) + new
+        save()
     }
 
     private func isRunning(_ job: Job) -> Bool { jobs.first { $0.id == job.id }.map { !$0.paused } ?? false }
 
     /// One file, tried a few times; a failure is kept to show and the pull goes on.
-    private func fetchFile(_ entry: RemoteManifestEntry, of job: Job, in root: URL) async {
+    /// `before`: the proxy that arrived under this name earlier.
+    private func fetchFile(_ entry: RemoteManifestEntry, of job: Job, in root: URL, before: RemoteManifestEntry?) async {
         progress[job.id]?.current.insert(entry.proxy)
         defer { progress[job.id]?.current.remove(entry.proxy) }
         for attempt in 1...Self.tries {
             do {
                 let entry = try await prepared(kept(entry, of: job), of: job)
-                guard try await fetch(entry, of: job, to: root.appendingPathComponent(entry.proxy)) else { return }
+                guard try await fetch(entry, of: job, to: root.appendingPathComponent(entry.proxy), before: before) else { return }
+                if job.originals != nil { arrived([entry.proxy], of: job) }
                 progress[job.id]?.failed[entry.proxy] = nil
                 progress[job.id]?.filesHere += 1
                 return
@@ -457,7 +514,7 @@ final class RemotePullManager {
 
     /// One file in pieces, carrying on from what an earlier try left, checked, then put in place.
     /// False when the pull was paused or removed on the way.
-    private func fetch(_ entry: RemoteManifestEntry, of job: Job, to target: URL) async throws -> Bool {
+    private func fetch(_ entry: RemoteManifestEntry, of job: Job, to target: URL, before: RemoteManifestEntry?) async throws -> Bool {
         let fm = FileManager.default
         try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         let partial = target.appendingPathExtension("part")
@@ -471,25 +528,36 @@ final class RemotePullManager {
         if offset > entry.size { try handle.truncate(atOffset: 0); progress[job.id]?.bytesHere -= min(offset, entry.size); offset = 0 }
         let range = entry.range.flatMap { $0.count == 2 ? ["first": $0[0], "last": $0[1]] : nil }
         let kind: OfficeRenderClient.FileKind = job.format == .original ? (range == nil ? .original : .piece) : .proxy
+        let whole = job.originals != nil && entry.range == nil
+        var modified = entry.modified
         while offset < entry.size {
             guard isRunning(job) else { return false }
             let length = chunk
             await throttle(length)
-            let piece = try await client.fileData(share: job.share, path: entry.path, kind: kind, format: kind == .proxy ? job.format : .light,
+            let piece = try await client.filePiece(share: job.share, path: entry.path, kind: kind, format: kind == .proxy ? job.format : .light,
                                                   offset: offset, length: length, extra: range ?? [:])
             // The host's file changed since the manifest: started again from the next one.
-            guard piece.size == entry.size else {
+            // (An original replaced by one of the same size shows by its date; an office from before doesn't say it.)
+            let replaced = whole && modified != nil && piece.modified != nil && modified != piece.modified
+            guard piece.size == entry.size, !replaced else {
                 try handle.truncate(atOffset: 0)
                 progress[job.id]?.bytesHere -= offset
                 // (An original has no manifest to say its new size: noted here, or every try would stop at the old one.)
-                if job.originals != nil, entry.range == nil {
+                if whole {
                     var changed = entry
                     changed.size = piece.size
+                    changed.modified = piece.modified
                     keep(changed, of: job)
                 }
                 throw OfficeLink.Failure.office(String(localized: "The file changed on the host Mac."))
             }
             guard !piece.data.isEmpty else { throw OfficeLink.Failure.garbled }
+            if whole, modified == nil, let date = piece.modified {
+                modified = date
+                var dated = entry
+                dated.modified = date
+                keep(dated, of: job)
+            }
             try handle.write(contentsOf: piece.data)
             offset += Int64(piece.data.count)
             counted(Int64(piece.data.count), for: job)
@@ -502,6 +570,12 @@ final class RemotePullManager {
                 try? fm.removeItem(at: partial)
                 progress[job.id]?.bytesHere -= entry.size
                 throw OfficeLink.Failure.office(String(localized: "A file arrived damaged and is fetched again."))
+            }
+        }
+        // An earlier proxy (or part of an original) as it arrived is replaced; any other file there may be the user's own.
+        if let there = Self.size(of: target), entry.pieceOf == nil, before?.size != there {
+            guard (try? fm.trashItem(at: target, resultingItemURL: nil)) != nil else {
+                throw OfficeLink.Failure.office(String(localized: "“\(target.lastPathComponent)” is on this Mac already and couldn’t be moved to the Trash, so it stays."))
             }
         }
         if fm.fileExists(atPath: target.path) { _ = try fm.replaceItemAt(target, withItemAt: partial) } else { try fm.moveItem(at: partial, to: target) }

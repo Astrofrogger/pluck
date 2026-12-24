@@ -54,6 +54,10 @@ struct RawPlayerView: View {
         ZStack {
             if player.info == nil, let folder {
                 browser(folder)
+                    .overlay {
+                        // A clip on its way, or why it won't open (the folder stays usable around it).
+                        if player.opening { ProgressView() } else { RawProblemOverlay(player: player) }
+                    }
             } else if player.info == nil {
                 if let problem = player.problem { ContentUnavailableView("Can’t Play This", systemImage: "exclamationmark.triangle", description: Text(problem)) }
                 else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
@@ -411,7 +415,7 @@ struct RawPlayerView: View {
                 ForEach(Array(lutGroups.enumerated()), id: \.offset) { _, group in
                     Menu(group.group) {
                         ForEach(group.files, id: \.self) { file in
-                            Button(file.deletingPathExtension().lastPathComponent) { player.settings.lut = file.path }
+                            Button(file.deletingPathExtension().lastPathComponent) { useLUT(file) }
                         }
                     }
                 }
@@ -459,7 +463,12 @@ struct RawPlayerView: View {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "cube") ?? .data]
         panel.prompt = String(localized: "Choose")
-        if panel.runModal() == .OK, let url = panel.url, LUTFile.read(url.path) != nil { player.settings.lut = url.path }
+        if panel.runModal() == .OK, let url = panel.url { useLUT(url) }
+    }
+
+    private func useLUT(_ file: URL) {
+        guard LUTFile.read(file.path) != nil else { return player.report(String(localized: "“\(file.lastPathComponent)” isn’t a LUT Pluck can read.")) }
+        player.settings.lut = file.path
     }
 
     private func addLUTFolder() {
@@ -472,13 +481,15 @@ struct RawPlayerView: View {
     }
 
     private func saveFrame() {
+        // The frame in the name is the one saved.
+        player.stop()
         let panel = NSSavePanel()
         let base = player.url?.deletingPathExtension().lastPathComponent ?? "Frame"
         panel.nameFieldStringValue = "\(base) \(player.label(player.index).replacingOccurrences(of: ":", with: "-")).tiff"
         panel.allowedContentTypes = [.tiff]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
-            do { try await player.saveFrame(to: url) } catch { NSSound.beep() }
+            do { try await player.saveFrame(to: url) } catch { player.report(error.localizedDescription) }
         }
     }
 

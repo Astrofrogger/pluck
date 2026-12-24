@@ -211,6 +211,7 @@ extension CameraSyncModel {
         problem = nil
         sendOpen = false
         let cameras = cameras, options = resolveOptions
+        sending = true
         task = Task {
             status = String(localized: "Sending to DaVinci Resolve")
             do {
@@ -220,10 +221,12 @@ extension CameraSyncModel {
                     lines.append(String(localized: "In DaVinci Resolve: \(result.timelines.formatted(.list(type: .and))), \(result.placed) of \(result.asked) placed"))
                 }
                 if !result.multicams.isEmpty {
-                    lines.append(String(localized: "Multicam clip: \(result.multicams.formatted(.list(type: .and)))"))
-                } else if options.make == .both {
-                    lines.append(String(localized: "DaVinci Resolve didn’t make a multicam clip."))
+                    let names = result.multicams.formatted(.list(type: .and))
+                    lines.append(result.timelines.isEmpty ? String(localized: "Multicam clip: \(names), \(result.placed) of \(result.asked) placed")
+                        : String(localized: "Multicam clip: \(names)"))
                 }
+                if !result.failed.isEmpty { lines.append(String(localized: "DaVinci Resolve didn’t make a multicam clip.")) }
+                if !result.oneCamera.isEmpty { lines.append(CameraSyncExport.oneCameraText(result.oneCamera)) }
                 done = lines.joined(separator: "\n")
                 resolveSent = true
                 resolveInfo = nil
@@ -231,6 +234,9 @@ extension CameraSyncModel {
                 else if cameras.flatMap(\.clips).contains(where: { CameraSync.onCard($0.file.deletingLastPathComponent()) }) {
                     done = [done, String(localized: "On a camera card: nothing is saved there. Offload it first to keep the sync and its report.")].compactMap { $0 }.joined(separator: "\n")
                 }
+            } catch is CancellationError {
+                problem = String(localized: "Stopped. What was sent so far stays in DaVinci Resolve.")
+                resolveInfo = nil
             } catch {
                 problem = error.localizedDescription
             }

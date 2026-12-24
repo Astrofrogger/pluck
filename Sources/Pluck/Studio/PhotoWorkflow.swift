@@ -52,15 +52,17 @@ enum PasteGroup: String, CaseIterable, Identifiable, Codable {
             record.adjust.glow = from.glow; record.adjust.glowSize = from.glowSize; record.adjust.glowMode = from.glowMode
             // (Lens Blur and Fog too: effects.)
             record.adjust.depth = from.depth
+            record.adjust.border = from.border
         case .grading:
             record.adjust.mixer = from.mixer; record.adjust.curves = from.curves; record.adjust.wheels = from.wheels
         case .detail:
             record.adjust.sharpen = from.sharpen; record.adjust.sharpenMask = from.sharpenMask; record.adjust.noise = from.noise; record.adjust.noiseSet = from.noiseSet; record.adjust.colorNoise = from.colorNoise
             record.adjust.moire = from.moire
+            record.denoise = copied.denoise; record.denoiseAI = copied.denoiseAI
         case .crop:
             record.adjust.crop = from.crop; record.adjust.cropRect = from.cropRect
             record.adjust.cropPortrait = from.cropPortrait; record.adjust.straighten = from.straighten
-            record.adjust.perspective = from.perspective
+            record.adjust.perspective = from.perspective; record.adjust.fillEdges = from.fillEdges
             // (A lens's corrections are the same on every shot from it.)
             record.adjust.lens = from.lens
         case .masks:
@@ -127,6 +129,8 @@ enum PhotoPasteboard {
             for group in PasteGroup.allCases where groups.contains(group) { group.apply(source, to: &record) }
             record.edited = .now
         }
+        // (Denoise came along: the photos without their clean decode get it.)
+        if groups.contains(.detail), FilmEngine.shared.denoiseEngine == .ready { PhotoEditing.shared.analyse(paths) }
         catalog.endStep()
     }
 }

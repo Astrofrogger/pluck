@@ -13,6 +13,8 @@ enum ProjectArchive {
         var start: Double
         var end: Double
         var timeline: String
+        /// The frame rate its seconds were counted with, when that's only what an app said (checked against the file).
+        var fps: Double?
     }
 
     /// What a job uses, by file path.
@@ -37,6 +39,8 @@ enum ProjectArchive {
         var original: String
         /// A master made from the original and checked against it (what goes instead of it).
         var master: MasterSettings?
+        /// The clip this file is a part of (a RED clip's next spans, .RMD or .RDC folder, a Blackmagic RAW sidecar): it goes along.
+        var partOf: String?
 
         var source: String { (root as NSString).appendingPathComponent(relative) }
         var archived: String { (into as NSString).appendingPathComponent(relative) }
@@ -70,6 +74,8 @@ enum ProjectArchive {
         var projectFiles: [String] = []
         /// Resolve's cache folder (its project setting), when read from Resolve.
         var resolveCache: String?
+        /// Clips, by name, whose files couldn't be found (an EDL's, a compound clip's).
+        var missing: [String] = []
     }
 
     struct Plan: Sendable {
@@ -121,13 +127,21 @@ enum ProjectArchive {
     }
 
     /// The files an FCPXML (from Resolve, Final Cut or Premiere) uses, with the part of each.
-    static func uses(fcpxml data: Data, timeline fallback: String) -> Uses {
+    static func uses(fcpxml data: Data, timeline fallback: String) -> Uses { read(fcpxml: data, timeline: fallback)?.uses ?? [:] }
+
+    /// The same, the names of the compound and multicam clips whose files are in it, and those files (nil: it can't be read to its end).
+    static func read(fcpxml data: Data, timeline fallback: String) -> (uses: Uses, nested: Set<String>, inside: Set<String>)? {
         final class Reader: NSObject, XMLParserDelegate {
             var assets: [String: (src: String, start: Double)] = [:]
             var asset: (id: String, start: Double)?
-            var stack: [[String: String]] = []
+            /// The open elements: what's in them, from which use on, and whether they play at another speed (then those are whole).
+            var stack: [(attributes: [String: String], from: Int, retimed: Bool)] = []
             var project: String?
             var found: [(ref: String, start: Double, duration: Double, timeline: String?)] = []
+            /// The compound or multicam clip being described, what each holds, and the clips made from them.
+            var media: String?
+            var holds: [String: Set<String>] = [:]
+            var nested: [(name: String, ref: String)] = []
             func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes: [String: String]) {
                 switch name {
                 case "asset":
@@ -140,62 +154,105 @@ enum ProjectArchive {
                     }
                 case "project":
                     project = attributes["name"]
+                case "media":
+                    media = attributes["id"]
+                case "ref-clip", "mc-clip":
+                    let ref = attributes["ref"] ?? ""
+                    nested.append((attributes["name"] ?? "", ref))
+                    if let media { holds[media, default: []].insert(ref) }
+                case "timeMap":
+                    if !stack.isEmpty { stack[stack.count - 1].retimed = true }
+                case "conform-rate":
+                    if attributes["scaleEnabled"] != "0", !stack.isEmpty { stack[stack.count - 1].retimed = true }
                 default:
                     if let ref = attributes["ref"], name == "asset-clip" || name == "video" || name == "audio" || name == "clip" {
                         // A child without its own times takes its parent's.
-                        let start = ProjectArchive.seconds(attributes["start"]) ?? stack.last.flatMap { ProjectArchive.seconds($0["start"]) } ?? 0
-                        let duration = ProjectArchive.seconds(attributes["duration"]) ?? stack.last.flatMap { ProjectArchive.seconds($0["duration"]) } ?? 0
+                        let start = ProjectArchive.seconds(attributes["start"]) ?? stack.last.flatMap { ProjectArchive.seconds($0.attributes["start"]) } ?? 0
+                        let duration = ProjectArchive.seconds(attributes["duration"]) ?? stack.last.flatMap { ProjectArchive.seconds($0.attributes["duration"]) } ?? .infinity
+                        stack.append((attributes, found.count, false))
                         found.append((ref, start, duration, project))
+                        if let media { holds[media, default: []].insert(ref) }
+                        return
                     }
                 }
-                stack.append(attributes)
+                stack.append((attributes, found.count, false))
             }
             func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
-                stack.removeLast()
+                let closed = stack.removeLast()
+                if closed.retimed { for index in closed.from..<found.count { found[index].duration = .infinity } }
                 if name == "asset" { asset = nil }
+                if name == "media" { media = nil }
+            }
+            /// A file is somewhere in this compound or multicam clip.
+            func hasFile(_ ref: String, seen: Set<String> = []) -> Bool {
+                assets[ref] != nil || (!seen.contains(ref) && holds[ref, default: []].contains { hasFile($0, seen: seen.union([ref])) })
             }
         }
         let reader = Reader()
         let parser = XMLParser(data: data)
         parser.delegate = reader
-        parser.parse()
-        var uses: Uses = [:]
+        guard parser.parse() else { return nil }
+        var uses: Uses = [:], inside: Set<String> = []
+        let held = reader.holds.values.reduce(into: Set<String>()) { $0.formUnion($1) }
         for item in reader.found {
-            guard let asset = reader.assets[item.ref], let url = URL(string: asset.src), url.isFileURL else { continue }
-            let start = max(item.start - asset.start, 0)
-            uses[url.path, default: []].append(Use(start: start, end: start + item.duration, timeline: item.timeline ?? fallback))
+            guard let asset = reader.assets[item.ref], !asset.src.isEmpty else { continue }
+            // (Not a file on a disk: kept as written, so it's listed as not found.)
+            let path = URL(string: asset.src).flatMap { $0.isFileURL ? $0.path : nil } ?? asset.src
+            let start = item.start - asset.start
+            if held.contains(item.ref) { inside.insert(path) }
+            uses[path, default: []].append(Use(start: start, end: start + item.duration, timeline: item.timeline ?? fallback))
         }
-        return uses
+        return (uses, Set(reader.nested.filter { reader.hasFile($0.ref) }.map(\.name)), inside)
     }
 
-    /// A file an EDL names: where it is, its frame rate and the timecode it starts at (seconds).
+    /// A file an EDL names: where it is, its frame rate (nil: not known) and the timecode it starts at (seconds).
     struct Found: Sendable {
         var path: String
-        var fps: Double
+        var fps: Double?
         var timecode: Double
+        var drop = false
     }
 
     /// The files a CMX 3600 EDL uses: each event's source in and out, by its clip name (or reel),
-    /// found with `find`. Names it can't find are in `missing`.
-    static func uses(edl text: String, timeline: String, find: (String) -> Found?) -> (uses: Uses, missing: [String]) {
+    /// found with `find`. Names it can't find are in `missing`. Whole files when the part isn't
+    /// certain: several files with that name, another speed or frame rate, a dissolve's first clip.
+    static func uses(edl text: String, timeline: String, find: (String) -> [Found]) -> (uses: Uses, missing: [String]) {
         var uses: Uses = [:], missing: [String] = []
-        var event: (reel: String, source: [String])?
+        var event: (reel: String, codes: [String], to: String?, retimed: Bool)?
+        var drop = false
+        func add(_ name: String, part: (Found) -> (Double, Double)?) {
+            let files = find(name)
+            if files.isEmpty, !missing.contains(name) { missing.append(name) }
+            for file in files {
+                let range = (files.count == 1 ? part(file) : nil) ?? (0, .infinity)
+                uses[file.path, default: []].append(Use(start: range.0, end: range.1, timeline: timeline))
+            }
+        }
         func close() {
             guard let current = event else { return }
             event = nil
-            let name = current.reel
-            guard let file = find(name) else { if !missing.contains(name) { missing.append(name) }; return }
-            guard let a = frames(current.source[0], fps: file.fps), let b = frames(current.source[1], fps: file.fps) else { return }
-            let fps = max(file.fps, 1)
-            uses[file.path, default: []].append(Use(start: max(a / fps - file.timecode, 0), end: max(b / fps - file.timecode, 0), timeline: timeline))
+            // (Black, and the line of no length a dissolve starts with.)
+            guard !["BL", "BLACK"].contains((current.to ?? current.reel).uppercased()), current.codes[0] != current.codes[1] || current.codes[2] != current.codes[3] else { return }
+            if current.to != nil, !["BL", "BLACK"].contains(current.reel.uppercased()) { add(current.reel) { _ in nil } }
+            add(current.to ?? current.reel) { file in
+                guard !current.retimed, let fps = file.fps, !DropFrame.canDrop(fps) || drop == file.drop else { return nil }
+                let base = DropFrame.base(fps)
+                let at = current.codes.compactMap { DropFrame.frames($0, base: base, drop: drop && DropFrame.canDrop(fps)).map(Double.init) }
+                // (Another length on the timeline than in the file: another speed, or another frame rate.)
+                guard at.count == 4, abs((at[1] - at[0]) - (at[3] - at[2])) <= 1 else { return nil }
+                return ((at[0] - file.timecode * Double(base)) / fps, (at[1] - file.timecode * Double(base)) / fps)
+            }
         }
         var title = timeline
         for raw in text.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("TITLE:") { title = line.dropFirst(6).trimmingCharacters(in: .whitespaces); continue }
+            if line.hasPrefix("FCM:") { close(); drop = !line.uppercased().contains("NON"); continue }
+            if line.hasPrefix("M2") { event?.retimed = true; continue }
             if line.hasPrefix("*") {
-                for key in ["* FROM CLIP NAME:", "* SOURCE FILE:"] where line.uppercased().hasPrefix(key) {
-                    event?.reel = line.dropFirst(key.count).trimmingCharacters(in: .whitespaces)
+                for key in ["* FROM CLIP NAME:", "* SOURCE FILE:", "* TO CLIP NAME:"] where line.uppercased().hasPrefix(key) {
+                    let name = (line.dropFirst(key.count).trimmingCharacters(in: .whitespaces) as NSString).lastPathComponent
+                    if key.hasPrefix("* TO") { event?.to = name } else { event?.reel = name }
                 }
                 continue
             }
@@ -203,7 +260,8 @@ enum ProjectArchive {
             let codes = tokens.filter { $0.range(of: #"^\d\d:\d\d:\d\d[:;]\d\d$"#, options: .regularExpression) != nil }
             if tokens.count >= 6, Int(tokens[0]) != nil, codes.count >= 4 {
                 close()
-                event = (tokens[1], Array(codes.prefix(2)))
+                event = (tokens[1], Array(codes.prefix(4)), nil, false)
+                if codes.contains(where: DropFrame.isDrop) { drop = true }
             }
         }
         close()
@@ -212,26 +270,28 @@ enum ProjectArchive {
         return (uses, missing)
     }
 
-    /// Frames from "01:00:02:12" at a rate (drop-frame counted as non-drop: shortcut, a few frames off an hour in).
-    static func frames(_ code: String, fps: Double) -> Double? {
-        let parts = code.split(whereSeparator: { $0 == ":" || $0 == ";" }).compactMap { Double($0) }
-        guard parts.count == 4 else { return nil }
-        let base = max(fps.rounded(), 1)
-        return ((parts[0] * 60 + parts[1]) * 60 + parts[2]) * base + parts[3]
-    }
-
-    /// A Resolve project or timeline file (.drp, .drt: zip files of XML): the media paths in it
-    /// that are on this Mac, each whole (the parts used aren't read from these files).
+    /// A Resolve project or timeline file (.drp, .drt: zip files of XML): the media paths in it,
+    /// each whole (the parts used aren't read from these files).
     static func uses(resolveFile url: URL, timeline: String) -> Uses {
         let text = run("/usr/bin/unzip", ["-p", url.path]).output
-        guard let pattern = try? NSRegularExpression(pattern: #"/(?:Volumes|Users)/[^<>"\r\n\t]+?\.(?:"# + mediaKinds.sorted().joined(separator: "|") + #")\b"#,
-                                                     options: [.caseInsensitive]) else { return [:] }
+        return uses(resolveText: text, timeline: timeline)
+    }
+
+    static func uses(resolveText text: String, timeline: String) -> Uses {
+        guard let runs = try? NSRegularExpression(pattern: #"/(?:Volumes|Users)/[^<>"\r\n\t]+"#),
+              let inside = try? NSRegularExpression(pattern: #"/(?:Volumes|Users)/.+?\.(?:"# + mediaKinds.sorted().joined(separator: "|") + #")\b"#,
+                                                    options: [.caseInsensitive]) else { return [:] }
+        func matches(_ pattern: NSRegularExpression, _ text: String) -> [String] {
+            pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text).map { String(text[$0]) } }
+        }
         var uses: Uses = [:]
-        let range = NSRange(text.startIndex..., in: text)
-        for match in pattern.matches(in: text, range: range) {
-            guard let found = Range(match.range, in: text) else { continue }
-            let path = String(text[found])
-            if uses[path] == nil, FileManager.default.fileExists(atPath: path) { uses[path] = [Use(start: 0, end: .infinity, timeline: timeline)] }
+        for found in Set(matches(runs, text)) {
+            let path = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'"), ("&amp;", "&")]
+                .reduce(found) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+            // A media path by itself counts even when it isn't there (then it's listed as not found); one inside other text only when it is.
+            let paths = mediaKinds.contains((path as NSString).pathExtension.lowercased()) ? [path]
+                : matches(inside, path).filter { FileManager.default.fileExists(atPath: $0) }
+            for path in paths { uses[path] = [Use(start: 0, end: .infinity, timeline: timeline)] }
         }
         return uses
     }
@@ -240,26 +300,28 @@ enum ProjectArchive {
     static func uses(file url: URL, search: [String], ffprobe: String?) -> (uses: Uses, missing: [String]) {
         let name = url.deletingPathExtension().lastPathComponent
         switch url.pathExtension.lowercased() {
-        case "fcpxml", "xml":
-            return (uses(fcpxml: (try? Data(contentsOf: url)) ?? Data(), timeline: name), [])
-        case "fcpxmld":
-            return (uses(fcpxml: (try? Data(contentsOf: url.appendingPathComponent("Info.fcpxml"))) ?? Data(), timeline: name), [])
+        case "fcpxml", "fcpxmld", "xml":
+            // (Can be a folder with the file inside, as Resolve 21 and Final Cut write it.)
+            let data = (try? Data(contentsOf: url)) ?? (try? Data(contentsOf: url.appendingPathComponent("Info.fcpxml"))) ?? Data()
+            return (uses(fcpxml: data, timeline: name), [])
         case "edl":
             let text = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .isoLatin1)) ?? ""
-            var index: [String: String] = [:]
+            // (Cameras count their file names from the start again: every file with that name.)
+            var index: [String: Set<String>] = [:]
             for folder in search {
-                for file in OffloadCenter.files(in: URL(fileURLWithPath: folder)) {
+                for file in OffloadCenter.files(in: URL(fileURLWithPath: folder)) where mediaKinds.contains((file.path as NSString).pathExtension.lowercased()) {
                     let full = (folder as NSString).appendingPathComponent(file.path)
                     let last = (file.path as NSString).lastPathComponent.lowercased()
-                    index[last] = index[last] ?? full
-                    index[(last as NSString).deletingPathExtension] = index[(last as NSString).deletingPathExtension] ?? full
+                    index[last, default: []].insert(full)
+                    index[(last as NSString).deletingPathExtension, default: []].insert(full)
                 }
             }
             return uses(edl: text, timeline: name) { clip in
                 let key = clip.lowercased()
-                guard let path = index[key] ?? index[(key as NSString).deletingPathExtension] else { return nil }
-                let info = ffprobe.map { probe(path, ffprobe: $0) }
-                return Found(path: path, fps: info?.fps ?? 25, timecode: info?.timecode ?? 0)
+                return (index[key] ?? index[(key as NSString).deletingPathExtension] ?? []).sorted().map { path in
+                    let info = ffprobe.map { probe(path, ffprobe: $0) }
+                    return Found(path: path, fps: info?.fps, timecode: info?.timecode ?? 0, drop: info?.drop ?? false)
+                }
             }
         case "drp", "drt":
             return (uses(resolveFile: url, timeline: name), [])
@@ -280,14 +342,33 @@ enum ProjectArchive {
             let timeline = item["timeline"] as? String ?? sources.name
             let fps = item["fps"] as? Double ?? 0
             if fps > 0, let a = item["sourceStart"] as? Double, let b = item["sourceEnd"] as? Double {
-                sources.uses[path, default: []].append(Use(start: a / fps, end: b / fps, timeline: timeline))
+                sources.uses[path, default: []].append(Use(start: a / fps, end: b / fps, timeline: timeline, fps: fps))
             } else {
                 sources.uses[path, default: []].append(Use(start: 0, end: .infinity, timeline: timeline))
             }
         }
         sources.projectFiles = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted().map { (folder.path as NSString).appendingPathComponent($0) }
+        addNested(answer["nested"] as? [String] ?? [], to: &sources)
+        sources.missing += answer["failed"] as? [String] ?? []
         sources.resolveCache = (answer["cache"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         return sources
+    }
+
+    /// The files inside compound and multicam clips (`names`: Resolve gives no path for those), from the timelines
+    /// exported beside the project: whole. A clip whose files aren't in there is listed as not found.
+    static func addNested(_ names: [String], to sources: inout Sources) {
+        guard !names.isEmpty else { return }
+        var known: Set<String> = []
+        for file in sources.projectFiles where (file as NSString).pathExtension.lowercased() == "fcpxml" {
+            let timeline = ((file as NSString).lastPathComponent as NSString).deletingPathExtension
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)), let read = read(fcpxml: data, timeline: timeline) else { continue }
+            known.formUnion(read.nested)
+            for (path, uses) in read.uses {
+                let whole = sources.uses[path] == nil || read.inside.contains(path)
+                sources.uses[path, default: []] += whole ? [Use(start: 0, end: .infinity, timeline: timeline)] : uses
+            }
+        }
+        sources.missing += names.filter { !known.contains($0) }
     }
 
     static let resolveScript = #"""
@@ -302,12 +383,15 @@ if action == "archive":
         out({"error": "No project is open in DaVinci Resolve."})
     name = project.GetName()
     folder = cmd["folder"]
-    items = []
-    for index in range(1, project.GetTimelineCount() + 1):
-        timeline = project.GetTimelineByIndex(index)
-        if timeline is None:
-            continue
+    items, nested, failed, taken = [], [], [], set()
+    timelines = [t for t in (project.GetTimelineByIndex(i) for i in range(1, project.GetTimelineCount() + 1)) if t]
+    names = set(t.GetName() for t in timelines)
+    for timeline in timelines:
         tname = timeline.GetName()
+        try:
+            rate = float(str(timeline.GetSetting("timelineFrameRate")).split()[0])
+        except Exception:
+            rate = 0.0
         for kind in ("video", "audio"):
             for track in range(1, timeline.GetTrackCount(kind) + 1):
                 for i in timeline.GetItemListInTrack(kind, track) or []:
@@ -316,6 +400,12 @@ if action == "archive":
                         continue
                     path = clip.GetClipProperty("File Path")
                     if not path:
+                        # A compound or multicam clip: its files are in the exported timeline (a timeline in here is read by itself).
+                        kind_of = str(clip.GetClipProperty("Type") or "")
+                        # (The clip's own name: on the timeline a multicam's has its angle behind it.)
+                        label = clip.GetName() or i.GetName() or "?"
+                        if not (kind_of == "Timeline" and clip.GetName() in names) and "Generator" not in kind_of and "Title" not in kind_of and label not in nested:
+                            nested.append(label)
                         continue
                     try:
                         fps = float(str(clip.GetClipProperty("FPS")).split()[0])
@@ -323,14 +413,38 @@ if action == "archive":
                         fps = 0.0
                     try:
                         start, end = i.GetSourceStartFrame(), i.GetSourceEndFrame()
+                        # Another length on the timeline than in the file (another speed), or another frame rate than the
+                        # timeline's (whose frames Resolve counts isn't certain): the whole file.
+                        if abs(abs(end - start) - i.GetDuration()) > 1 or abs(fps - rate) > 0.005:
+                            start, end = None, None
                     except Exception:
                         start, end = None, None
                     items.append({"timeline": tname, "path": path, "fps": fps, "sourceStart": start, "sourceEnd": end})
-        timeline.Export(os.path.join(folder, safe(tname) + ".fcpxml"), resolve.EXPORT_FCPXML_1_10, resolve.EXPORT_NONE)
+        # (Two names that come to the same file: numbered.)
+        base, n = safe(tname), 2
+        while base.lower() in taken:
+            base, n = safe(tname) + " " + str(n), n + 1
+        taken.add(base.lower())
+        file = os.path.join(folder, base + ".fcpxml")
+        if not timeline.Export(file, resolve.EXPORT_FCPXML_1_10, resolve.EXPORT_NONE):
+            failed.append(base + ".fcpxml")
+        elif os.path.isdir(file):
+            # Resolve 21 makes a folder of it, with the file inside: just the file (the folder stays if it holds more).
+            whole = file + "d"
+            os.rename(file, whole)
+            try:
+                os.rename(os.path.join(whole, "Info.fcpxml"), file)
+            except OSError:
+                failed.append(base + ".fcpxml")
+            try:
+                os.rmdir(whole)
+            except OSError:
+                pass
     pm.SaveProject()
-    pm.ExportProject(name, os.path.join(folder, safe(name) + ".drp"), True)
+    if not pm.ExportProject(name, os.path.join(folder, safe(name) + ".drp"), True):
+        failed.append(safe(name) + ".drp")
     settings = project.GetSettings() or {}
-    out({"project": name, "items": items, "cache": settings.get("perfCacheClipsLocation", "")})
+    out({"project": name, "items": items, "nested": nested, "failed": failed, "cache": settings.get("perfCacheClipsLocation", "")})
 
 out({"error": "Unknown action " + action})
 """#
@@ -366,23 +480,37 @@ out({"error": "Unknown action " + action})
         }
         let used = sources.uses.keys.sorted()
         let present = used.filter { info($0) != nil }
-        let missing = used.filter { info($0) == nil }
+        let missing = used.filter { info($0) == nil } + Set(sources.missing).sorted()
         let root = commonFolder(present + (sources.projectFolder.map { [($0 as NSString).appendingPathComponent("x")] } ?? []))
         var items: [Item] = []
+        var alone = Set(present)
         for path in present {
             let (size, modified) = info(path)!
             let uses = sources.uses[path] ?? []
             var item = Item(root: root, relative: relative(path, to: root), into: "Media", size: size, modified: modified, kind: .media,
                             uses: uses, original: path)
             let kind = (path as NSString).pathExtension.lowercased()
-            if let ffprobe, trimKinds.contains(kind) || rawKinds.contains(kind) { item.duration = probe(path, ffprobe: ffprobe).duration }
+            var fps = 0.0
+            if let ffprobe, trimKinds.contains(kind) || rawKinds.contains(kind) {
+                let probed = probe(path, ffprobe: ffprobe)
+                item.duration = probed.duration
+                fps = probed.fps ?? 0
+            }
+            // (A part that isn't in the file, or counted at another frame rate, was worked out wrong: the whole file.)
             if trimmed, trimKinds.contains(kind), let duration = item.duration, duration >= minimumLength,
-               uses.allSatisfy({ $0.end.isFinite }), let first = uses.map(\.start).min(), let last = uses.map(\.end).max() {
+               uses.allSatisfy({ use in
+                   use.start > -1 && use.end >= use.start && use.end < duration + 1 && use.fps.map { abs($0 - fps) < fps * 0.0005 } != false
+               }), let first = uses.map(\.start).min(), let last = uses.map(\.end).max() {
                 // shortcut: one piece per file, from the first part used to the last; split into pieces if long gaps waste space.
-                let span = max(first - handles, 0)...min(last + handles, duration)
+                let span = max(min(first, duration) - handles, 0)...min(last + handles, duration)
                 if span.upperBound - span.lowerBound < duration * 0.8 { item.trim = span }
             }
             items.append(item)
+            for part in parts(of: path) where alone.insert(part).inserted {
+                guard let (size, modified) = info(part) else { continue }
+                items.append(Item(root: root, relative: relative(part, to: root), into: "Media", size: size, modified: modified, kind: .media,
+                                  uses: uses, original: part, partOf: path))
+            }
         }
         func folders(_ list: [String], into base: String, kind: Kind) {
             var taken: Set<String> = []
@@ -397,9 +525,15 @@ out({"error": "Unknown action " + action})
         }
         folders(sources.renders, into: "Renders", kind: .render)
         folders(sources.extras, into: "Extras", kind: .extra)
-        for path in sources.projectFiles {
+        // (A project file that is a folder: the files in it.)
+        let projectFiles = sources.projectFiles.flatMap { path in
+            let folder = URL(fileURLWithPath: path)
+            return folder.hasDirectoryPath ? OffloadCenter.files(in: folder).map { (path: folder.appendingPathComponent($0.path).path, name: "\(folder.lastPathComponent)/\($0.path)") }
+                : [(path: path, name: folder.lastPathComponent)]
+        }
+        for (path, name) in projectFiles {
             guard let (size, modified) = info(path) else { continue }
-            items.append(Item(root: (path as NSString).deletingLastPathComponent, relative: (path as NSString).lastPathComponent, into: "Project",
+            items.append(Item(root: String(path.dropLast(name.count + 1)), relative: name, into: "Project",
                               size: size, modified: modified, kind: .project, original: path))
         }
         // The same file twice (a render folder inside the media's): once, as media.
@@ -432,6 +566,14 @@ out({"error": "Unknown action " + action})
                     items: items, missing: missing, cleanables: cleanables, mediaRoot: root)
     }
 
+    /// The other files a clip is made of: without them it can't be opened again, or loses its look.
+    static func parts(of path: String) -> [String] {
+        let url = URL(fileURLWithPath: path), folder = url.deletingLastPathComponent()
+        guard url.pathExtension.lowercased() == "r3d", folder.pathExtension.lowercased() == "rdc" else { return ShrinkFolders.parts(of: url) }
+        // An .RDC folder is one clip.
+        return OffloadCenter.files(in: folder).map { folder.appendingPathComponent($0.path).path }.filter { $0 != path }.sorted()
+    }
+
     /// Where MediaTools.playableCopy keeps a file's copy (the same name, worked out the same way).
     static func playableCopy(of path: String, video: Bool) -> URL {
         let file = URL(fileURLWithPath: path)
@@ -445,7 +587,7 @@ out({"error": "Unknown action " + action})
 
     // MARK: - Getting it ready
 
-    struct Probe: Sendable { var duration: Double?; var fps: Double?; var timecode: Double? }
+    struct Probe: Sendable { var duration: Double?; var fps: Double?; var timecode: Double?; var drop = false }
 
     /// A file's length, frame rate and starting timecode (seconds), from ffprobe.
     static func probe(_ path: String, ffprobe: String) -> Probe {
@@ -462,7 +604,9 @@ out({"error": "Unknown action " + action})
                 result.fps = rate[0] / rate[1]
             }
         }
-        if let code, let frames = frames(code, fps: result.fps ?? 25) { result.timecode = frames / max((result.fps ?? 25).rounded(), 1) }
+        let base = DropFrame.base(result.fps ?? 25)
+        result.drop = code.map(DropFrame.isDrop) == true && base % 30 == 0
+        if let code, let frames = DropFrame.frames(code, base: base, drop: result.drop) { result.timecode = Double(frames) / Double(base) }
         return result
     }
 
@@ -487,8 +631,9 @@ out({"error": "Unknown action " + action})
                              "-t", String(format: "%.6f", trim.upperBound - start), "-map", "0:v?", "-map", "0:a?", "-c", "copy"]
             // (Picture and sound only: the old timecode track would keep the original start; -timecode writes a new one.)
             if let code = info.timecode, let fps = info.fps {
-                let total = Int(((code + start) * fps.rounded()).rounded()), rate = Int(max(fps.rounded(), 1))
-                arguments += ["-timecode", String(format: "%02d:%02d:%02d:%02d", total / rate / 3600, total / rate / 60 % 60, total / rate % 60, total % rate)]
+                // (`start` in real seconds, the timecode in frames counted at the rounded rate.)
+                let base = DropFrame.base(fps), total = Int((code * Double(base) + start * fps).rounded())
+                arguments += ["-timecode", DropFrame.string(total, base: base, drop: info.drop)]
             }
             // A piece cut on an earlier run is used again (cut anew it might differ, and the copy already
             // archived would then not match it).
@@ -506,7 +651,9 @@ out({"error": "Unknown action " + action})
                 }
                 try? FileManager.default.removeItem(at: partial)
             }
-            guard let values = try? output.resourceValues(forKeys: [.fileSizeKey]), (values.fileSize ?? 0) > 0 else {
+            // (A piece that came out shorter than asked isn't one: ffmpeg can stop at a damaged spot without saying so.)
+            guard let values = try? output.resourceValues(forKeys: [.fileSizeKey]), (values.fileSize ?? 0) > 0,
+                  let length = probe(output.path, ffprobe: ffprobe).duration, length > trim.upperBound - start - 1 else {
                 try? FileManager.default.removeItem(at: output)
                 notes.append(String(localized: "\((item.relative as NSString).lastPathComponent) couldn’t be cut without re-encoding, so it goes whole."))
                 piece.trim = nil
@@ -587,6 +734,31 @@ out({"error": "Unknown action " + action})
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(project).write(to: url, options: .atomic)
+    }
+
+    /// Project files whose name an earlier archive already gave to another version: numbered, so both stay.
+    static func renamed(_ items: [Item], folders: [URL], staging: URL) -> [Item] {
+        let fm = FileManager.default
+        var taken = Set(items.filter { $0.kind == .project }.map { $0.relative.lowercased() })
+        return items.map { item in
+            func free(_ name: String) -> Bool {
+                folders.map { $0.appendingPathComponent(item.into).appendingPathComponent(name).path }
+                    .allSatisfy { !fm.fileExists(atPath: $0) || fm.contentsEqual(atPath: item.source, andPath: $0) }
+            }
+            guard item.kind == .project, !free(item.relative) else { return item }
+            let name = item.relative as NSString
+            guard let new = (2...999).lazy.map({ "\(name.deletingPathExtension) (\($0)).\(name.pathExtension)" })
+                .first(where: { !taken.contains($0.lowercased()) && free($0) }) else { return item }
+            let file = staging.appendingPathComponent("Renamed").appendingPathComponent(new)
+            try? fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.removeItem(at: file)
+            guard (try? fm.copyItem(atPath: item.source, toPath: file.path)) != nil else { return item }
+            taken.insert(new.lowercased())
+            var copy = item
+            copy.root = file.deletingLastPathComponent().path
+            copy.relative = new
+            return copy
+        }
     }
 
     // MARK: - Copying
@@ -740,11 +912,15 @@ final class ArchiveRun {
     /// Originals that can go: their master checked and archived (only once the whole archive is).
     var replacedOriginals: [ProjectArchive.Cleanable] {
         guard verified, let folder = folders.first else { return [] }
-        return masters.values.filter(\.ok).sorted { $0.original < $1.original }.map {
-            ProjectArchive.Cleanable(path: $0.original, size: $0.originalSize, label: String(localized: "Original"), suggested: false,
-                                     master: folder.appendingPathComponent("Media").appendingPathComponent($0.relative).path)
+        return masters.values.filter(\.ok).sorted { $0.original < $1.original }.flatMap { check in
+            ([(check.original, check.originalSize)] + spans.filter { $0.partOf == check.original }.map { ($0.original, $0.size) }).map {
+                ProjectArchive.Cleanable(path: $0.0, size: $0.1, label: String(localized: "Original"), suggested: false,
+                                         master: folder.appendingPathComponent("Media").appendingPathComponent(check.relative).path)
+            }
         }
     }
+    /// The next files of a RED clip whose master (of the whole clip) went instead.
+    private var spans: [ProjectArchive.Item] = []
 
     var jobs: [OffloadJob] { jobIDs.compactMap { id in OffloadCenter.shared.jobs.first { $0.id == id } } }
 
@@ -767,6 +943,7 @@ final class ArchiveRun {
         notes = []
         cleaned = []
         masters = [:]
+        spans = []
         folders = targets.map { $0.appendingPathComponent(plan.name, isDirectory: true) }
         let staging = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Pluck/Archive/\(plan.name)", isDirectory: true)
@@ -802,8 +979,12 @@ final class ArchiveRun {
                 }
             }.value
             mastering = nil
-            items = result.items
             masters = result.checks
+            // (A master holds all of a RED clip's files; its .RMD and anything else beside it still goes along.)
+            spans = result.items.filter { item in
+                (item.relative as NSString).pathExtension.lowercased() == "r3d" && item.partOf.map { result.checks[$0]?.ok == true } == true
+            }
+            items = result.items.filter { !spans.contains($0) }
             notes += result.notes
         }
         if items.contains(where: { $0.trim != nil }) {
@@ -837,6 +1018,8 @@ final class ArchiveRun {
                                    size: Int64(values.fileSize ?? 0), modified: values.contentModificationDate ?? .now, kind: .project, original: file.path))
             }
         }
+        let named = items, folders = folders
+        items = await Task.detached(priority: .userInitiated) { ProjectArchive.renamed(named, folders: folders, staging: staging) }.value
         var finalPlan = plan
         finalPlan.items = items
         self.plan = finalPlan

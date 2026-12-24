@@ -55,6 +55,11 @@ struct PhotoWatermark: Codable, Hashable {
     /// Fonts offered in the menu (all of them are on every Mac).
     static let fonts = ["Helvetica Neue", "Avenir Next", "Georgia", "Baskerville", "Futura", "Gill Sans", "Menlo", "Didot"]
 
+    /// A logo that can't be read (moved, its drive away, none chosen yet): the photos would come out unmarked.
+    var logoMissing: Bool {
+        kind == .image && imagePath.flatMap { CGImageSourceCreateWithURL(URL(fileURLWithPath: $0) as CFURL, nil) }.map { CGImageSourceGetCount($0) > 0 } != true
+    }
+
     /// Lays the mark over the photo; the picture keeps its extent.
     static func apply(_ image: CIImage, _ mark: PhotoWatermark) -> CIImage {
         let extent = image.extent
@@ -127,7 +132,7 @@ struct PhotoWatermark: Codable, Hashable {
 
     /// The logo, scaled once to the size it's needed at and kept for the rest of the export.
     private static func logo(_ path: String, longest: Int) -> CGImage? {
-        let key = "\(path)#\(longest)"
+        let key = "\(path)#\(longest)#\(PhotoRender.stamp(path))"
         lock.lock()
         if let known = logos[key] { lock.unlock(); return known }
         lock.unlock()

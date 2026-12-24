@@ -17,6 +17,8 @@ final class DeliverSync {
         var logRead: Bool?
         var lastSync: Date?
         var migrated: Date?
+        /// Assets the host said were removed, until the log was read past them: a client's upload among them isn't added again.
+        var removed: Set<UUID>?
     }
 
     let store: DeliverStore
@@ -25,6 +27,8 @@ final class DeliverSync {
     private(set) var waiting = 0
     private(set) var problem: String?
     private(set) var syncing = false
+    /// The review data is on its way to the host (migrate).
+    private(set) var moving = false
     /// The host's protocol says only reading is allowed (§13.15: host newer than Pluck).
     private(set) var readOnly = false
     /// Tests: a round never sleeps or schedules.
@@ -34,6 +38,10 @@ final class DeliverSync {
     @ObservationIgnored private var nextLine = 1
     /// Asked for while a round ran: one more right after it.
     @ObservationIgnored private var again = false
+    /// Outbox lines the host took since launch (the outbox may be read by two sessions at once), and whether one is
+    /// sending the lines that need no files.
+    @ObservationIgnored private var taken: Set<Int> = []
+    @ObservationIgnored private var sendingEarly = false
     @ObservationIgnored private var soon: Task<Void, Never>?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var poll: Task<Void, Never>?
@@ -62,6 +70,7 @@ final class DeliverSync {
             state = State()
         }
         let lines = outbox()
+        taken = []
         waiting = lines.count
         nextLine = (lines.compactMap { $0["n"] as? Int }.max() ?? 0) + 1
         store.journal = state.host == nil ? nil : { [weak self] in self?.write($0) }
@@ -94,7 +103,12 @@ final class DeliverSync {
         data.append(0x0A)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: outboxFile.path) { FileManager.default.createFile(atPath: outboxFile.path, contents: nil) }
-        guard let handle = try? FileHandle(forWritingTo: outboxFile) else { return }
+        guard let handle = try? FileHandle(forUpdating: outboxFile) else { return }
+        // (A line cut off by a crash or a full disk stays a line of its own.)
+        if let end = try? handle.seekToEnd(), end > 0 {
+            try? handle.seek(toOffset: end - 1)
+            if (try? handle.read(upToCount: 1)) != Data([0x0A]) { data.insert(0x0A, at: 0) }
+        }
         _ = try? handle.seekToEnd()
         try? handle.write(contentsOf: data)
         try? handle.synchronize()
@@ -103,9 +117,10 @@ final class DeliverSync {
         if waiting == 10_000 { problem = String(localized: "10,000 changes are waiting for the NAS.") }
     }
 
-    /// Lines the host answered `ok` go; the rest stay in order.
-    private func drop(through n: Int) {
-        let kept = outbox().filter { ($0["n"] as? Int ?? 0) > n }
+    /// A line the host answered `ok` goes; the rest stay in order.
+    private func drop(_ n: Int) {
+        taken.insert(n)
+        let kept = outbox().filter { !taken.contains($0["n"] as? Int ?? 0) }
         let text = kept.compactMap { (try? JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } }
             .joined(separator: "\n")
         try? (text + (kept.isEmpty ? "" : "\n")).write(to: outboxFile, atomically: true, encoding: .utf8)
@@ -173,9 +188,15 @@ final class DeliverSync {
     /// One round: the outbox, then `changes` (all pages), then `pull`, merged into the store.
     func round() async {
         guard let host = dataHost else { return }
-        guard !syncing else { again = true; return }
+        guard !moving else { return } // (it sends the outbox itself)
+        guard !syncing else {
+            again = true
+            return await express(host)
+        }
         syncing = true
-        if await once(host) { await refresh() }
+        // A move that didn't finish goes on first: until then the host doesn't have everything.
+        if state.migrated == nil { try? await migrate(to: host) }
+        if state.migrated != nil, await once(host) { await refresh() }
         syncing = false
         if again {
             again = false
@@ -289,24 +310,118 @@ final class DeliverSync {
     }
 
     private func flush(_ session: HostSession, host: Deliver.Host) async throws {
+        try await sendEarly(session, host: host)
         for line in outbox() {
-            guard let n = line["n"] as? Int else { continue }
+            guard let n = line["n"] as? Int, !taken.contains(n) else { continue }
             if let testFlushPause { try await Task.sleep(for: testFlushPause) }
-            if let fragment = line["publish"] as? [String: Any], let manifest = fragment["manifest"] as? [String: Any] {
-                if let project = (fragment["project"] as? String).flatMap(UUID.init(uuidString:)) {
-                    try await pushFiles(session, project: project, manifest: manifest, host: host)
-                }
-                let answer = try await session.ask(["op": "publish", "merge": true, "manifest": manifest,
-                                                    "remove": ["projects": [Any](), "links": [Any]()], "tombstones": [Any]()])
-                if let seq = answer["storeSeq"] as? Int { _ = seq } // (changes reads from our own storeSeq)
-            } else if let tombstones = line["tombstones"] as? [[String: Any]] {
-                _ = try await session.ask(["op": "publish", "merge": true, "manifest": ["format": 1, "projects": [Any](), "links": [Any]()],
-                                           "remove": ["projects": [Any](), "links": [Any]()], "tombstones": tombstones])
-            } else if let entries = line["append"] as? [[String: Any]] {
-                _ = try await session.ask(ReviewPublish.append(entries))
-            }
-            drop(through: n)
+            try await send(line, session, host: host)
+            drop(n)
         }
+    }
+
+    private func send(_ line: [String: Any], _ session: HostSession, host: Deliver.Host) async throws {
+        if let fragment = line["publish"] as? [String: Any], let manifest = fragment["manifest"] as? [String: Any] {
+            if let project = (fragment["project"] as? String).flatMap(UUID.init(uuidString:)) {
+                try await pushFiles(session, project: project, manifest: manifest, host: host)
+            }
+            for piece in Self.pieces(manifest) { try await mergePublish(session, piece) }
+        } else if let tombstones = line["tombstones"] as? [[String: Any]] {
+            for batch in Self.batches(tombstones) { try await mergePublish(session, ["format": 1, "projects": [Any](), "links": [Any]()], tombstones: batch) }
+        } else if let entries = line["append"] as? [[String: Any]] {
+            for batch in Self.batches(entries) { _ = try await session.ask(ReviewPublish.append(batch)) }
+        }
+    }
+
+    private func mergePublish(_ session: HostSession, _ manifest: [String: Any], tombstones: [[String: Any]] = []) async throws {
+        _ = try await session.ask(["op": "publish", "merge": true, "manifest": manifest, "remove": ["projects": [Any](), "links": [Any]()], "tombstones": tombstones])
+    }
+
+    // MARK: - What doesn't wait behind an upload
+
+    /// A round is busy with a long push: a link turned off, a new password, a reply go now, in a session of their own.
+    private func express(_ host: Deliver.Host) async {
+        guard !readOnly, !sendingEarly, state.migrated != nil, !Self.early(outbox()).isEmpty else { return }
+        try? await ReviewHostClient.session(host) { session in
+            guard [.fine, .older].contains(DeliverHostUpdate.compatibility(host: session.protocolLevel)) else { return }
+            try await self.sendEarly(session, host: host)
+        }
+    }
+
+    private func sendEarly(_ session: HostSession, host: Deliver.Host) async throws {
+        guard !sendingEarly else { return }
+        sendingEarly = true
+        defer { sendingEarly = false }
+        while true {
+            let lines = Self.early(outbox()).filter { !taken.contains($0["n"] as? Int ?? 0) }
+            guard !lines.isEmpty else { return }
+            for line in lines {
+                try await send(line, session, host: host)
+                drop(line["n"] as? Int ?? 0)
+            }
+        }
+    }
+
+    /// The outbox lines that need no files, in order. The merge doesn't mind that they overtake others, but the other Macs
+    /// skip a comment on an asset they don't have, and a new link would open on nothing: those stay behind the asset.
+    nonisolated static func early(_ lines: [[String: Any]]) -> [[String: Any]] {
+        var assets: Set<String> = [], projects: Set<String> = []
+        return lines.filter { line in
+            guard line["n"] is Int else { return false }
+            if let fragment = line["publish"] as? [String: Any], let manifest = fragment["manifest"] as? [String: Any] {
+                let sent = (manifest["projects"] as? [[String: Any]] ?? []).flatMap { $0["assets"] as? [[String: Any]] ?? [] }.compactMap { $0["id"] as? String }
+                let project = fragment["project"] as? String ?? ""
+                guard sent.isEmpty else {
+                    assets.formUnion(sent)
+                    projects.insert(project)
+                    return false
+                }
+                let new = (manifest["links"] as? [[String: Any]] ?? []).contains { ($0["rev"] as? Int ?? 0) <= 1 && !($0["revoked"] is String) }
+                return !(new && projects.contains(project))
+            }
+            for entry in line["append"] as? [[String: Any]] ?? [] {
+                guard let body = (entry["comment"] ?? entry["approval"]) as? [String: Any], assets.contains(body["asset"] as? String ?? "") else { continue }
+                // (A client wrote in it: the host has the version.)
+                let known = body["authorToken"] is String || (body["replies"] as? [[String: Any]] ?? []).contains { $0["authorToken"] is String }
+                if !known { return false }
+            }
+            return true
+        }
+    }
+
+    // MARK: - Lines the host reads (at most 1 MiB; 16 MiB since 4.1.8)
+
+    nonisolated static let pieceBytes = 400 << 10
+    nonisolated private static func bytes(_ value: Any) -> Int { (try? JSONSerialization.data(withJSONObject: value))?.count ?? 0 }
+
+    /// In order, at most 500 and `pieceBytes` together (one bigger than that goes alone).
+    nonisolated static func batches(_ items: [[String: Any]]) -> [[[String: Any]]] {
+        var out: [[[String: Any]]] = [], size = 0
+        for item in items {
+            let next = bytes(item) + 1
+            if out.isEmpty || size + next > pieceBytes || out[out.count - 1].count >= 500 { out.append([]); size = 0 }
+            out[out.count - 1].append(item)
+            size += next
+        }
+        return out
+    }
+
+    /// A merge publish of a big project in parts: the projects' own facts, then their folders, assets and links. (A
+    /// project named by its id alone leaves the host's facts of it as they are.)
+    nonisolated static func pieces(_ manifest: [String: Any]) -> [[String: Any]] {
+        guard bytes(manifest) > pieceBytes else { return [manifest] }
+        let projects = manifest["projects"] as? [[String: Any]] ?? []
+        var first = manifest
+        first["links"] = [Any]()
+        first["projects"] = projects.map { $0.merging(["folders": [Any](), "assets": [Any]()]) { $1 } }
+        var out = [first]
+        for project in projects {
+            for list in ["folders", "assets"] {
+                for batch in batches(project[list] as? [[String: Any]] ?? []) {
+                    out.append(["format": 1, "links": [Any](), "projects": [["id": project["id"] ?? "", "folders": [Any](), "assets": [Any]()].merging([list: batch]) { $1 }]])
+                }
+            }
+        }
+        return out + batches(manifest["links"] as? [[String: Any]] ?? []).map { ["format": 1, "projects": [Any](), "links": $0] }
     }
 
     /// Bundle files a fragment's pushed versions need (their copies, an original for downloads), when not there yet.
@@ -343,6 +458,8 @@ final class DeliverSync {
         // All pages read: a project that never came won't come by rewinding, so move on (else every round re-reads all).
         guard live() else { return }
         let unapplied = apply(all, host: host)
+        let gone = (all["removed"] ?? []).filter { $0["kind"] as? String == "asset" }.compactMap { ($0["id"] as? String).flatMap(UUID.init(uuidString:)) }
+        if !gone.isEmpty { state.removed = (state.removed ?? []).union(gone) }
         state.storeSeq = early ? unapplied.map { min(seq, $0 - 1) } ?? seq : seq
     }
 
@@ -353,15 +470,17 @@ final class DeliverSync {
         let entries = answer["entries"] as? [[String: Any]] ?? []
         if !entries.isEmpty {
             store.applying = true
-            for project in store.projects { publish.merge(entries, project: project.id) }
+            let unsent = outbox().flatMap { $0["append"] as? [[String: Any]] ?? [] }
+            for project in store.projects { publish.merge(entries, project: project.id, unsent: unsent) }
             store.applying = false
             // Clients' uploads become assets on the NAS (§13.25), as they arrive: a Mac reading the log from the start doesn't
             // bring back what was removed since. Only a host that serves them (4.0.4); not while `applying` (they go to the host).
-            if !first, publish.host(host.id)?.outageLevel == 1 { publish.referenceUploads(entries, host: host) }
+            if !first, publish.host(host.id)?.outageLevel == 1 { publish.referenceUploads(entries, host: host, removed: state.removed ?? []) }
         }
         _ = try? await session.ask(["op": "local-time", "offset": TimeZone.current.secondsFromGMT()]) // the delivery folder's day (§13.25)
         if let seq = answer["seq"] as? Int { state.logSeq = seq }
         state.logRead = true
+        state.removed = nil
     }
 
     /// `changes` into the store, rule M per object; the lowest seq of a folder or asset whose project isn't here.
@@ -373,7 +492,7 @@ final class DeliverSync {
             unapplied = min(unapplied ?? Int.max, wire["seq"] as? Int ?? 1)
             return true
         }
-        for meta in answer["projects"] as? [[String: Any]] ?? [] { if let project = Self.project(meta) { store.applyMeta(project) } }
+        for meta in answer["projects"] as? [[String: Any]] ?? [] { if let project = Self.project(meta, over: Self.uuid(meta["id"]).flatMap(store.project)) { store.applyMeta(project) } }
         for wire in answer["folders"] as? [[String: Any]] ?? [] {
             if let project = (wire["project"] as? String).flatMap(UUID.init(uuidString:)), !missing(project, wire), let folder = Self.folder(wire) { store.applyFolder(folder, project: project) }
         }
@@ -406,12 +525,15 @@ final class DeliverSync {
         object.by = wire["by"] as? String
     }
 
-    static func project(_ wire: [String: Any]) -> Deliver.Project? {
+    /// `mine`: the project here, for the switches an older Pluck doesn't send.
+    static func project(_ wire: [String: Any], over mine: Deliver.Project? = nil) -> Deliver.Project? {
         guard let id = uuid(wire["id"]), let name = wire["name"] as? String else { return nil }
         var project = Deliver.Project(id: id, name: name, created: date(wire["created"]) ?? .now, cover: uuid(wire["cover"]),
                                       order: wire["order"] as? Int, deadline: date(wire["deadline"]))
         project.hidden = (wire["hidden"] as? Bool) == true ? true : nil
-        project.spokenLanguage = (wire["spokenLanguage"] as? String).map { String($0.prefix(20)) }
+        project.spokenLanguage = wire["spokenLanguage"] == nil ? mine?.spokenLanguage : (wire["spokenLanguage"] as? String).map { String($0.prefix(20)) }
+        project.uhd = wire["uhd"] == nil ? mine?.uhd : (wire["uhd"] as? Bool) == true ? true : nil
+        project.transcripts = wire["transcripts"] == nil ? mine?.transcripts : (wire["transcripts"] as? Bool) == true ? true : nil
         stamp(&project, wire)
         return project
     }
@@ -460,6 +582,7 @@ final class DeliverSync {
         if !custom.isEmpty { asset.customFields = Dictionary(custom, uniquingKeysWith: { a, _ in a }) }
         if asset.fields?.isEmpty == true { asset.fields = nil }
         asset.group = wire["group"] as? String
+        asset.removedVersions = (wire["removedVersions"] as? [String])?.compactMap(UUID.init(uuidString:))
         stamp(&asset, wire)
         return asset
     }
@@ -525,6 +648,21 @@ final class DeliverSync {
 
     /// Steps 2–5 of §13.1's migration; each can run again (an interrupted move continues on the next launch).
     func migrate(to host: Deliver.Host) async throws {
+        if moving, state.host == host.id { return }
+        moving = true
+        defer { moving = false }
+        do { try await move(to: host) } catch {
+            said(error)
+            if loop == nil { start() } // (the next rounds try again)
+            throw error
+        }
+        state.migrated = state.migrated ?? .now
+        problem = nil
+        saveState()
+        if loop == nil { start() } else { scheduleSoon() }
+    }
+
+    private func move(to host: Deliver.Host) async throws {
         // Another NAS: its seqs start again. The outbox stays and goes to the new one at the end (nothing unsent is lost).
         if state.host != host.id { state = State(host: host.id) }
         saveState()
@@ -537,8 +675,7 @@ final class DeliverSync {
                 // Every link of the project, dead ones too (their state syncs as well).
                 let all = Set(self.store.links.filter { $0.project == project.id }.map(\.id))
                 let withLinks = self.publish.manifest(project: project.id, only: nil, host: host, onlyLinks: all).json
-                _ = try await session.ask(["op": "publish", "merge": true, "manifest": withLinks,
-                                           "remove": ["projects": [Any](), "links": [Any]()], "tombstones": [Any]()])
+                for piece in Self.pieces(withLinks) { try await self.mergePublish(session, piece) }
             }
             var entries: [[String: Any]] = []
             for project in self.store.projects {
@@ -552,19 +689,15 @@ final class DeliverSync {
                     if let data = try? Deliver.encoder.encode(activity), let json = try? JSONSerialization.jsonObject(with: data) { entries.append(["activity": json]) }
                 }
             }
-            for start in stride(from: 0, to: entries.count, by: 500) {
-                _ = try await session.ask(ReviewPublish.append(Array(entries[start..<min(start + 500, entries.count)])))
-            }
+            for batch in Self.batches(entries) { _ = try await session.ask(ReviewPublish.append(batch)) }
             try await self.flush(session, host: host)
         }
-        state.migrated = state.migrated ?? .now
-        saveState()
-        start()
     }
 
     /// "This Mac": syncing stops; the NAS keeps what it has.
     func stop() {
         loop?.cancel()
+        loop = nil
         poll?.cancel()
         soon?.cancel()
         refreshing = nil   // an old host's refresh still running can't write its seqs into the next host's state
@@ -578,6 +711,7 @@ final class DeliverSync {
     /// Picked as the data host, but the move didn't finish: it continues (at launch).
     func resume() {
         guard let host = dataHost else { return }
+        // (A failure is in the footer, and the rounds go on trying.)
         if state.migrated == nil, !manual { Task { try? await migrate(to: host) } } else { start() }
     }
 
@@ -588,7 +722,9 @@ final class DeliverSync {
     /// Never "Synced" alone while originals are still only here or on their way: that would say the video is on the NAS.
     func footer(onlyHere: Int, uploading: Int) -> String? {
         guard let host = dataHost else { return nil }
+        if moving { return String(localized: "Moving the review data to \(host.name)…") }
         if let problem { return String(localized: "Can’t sync: \(problem)") }
+        if state.migrated == nil { return String(localized: "Not everything is on \(host.name) yet") }
         if waiting > 0 || state.lastSync == nil { return String(localized: "Offline · \(waiting) changes waiting") }
         if uploading > 0 { return String(localized: "Synced · \(uploading) uploading") }
         if onlyHere > 0 { return String(localized: "Synced · \(onlyHere) only on this Mac") }

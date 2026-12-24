@@ -111,6 +111,12 @@ final class ReviewPublish {
     @ObservationIgnored private var seqs: [String: Int] = [:]
     /// The owner's own comment changes still to append on hosts, per data folder.
     @ObservationIgnored private var outbox: [String: [[String: Any]]] = [:]
+    private var outboxFile: URL { store.root.appendingPathComponent("published-outbox.json") }
+    /// On disk at each change, so what was written just before Pluck quits still goes.
+    private func saveOutbox() {
+        try? FileManager.default.createDirectory(at: store.root, withIntermediateDirectories: true)
+        try? JSONSerialization.data(withJSONObject: outbox.filter { !$0.value.isEmpty }).write(to: outboxFile, options: .atomic)
+    }
     /// Per link, a host's uploads not fetched yet (it was away, needs a newer Pluck, or there was no room here), kept in
     /// the support folder: tried again at the next pull, one with a lasting problem once an hour ("retryAfter").
     private func waitingFile(_ host: Deliver.Host) -> URL {
@@ -138,6 +144,7 @@ final class ReviewPublish {
         shareVolumes.setServers(hosts)
         publications = (try? Data(contentsOf: publishedFile)).flatMap { try? Deliver.decoder.decode([Deliver.Publication].self, from: $0) } ?? []
         seqs = (try? Data(contentsOf: seqsFile)).flatMap { try? JSONDecoder().decode([String: Int].self, from: $0) } ?? [:]
+        outbox = (try? Data(contentsOf: outboxFile)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: [[String: Any]]] } ?? [:]
         store.listeners.append { [weak self] in self?.heard($0) }
         for project in Set(publications.map(\.scope.project)) {
             sentLinks[project] = linkState(project)
@@ -175,9 +182,12 @@ final class ReviewPublish {
 
     /// A version's files changed without a new version (a transcript made later): the hosts it's on get them again.
     /// The data NAS gets them through sync (the version's change).
-    func resend(_ asset: UUID) {
-        for publication in publications(asset: asset) where publication.removing != true && !Self.isDataHost(publication.host) {
-            guard let host = host(publication.host) else { continue }
+    func resend(_ asset: UUID) { resend([asset]) }
+
+    func resend(_ assets: Set<UUID>) {
+        var sent: Set<String> = []
+        for publication in assets.flatMap(publications(asset:)) where publication.removing != true && !Self.isDataHost(publication.host) {
+            guard let host = host(publication.host), sent.insert("\(host.id) \(publication.scope)").inserted else { continue }
             Task { await publish(publication.scope, to: host) }
         }
     }
@@ -462,6 +472,8 @@ final class ReviewPublish {
             var isFolder: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder) else { return }
             if !isFolder.boolValue { return files.append((path, url)) }
+            // A link's burned-in copies only once they're whole (they're sent again when done).
+            if url.lastPathComponent.hasPrefix("wm-"), !DeliverCopies.isMarked(url) { return }
             for item in (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? [] {
                 walk(item, as: path + "/" + item.lastPathComponent)
             }
@@ -512,6 +524,7 @@ final class ReviewPublish {
             // `wf`: this Pluck knows custom statuses and fields, so a host takes its status and `cf:*` as they are
             // (from an older Pluck it keeps the stored ones).
             wire["wf"] = 1
+            if let removed = asset.removedVersions { wire["removedVersions"] = removed.map(\.uuidString) }   // (only to join versions, never to a browser)
             wire["group"] = asset.group.map { $0 as Any } ?? NSNull()   // (null clears it on the host; an older Mac's edit keeps it)
             return wire.merging(Self.stamp(asset)) { $1 }
         }
@@ -617,8 +630,11 @@ final class ReviewPublish {
         if let order = project.order { meta["order"] = order }
         if let cover = project.cover { meta["cover"] = cover.uuidString }
         if project.hidden == true { meta["hidden"] = true }
-        if project.uhd == true { meta["uhd"] = true }   // (a NAS that makes the copies makes 4K too; older hosts ignore it)
-        if let language = project.spokenLanguage { meta["spokenLanguage"] = language }
+        // (A NAS that makes the copies makes 4K too; older hosts ignore it.) Said when they're off as well: left out means
+        // an older Pluck that doesn't know the switch (DeliverSync.project).
+        meta["uhd"] = project.uhd == true
+        meta["transcripts"] = project.transcripts == true
+        meta["spokenLanguage"] = project.spokenLanguage.map { $0 as Any } ?? NSNull()
         return meta.merging(stamp(project)) { $1 }
     }
 
@@ -686,9 +702,19 @@ final class ReviewPublish {
 
     /// A host's entries into the store: comments upserted by id (no duplicates), deletions, approvals.
     @discardableResult
-    func merge(_ entries: [[String: Any]], project: UUID) -> (added: Int, changed: Int) {
+    func merge(_ entries: [[String: Any]], project: UUID, unsent: [[String: Any]] = []) -> (added: Int, changed: Int) {
         merging = true
         defer { merging = false }
+        // The log's order decides an asset's status: an approval or a status set by hand, whichever came last. One set
+        // here that the host hasn't heard yet (`unsent`) comes after all of them.
+        var lastStatus: [String: String] = [:], waiting: Set<String> = []
+        func key(_ field: [String: Any]) -> String { "\(field["asset"] as? String ?? "") \(field["field"] as? String ?? "status")" }
+        for entry in unsent { if let field = (entry["field"] ?? entry["approval"]) as? [String: Any] { waiting.insert(key(field)) } }
+        for entry in entries {
+            guard let field = (entry["field"] ?? entry["approval"]) as? [String: Any], (field["field"] as? String ?? "status") == "status" else { continue }
+            lastStatus[key(field)] = field["id"] as? String
+        }
+        func counts(_ field: [String: Any]) -> Bool { lastStatus[key(field)] == field["id"] as? String && !waiting.contains(key(field)) }
         var added = 0, changed = 0
         // A comment's last entry is what it is now; one deleted later isn't added again.
         var latest: [UUID: Deliver.Comment] = [:], order: [UUID] = [], gone: Set<UUID> = []
@@ -723,21 +749,27 @@ final class ReviewPublish {
             if let found = store.comment(id), store.find(found.asset)?.project == project { _ = try? store.deleteComment(id) }
         }
         // Link activity and uploads on the host (§12.10): kept here once by id.
+        store.logOnce(entries.compactMap { entry in
+            guard let value = entry["activity"], let body = try? JSONSerialization.data(withJSONObject: value),
+                  let activity = try? Deliver.decoder.decode(Deliver.Activity.self, from: body), store.link(activity.link)?.project == project else { return nil }
+            return activity
+        })
         for entry in entries {
-            if let value = entry["activity"], let body = try? JSONSerialization.data(withJSONObject: value),
-               let activity = try? Deliver.decoder.decode(Deliver.Activity.self, from: body), store.link(activity.link)?.project == project {
-                store.logOnce(activity)
-            }
             // A field a client set on the host (rating, keywords…; approvals come as approvals).
             if let field = entry["field"] as? [String: Any], let asset = (field["asset"] as? String).flatMap(UUID.init(uuidString:)),
-               store.find(asset)?.project == project, let name = field["field"] as? String, name != "status" {
-                try? store.setField(name, field["value"], of: asset, by: field["by"] as? String ?? "")
+               let found = store.find(asset), found.project == project, let name = field["field"] as? String {
+                let by = field["by"] as? String ?? ""
+                if name == "status" {
+                    if let value = field["value"] as? String, value != found.asset.status.rawValue, counts(field) { store.setStatus(.init(rawValue: value), of: asset, by: by) }
+                } else if !waiting.contains(key(field)) {
+                    try? store.setField(name, field["value"], of: asset, by: by)
+                }
             }
         }
         for entry in entries {
             guard let value = entry["approval"], let body = try? JSONSerialization.data(withJSONObject: value),
                   let approval = try? Deliver.decoder.decode(Deliver.Approval.self, from: body), store.find(approval.asset)?.project == project,
-                  store.record(approval) else { continue }
+                  store.record(approval, status: counts(value as? [String: Any] ?? [:])) else { continue }
             store.addInbox(.init(id: approval.id, project: project, asset: approval.asset, version: approval.version, kind: "approval",
                                  summary: approval.decision == .approve ? "approved" : "needsChanges", author: approval.author))
         }
@@ -753,6 +785,8 @@ final class ReviewPublish {
         case .commentDeleted(let comment):
             entry = ["deleted": ["id": comment.id.uuidString, "asset": comment.asset.uuidString, "version": comment.version.uuidString]]
             asset = comment.asset
+        case .status(let id, _, let author): entry = store.fieldEntry("status", of: id, by: author); asset = id
+        case .field(let id, let field, let author): entry = store.fieldEntry(field, of: id, by: author); asset = id
         case .assetChanged(let asset):
             newVersions(asset)
             return
@@ -765,10 +799,12 @@ final class ReviewPublish {
                 await self?.sendLinks()
             }
             return
-        default: return
         }
         guard let entry, let project = store.find(asset)?.project else { return }
-        for publication in publications(asset: asset) { outbox[Self.dataName(host: publication.host, project: project), default: []].append(entry) }
+        // (The data host hears it through sync.)
+        let names = Set(publications(asset: asset).filter { !Self.isDataHost($0.host) }.map { Self.dataName(host: $0.host, project: project) })
+        for name in names { outbox[name, default: []].append(entry) }
+        if !names.isEmpty { saveOutbox() }
     }
 
     // MARK: - Live links on a host (clients are never served from this Mac while a NAS or always-on Mac exists)
@@ -874,7 +910,7 @@ final class ReviewPublish {
                     }
                     if first {
                         let entries = self.entries(project: project, only: only)
-                        if !entries.isEmpty { _ = try await session.ask(Self.append(entries)) }
+                        for batch in DeliverSync.batches(entries) { _ = try await session.ask(Self.append(batch)) }
                     }
                 }
                 hostState[publication.id] = plan(scope, host: host).referenced.isEmpty ? (nil, true) : (0, false)
@@ -948,7 +984,7 @@ final class ReviewPublish {
                 case .nas:
                     var pulled: [String: Any] = [:], status: [String: Any] = [:]
                     try await ReviewHostClient.session(host) { session in
-                        if !outgoing.isEmpty { _ = try await session.ask(Self.append(outgoing)) }
+                        for batch in DeliverSync.batches(outgoing) { _ = try await session.ask(Self.append(batch)) }
                         pulled = try await Self.pages(since) { try await session.ask(["op": "pull", "since": $0]) }
                         status = try await session.ask(["op": "status"])
                         _ = try? await session.ask(["op": "local-time", "offset": TimeZone.current.secondsFromGMT()]) // the delivery folder's day
@@ -961,7 +997,8 @@ final class ReviewPublish {
                     for item in publications where item.host == host.id && item.scope.project == project { hostState[item.id] = (share, share == nil) }
                 }
                 outbox[name] = Array((outbox[name] ?? []).dropFirst(outgoing.count))
-                merge(answer["entries"] as? [[String: Any]] ?? [], project: project)
+                if !outgoing.isEmpty { saveOutbox() }
+                merge(answer["entries"] as? [[String: Any]] ?? [], project: project, unsent: outbox[name] ?? [])
                 if keepUploads(answer["entries"] as? [[String: Any]] ?? [], project: project, host: host), let seq = answer["seq"] as? Int { seqs[name] = seq }
                 // (Apart from this: a big upload never holds up the comments.)
                 if !waitingUploads(project, host).isEmpty { Task { await fetchUploads(project: project, host: host) } }
@@ -1119,11 +1156,12 @@ final class ReviewPublish {
     /// A data host's clients' uploads (§13.25; it holds the review data, so nothing comes to this Mac): each becomes an asset
     /// with the upload's own id (every Mac of the team makes the same one) whose original stays on the NAS, which makes its
     /// copies: a file in its quarantine as ".uploads/<link>/<file>", one from an outage where the server put it.
-    func referenceUploads(_ entries: [[String: Any]], host: Deliver.Host) {
+    /// `removed`: assets another Mac took out since (one that was closed reads the upload's line only now).
+    func referenceUploads(_ entries: [[String: Any]], host: Deliver.Host, removed: Set<UUID> = []) {
         RemoteAskFiles.shared.arrived(entries, host: host)
         for entry in entries {
             guard let upload = entry["upload"] as? [String: Any], upload["for"] as? String == "asset", upload["into"] == nil,
-                  let id = (upload["id"] as? String).flatMap(UUID.init(uuidString:)), let raw = upload["path"] as? String,
+                  let id = (upload["id"] as? String).flatMap(UUID.init(uuidString:)), !removed.contains(id), let raw = upload["path"] as? String,
                   !raw.split(separator: "/").contains(".."), raw.hasPrefix("uploads/") || upload["root"] as? Bool == true,
                   let link = (upload["link"] as? String).flatMap(UUID.init(uuidString:)).flatMap({ store.link($0) }) else { continue }
             let name = DeliverServer.safeName(upload["name"] as? String ?? "")

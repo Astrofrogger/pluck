@@ -126,7 +126,9 @@ struct SubtitleSheet: View {
     private func loadLanguages() async {
         let supported = await OnDeviceSpeech.languages()
         languages = supported
-        let guess = LocalAI.guessLanguage(title: item.title, metadata: item.spokenLanguage)
+        // The transcript's language if there is one, else a guess from the title.
+        let saved = item.transcriptID.flatMap(TranscriptStore.load) ?? item.existingFile.flatMap { TranscriptStore.find(forFile: $0.path) }
+        let guess = saved.map { Locale(identifier: $0.language) } ?? LocalAI.guessLanguage(title: item.title, metadata: item.spokenLanguage)
         // Same language and region if possible, else the same language anywhere.
         language = supported.first { $0.identifier == guess.identifier }
             ?? supported.first { $0.language.languageCode == guess.language.languageCode && $0.region == Locale.current.region }
@@ -139,7 +141,7 @@ struct SubtitleSheet: View {
         // Keep remembered choices this Mac can still translate into.
         translateTo = translateTo.compactMap { chosen in translationTargets.first { $0.minimalIdentifier == chosen.minimalIdentifier } }
         // A translation goes into the picture by default, as before.
-        burnInLanguage = targets.first?.minimalIdentifier ?? ""
+        burnInLanguage = self.targets.first?.minimalIdentifier ?? ""
     }
 
     private func start() {

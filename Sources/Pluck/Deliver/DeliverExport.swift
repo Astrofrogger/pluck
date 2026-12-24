@@ -55,6 +55,18 @@ enum DeliverExport {
         }
     }
 
+    /// What leaves Pluck: the team's own comments and replies only when asked for.
+    static func exported(_ comments: [Deliver.Comment], includeInternal: Bool) -> [Deliver.Comment] {
+        guard !includeInternal else { return comments }
+        return comments.filter { !$0.isInternal }.map { comment in
+            var comment = comment
+            comment.replies.removeAll(where: \.isInternal)
+            return comment
+        }
+    }
+
+    private static func mark(_ isInternal: Bool) -> String { isInternal ? "  (internal)" : "" }
+
     // MARK: - Text formats
 
     /// A client's text can start with = + - @ (a spreadsheet formula): a leading ' keeps it text.
@@ -67,7 +79,7 @@ enum DeliverExport {
         let head = ["#", "Timecode", "End", "Frame", "Page", "Author", "Comment", "Replies", "Completed", "Internal", "Tags", "Created"]
         let rows = comments.enumerated().map { n, c -> String in
             [String(n + 1), c.frame.map(clip.timecode) ?? "", c.endFrame.map(clip.timecode) ?? "", c.frame.map(String.init) ?? "", c.page.map(String.init) ?? "",
-             c.author, c.text, c.replies.map { "\($0.author): \($0.text)" }.joined(separator: "\n"), c.completed ? "yes" : "no", c.isInternal ? "yes" : "no",
+             c.author, c.text, c.replies.map { "\($0.author)\(mark($0.isInternal)): \($0.text)" }.joined(separator: "\n"), c.completed ? "yes" : "no", c.isInternal ? "yes" : "no",
              c.tags.map { "#" + $0 }.joined(separator: " "), DeliverServer.date(c.created)].map(csvField).joined(separator: ",")
         }
         return ([head.joined(separator: ",")] + rows).joined(separator: "\r\n") + "\r\n"
@@ -76,9 +88,9 @@ enum DeliverExport {
     static func text(_ comments: [Deliver.Comment], clip: Clip) -> String {
         var lines = ["\(clip.name) v\(clip.version)", ""]
         for (n, c) in comments.enumerated() {
-            lines.append("\(n + 1). \(clip.place(c))  \(c.author)\(c.completed ? "  ✓" : "")\(c.isInternal ? "  (internal)" : "")")
+            lines.append("\(n + 1). \(clip.place(c))  \(c.author)\(c.completed ? "  ✓" : "")\(mark(c.isInternal))")
             lines.append(c.text)
-            for reply in c.replies { lines.append("   ↳ \(reply.author): \(reply.text)") }
+            for reply in c.replies { lines.append("   ↳ \(reply.author)\(mark(reply.isInternal)): \(reply.text)") }
             lines.append("")
         }
         return lines.joined(separator: "\n")
@@ -199,17 +211,19 @@ enum DeliverExport {
     }
 
     /// The picture a comment is on: a frame of the original (or the copy's picture or page), with its drawing on top.
-    static func still(for comment: Deliver.Comment, asset: Deliver.Asset, version: Deliver.Version, store: DeliverStore) async -> CGImage? {
+    /// `copy`: the server's review copy, for footage this Mac hasn't got.
+    static func still(for comment: Deliver.Comment, asset: Deliver.Asset, version: Deliver.Version, store: DeliverStore, copy: DeliverPlayback.HostCopy? = nil) async -> CGImage? {
         let copies = store.copies(version.id)
+        let name = switch asset.kind { case .image: "image.jpg"; case .document: "pages/\(comment.page ?? 1).jpg"; default: "poster.jpg" }
+        await DeliverPictures.fetch(name, asset.id, version, store: store)
         var base: CGImage?
         switch asset.kind {
         case .image: base = await image(copies.appendingPathComponent("image.jpg"), seconds: 0, maxSide: 1280)
         case .document: base = await image(copies.appendingPathComponent("pages/\(comment.page ?? 1).jpg"), seconds: 0, maxSide: 1280)
         case .video:
-            if let original = store.original(version) {
-                let seconds = (Double(comment.frame ?? 0) + 0.5) * Double(version.probe?.fpsDen ?? 1) / Double(version.probe?.fpsNum ?? 25)
-                base = await image(original, seconds: seconds, maxSide: 1280)
-            }
+            let seconds = (Double(comment.frame ?? 0) + 0.5) * Double(version.probe?.fpsDen ?? 1) / Double(version.probe?.fpsNum ?? 25)
+            if let original = store.reachable(version) { base = await image(original, seconds: seconds, maxSide: 1280) }
+            if base == nil, let copy { base = await DeliverPlayback.frame(copy, seconds: seconds, maxSide: 1280) }
             if base == nil { base = await image(copies.appendingPathComponent("poster.jpg"), seconds: 0, maxSide: 1280) }
         default: return nil
         }
@@ -261,7 +275,10 @@ enum DeliverExport {
     static func pdf(_ comments: [Deliver.Comment], asset: Deliver.Asset, version: Deliver.Version, store: DeliverStore, into url: URL) async -> Bool {
         let clip = Clip(name: asset.name, version: version.number, probe: version.probe)
         var stills: [UUID: CGImage] = [:]
-        for comment in comments { stills[comment.id] = await still(for: comment, asset: asset, version: version, store: store) }
+        var copy: DeliverPlayback.HostCopy?
+        if asset.kind == .video, store.reachable(version) == nil, case .copy(let found) = await DeliverPlayback.fromHost(asset.id, version.id, audio: false) { copy = found }
+        defer { copy?.ranges.close() }
+        for comment in comments { stills[comment.id] = await still(for: comment, asset: asset, version: version, store: store, copy: copy) }
         var box = CGRect(x: 0, y: 0, width: 595, height: 842)
         guard let pdf = CGContext(url as CFURL, mediaBox: &box, nil) else { return false }
         let margin: CGFloat = 40, width = box.width - margin * 2
@@ -290,9 +307,9 @@ enum DeliverExport {
                 pdf.draw(image, in: CGRect(x: margin, y: y - height, width: drawWidth, height: height))
                 y -= height + 6
             }
-            text("\(n + 1).  \(clip.place(comment))   \(comment.author)\(comment.completed ? "   ✓" : "")", size: 11, weight: .semibold)
+            text("\(n + 1).  \(clip.place(comment))   \(comment.author)\(comment.completed ? "   ✓" : "")\(mark(comment.isInternal))", size: 11, weight: .semibold)
             text(comment.text, size: 11)
-            for reply in comment.replies { text("↳ \(reply.author): \(reply.text)", size: 10, colour: .darkGray) }
+            for reply in comment.replies { text("↳ \(reply.author)\(mark(reply.isInternal)): \(reply.text)", size: 10, colour: .darkGray) }
             y -= 14
         }
         pdf.endPDFPage()
@@ -309,9 +326,16 @@ enum DeliverExport {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let clip = Clip(name: asset.name, version: version.number, probe: version.probe)
         if let text = string(format, comments, clip: clip) {
-            try? text.write(to: url, atomically: true, encoding: .utf8)
+            do { try text.write(to: url, atomically: true, encoding: .utf8) } catch { failed(error.localizedDescription) }
         } else {
-            Task { _ = await pdf(comments, asset: asset, version: version, store: .shared, into: url) }
+            Task { if await !pdf(comments, asset: asset, version: version, store: .shared, into: url) { failed(url.lastPathComponent) } }
         }
+    }
+
+    private static func failed(_ why: String) {
+        let alert = NSAlert()
+        alert.messageText = String(localized: "The comments couldn’t be exported")
+        alert.informativeText = why
+        alert.runModal()
     }
 }

@@ -333,7 +333,8 @@ final class RawHelperSource: RawSource, @unchecked Sendable {
             let pixel = eight ? 4 : 8
             guard width > 0, height > 0, width <= mappedSize / pixel / height else { throw RawProblem(text: String(localized: "The frame couldn’t be decoded.")) }
             let data = Data(bytes: mapped, count: width * height * pixel)
-            let space = settings.look == .video ? CGColorSpace(name: CGColorSpace.itur_709)! : CGColorSpace(name: CGColorSpace.sRGB)!
+            // Every look tagged Rec.709, also a log one: exports and scopes are in Rec.709, so its numbers stay as they are.
+            let space = CGColorSpace(name: CGColorSpace.itur_709)!
             let layout = eight ? CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
                 : CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
             guard let provider = CGDataProvider(data: data as CFData),
@@ -459,6 +460,7 @@ final class DNGSequenceSource: RawSource, @unchecked Sendable {
 /// ProRes RAW, which macOS decodes itself: the frames from AVFoundation, with exposure on top.
 final class ProResRawSource: RawSource, @unchecked Sendable {
     let info: RawClipInfo
+    private let url: URL
     private let generator: AVAssetImageGenerator
     private let context = CIContext()
 
@@ -472,6 +474,7 @@ final class ProResRawSource: RawSource, @unchecked Sendable {
     }
 
     init(url: URL) throws {
+        self.url = url
         let asset = AVURLAsset(url: url)
         guard let track = asset.tracks(withMediaType: .video).first else { throw RawProblem(text: String(localized: "This movie has no picture.")) }
         generator = AVAssetImageGenerator(asset: asset)
@@ -484,8 +487,13 @@ final class ProResRawSource: RawSource, @unchecked Sendable {
                                frames: max(RawHelperSource.whole((asset.duration.seconds * fps).rounded()) ?? 1, 1))
         info.exposure = 0
         info.exposureRange = -5...5
+        info.timecode = MovieSource.startTimecode(asset)
+        info.audioChannels = MovieSource.channels(asset)
         self.info = info
     }
+
+    /// The sound: the movie itself plays as audio.
+    func audio() throws -> URL? { info.audioChannels > 0 ? url : nil }
 
     func frame(_ index: Int, scale: Int, settings: RawSettings) throws -> CGImage {
         generator.maximumSize = CGSize(width: info.width / max(scale, 1), height: info.height / max(scale, 1))
@@ -783,7 +791,10 @@ final class RawPlayer {
             // (Dropped when another clip was opened, or B was grabbed or cleared, meanwhile.)
             guard mine == stillGeneration, url == clip else { return }
             loadingStill = false
-            guard let (picture, frame) = made else { return }
+            guard let (picture, frame) = made else {
+                problem = String(localized: "“\(name)” couldn’t be read to compare with.")
+                return
+            }
             stillB = picture
             stillBName = name + " " + Self.timecode(frame, rate: rate)
             compare = .split
@@ -862,15 +873,12 @@ final class RawPlayer {
         Self.latest = self
         stop()
         leaveClip()
-        source?.close()
-        source = nil
+        letGo()
         audioPlayer?.stop()
         audioPlayer = nil
         hasAudio = false
         inPoint = nil
         outPoint = nil
-        for helper in helpers { helper.close() }
-        helpers = []
         info = nil
         currentImage = nil
         problem = nil
@@ -944,11 +952,19 @@ final class RawPlayer {
         endPlayback()
         audioPlayer?.stop()
         audioPlayer = nil
-        source?.close()
-        source = nil
-        for helper in helpers { helper.close() }
-        helpers = []
+        letGo()
         hasAudio = false
+    }
+
+    /// The clip's decoders closed off the main thread: closing waits for a frame still being read (seconds on a slow drive).
+    private func letGo() {
+        Self.close([source].compactMap { $0 } + helpers)
+        source = nil
+        helpers = []
+    }
+
+    nonisolated static func close(_ sources: [RawSource]) {
+        Task.detached { for source in sources { source.close() } }
     }
 
     /// The other decoders start now, so playing (and the quick first picture of a frame) doesn't
@@ -981,15 +997,27 @@ final class RawPlayer {
     func markIn() {
         inPoint = index
         if let outPoint, outPoint < index { self.outPoint = nil }
+        if isPlaying { restartPlayback() }
     }
 
     func markOut() {
         outPoint = index
         if let inPoint, inPoint > index { self.inPoint = nil }
+        if isPlaying { restartPlayback() }
     }
 
-    func clearIn() { inPoint = nil }
-    func clearOut() { outPoint = nil }
+    func clearIn() {
+        inPoint = nil
+        if isPlaying { restartPlayback() }
+    }
+
+    func clearOut() {
+        outPoint = nil
+        if isPlaying { restartPlayback() }
+    }
+
+    /// Something asked of the clip went wrong: said over the picture until the next frame shows.
+    func report(_ text: String) { problem = text }
 
     // MARK: Timecode
 
@@ -1026,7 +1054,9 @@ final class RawPlayer {
                 let start = (timecodeMode == .timeOfDay ? info?.absoluteTimecode : nil) ?? info?.timecode
                 // A short one ("5:12") is within the clip; a full one is the clip's own.
                 let parts = clean.split(whereSeparator: { $0 == ":" || $0 == ";" }).count
-                target = parts == 4 ? total - (start.flatMap { Self.frames(in: $0, rate: timecodeRate) } ?? 0) : total
+                // (On a drop-frame clip "01:00:10:00" means 01:00:10;00.)
+                let typed = start?.contains(";") == true ? Self.frames(in: clean.replacingOccurrences(of: ":", with: ";"), rate: timecodeRate) ?? total : total
+                target = parts == 4 ? typed - (start.flatMap { Self.frames(in: $0, rate: timecodeRate) } ?? 0) : total
             default:
                 target = total
             }
@@ -1252,15 +1282,20 @@ final class RawPlayer {
         exported = nil
         exportProblem = nil
         let settings = settings, range = range
+        // The movie starts at the clip's own timecode, at the in point.
+        let timecode = info?.timecode.flatMap { start in
+            Self.frames(in: start, rate: timecodeRate).map { Self.timecode($0 + range.lowerBound, rate: timecodeRate, dropFrame: start.contains(";")) }
+        }
         let stop = RawExport.Stop()
         exportStop = stop
         Task {
             // Its own decoder, so playing on carries on beside it.
-            let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            let result: Result<Bool, Error> = await Task.detached(priority: .userInitiated) {
                 Result {
                     let source = try RawFormats.open(path)
                     defer { source.close() }
-                    try RawExport.write(source, to: url, codec: codec, scale: scale, settings: settings, frames: range, stop: stop) { value in
+                    return try RawExport.writeWhole(source, clip: path, to: url, codec: codec, scale: scale, settings: settings, frames: range,
+                                                    timecode: timecode, stop: stop) { value in
                         Task { @MainActor in if self.exportProgress != nil { self.exportProgress = value } }
                     }
                 }
@@ -1268,8 +1303,8 @@ final class RawPlayer {
             exportProgress = nil
             exportStop = nil
             switch result {
-            case .success:
-                if FileManager.default.fileExists(atPath: url.path) {
+            case .success(let written):
+                if written {
                     exported = url
                     _ = AppDelegate.shared?.manager.addLocalFiles([url])
                     AppDelegate.shared?.manager.notify(title: String(localized: "Export done"), body: url.lastPathComponent, files: [url])
@@ -1361,9 +1396,73 @@ enum RawExport {
         var isStopped: Bool { lock.withLock { stopped } }
     }
 
-    /// `bitRate`: H.264's (nil: about 12 bits a pixel).
+    /// The clip as a whole movie: the picture, then its sound, start timecode and reel put with it. False when it was stopped.
+    static func writeWhole(_ source: RawSource, clip: URL, to url: URL, codec: Codec, scale: Int, settings: RawSettings, frames: ClosedRange<Int>,
+                           timecode: String?, stop: Stop, progress: @escaping @Sendable (Double) -> Void) throws -> Bool {
+        guard let ffmpeg = RawTools.ffmpeg else { throw RawProblem(text: Converting.Failure.noFFmpeg.localizedDescription) }
+        let sound = try source.audio()
+        if sound == nil, source.info.audioChannels > 0 { throw RawProblem(text: String(localized: "The clip’s sound couldn’t be read.")) }
+        // (Hidden names beside it, as `write` does.)
+        let hidden = url.deletingLastPathComponent().appendingPathComponent("." + url.deletingPathExtension().lastPathComponent)
+        let picture = hidden.appendingPathExtension("picture.mov"), partial = hidden.appendingPathExtension("sound." + url.pathExtension)
+        defer { for file in [picture, partial] { try? FileManager.default.removeItem(at: file) } }
+        guard try write(source, to: picture, codec: codec, scale: scale, settings: settings, frames: frames, stop: stop, progress: { progress($0 * 0.95) }) else { return false }
+        let start = Double(frames.lowerBound) / source.info.fps, length = Double(frames.count) / source.info.fps
+        // AAC up to stereo in H.264 (more channels as PCM, which keeps every one).
+        let soundCodec = codec == .h264 && source.info.audioChannels <= 2 ? ["aac", "-b:a", "192k"] : ["pcm_s24le"]
+        let made = combine(picture, sound: sound, part: (start, length), soundCodec: soundCodec, timecode: timecode, reel: reel(source.info, clip: clip),
+                           to: partial, ffmpeg: ffmpeg, stop: stop)
+        if stop.isStopped { return false }
+        guard made else { throw RawProblem(text: String(localized: "The export couldn’t be written.")) }
+        try place(partial, at: url)
+        progress(1)
+        return true
+    }
+
+    /// The reel name an editor finds the original by: the camera's, else the file's name.
+    static func reel(_ info: RawClipInfo, clip: URL) -> String {
+        ["reel_name", "reel_id_full", "reel_id"].lazy.compactMap { info.meta[$0] }.first { !$0.isEmpty } ?? clip.deletingPathExtension().lastPathComponent
+    }
+
+    /// Puts a clip's sound (all of it, or a part in seconds), start timecode and reel with a picture-only movie, the
+    /// picture copied as it is. False when ffmpeg couldn't, or it was stopped.
+    static func combine(_ picture: URL, sound: URL?, part: (start: Double, length: Double)? = nil, soundCodec: [String], timecode: String?, reel: String,
+                        to output: URL, ffmpeg: String, stop: Stop? = nil) -> Bool {
+        var arguments = ["-nostdin", "-y", "-loglevel", "error", "-i", picture.path]
+        if let sound {
+            if let part { arguments += ["-ss", String(format: "%.6f", part.start), "-t", String(format: "%.6f", part.length)] }
+            arguments += ["-i", sound.path, "-map", "0:v:0", "-map", "1:a", "-c:a"] + soundCodec
+        }
+        arguments += ["-c:v", "copy"]
+        if let timecode { arguments += ["-timecode", timecode] }
+        arguments += ["-metadata:s:v:0", "reel_name=" + reel, "-f", output.pathExtension.lowercased() == "mp4" ? "mp4" : "mov", output.path]
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: ffmpeg)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return false }
+        while let stop, process.isRunning {
+            if stop.isStopped { process.terminate() }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    }
+
+    /// Gives a finished file its real name, over an older one if there is.
+    private static func place(_ partial: URL, at url: URL) throws {
+        if FileManager.default.fileExists(atPath: url.path) {
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: partial)
+        } else {
+            try FileManager.default.moveItem(at: partial, to: url)
+        }
+    }
+
+    /// The picture alone. `bitRate`: H.264's (nil: about 12 bits a pixel). False when it was stopped.
+    @discardableResult
     static func write(_ source: RawSource, to url: URL, codec: Codec, scale: Int, settings: RawSettings, frames: ClosedRange<Int>,
-                      stop: Stop, progress: @escaping @Sendable (Double) -> Void, bitRate: Int? = nil) throws {
+                      stop: Stop, progress: @escaping @Sendable (Double) -> Void, bitRate: Int? = nil) throws -> Bool {
         // Written under a hidden name beside it and named when it's whole, so a stopped or failed
         // export (or Pluck quitting) never leaves a broken movie under the real name.
         let partial = url.deletingLastPathComponent().appendingPathComponent("." + url.deletingPathExtension().lastPathComponent + ".pluckpart." + url.pathExtension)
@@ -1372,13 +1471,10 @@ enum RawExport {
             guard try writeMovie(source, to: partial, codec: codec, scale: scale, settings: settings, frames: frames, stop: stop, progress: progress,
                                  bitRate: bitRate) else {
                 try? FileManager.default.removeItem(at: partial)
-                return
+                return false
             }
-            if FileManager.default.fileExists(atPath: url.path) {
-                _ = try FileManager.default.replaceItemAt(url, withItemAt: partial)
-            } else {
-                try FileManager.default.moveItem(at: partial, to: url)
-            }
+            try place(partial, at: url)
+            return true
         } catch {
             try? FileManager.default.removeItem(at: partial)
             throw error
@@ -1421,7 +1517,12 @@ enum RawExport {
                 writer.cancelWriting()
                 throw RawProblem(text: String(localized: "Frame \(index) couldn’t be read, so the export stopped there."))
             }
-            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.005) }
+            // (A writer that failed, a full disk, is never ready again.)
+            while !input.isReadyForMoreMediaData {
+                if stop.isStopped { writer.cancelWriting(); return false }
+                guard writer.status == .writing else { throw writer.error ?? RawProblem(text: String(localized: "The export couldn’t be written.")) }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
             guard let pool = adaptor.pixelBufferPool else { throw writer.error ?? RawProblem(text: String(localized: "The export couldn’t be written.")) }
             var buffer: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)

@@ -188,9 +188,15 @@ extension ClipLook {
         picture = picture.transformed(by: transform)
         if look.opacity < 1 {
             let o = CGFloat(max(look.opacity, 0))
-            picture = picture.applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: o, y: 0, z: 0, w: 0),
-                                                                           "inputGVector": CIVector(x: 0, y: o, z: 0, w: 0),
-                                                                           "inputBVector": CIVector(x: 0, y: 0, z: o, w: 0)])
+            // On black: darker, in the video's own numbers (as ffmpeg and DaVinci do, not in light). Over a picture: see-through.
+            let own = onBlack ? picture.matchedFromWorkingSpace(to: ProjectCompositor.video) : nil
+            // (The filter works on colours without their alpha: see-through is the alpha alone.)
+            let c = onBlack ? o : 1
+            let faded = (own ?? picture).applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: c, y: 0, z: 0, w: 0),
+                                                                                      "inputGVector": CIVector(x: 0, y: c, z: 0, w: 0),
+                                                                                      "inputBVector": CIVector(x: 0, y: 0, z: c, w: 0),
+                                                                                      "inputAVector": CIVector(x: 0, y: 0, z: 0, w: onBlack ? 1 : o)])
+            picture = own == nil ? faded : faded.matchedToWorkingSpace(from: ProjectCompositor.video) ?? faded
         }
         let frame = CGRect(origin: .zero, size: size)
         var placed = (onBlack ? picture.composited(over: CIImage(color: .black).cropped(to: frame)) : picture).cropped(to: frame)
@@ -207,8 +213,10 @@ extension ClipLook {
 
     /// The file's own frames for a clip: trimmed, at its speed (or one held), steadied, its camera's
     /// log made normal (or HDR tone-mapped): the picture before its look is applied.
-    static func ffmpegSourceSteps(start: Double, end: Double, look: ClipLook, steadied: Bool = false, hold: Double? = nil, path: String?) -> [String] {
-        func number(_ value: Double) -> String { String(format: "%.4f", value) }
+    /// `clear`: keeps what's see-through in the file.
+    static func ffmpegSourceSteps(start: Double, end: Double, look: ClipLook, steadied: Bool = false, hold: Double? = nil, clear: Bool = false,
+                                  path: String?) -> [String] {
+        func number(_ value: Double) -> String { String(format: "%.6f", value) }
         var steps = ["trim=start=\(number(start)):end=\(number(end))",
                      look.speed != 1 && hold == nil ? "setpts=(PTS-STARTPTS)/\(number(look.speed))" : "setpts=PTS-STARTPTS"]
         // The one frame plus the padding would be a frame too long: cut to the hold exactly.
@@ -217,28 +225,34 @@ extension ClipLook {
         if look.stabilize, !steadied { steps.append("deshake") }
         // A camera's log to a normal picture, from 16-bit (log in 8 bits bands).
         if let path, let camera = CameraLog.resolve(look.color.camera, path: path), let cube = camera.cubeFile() {
-            steps.append("format=rgb48le,lut3d=file='\(cube.path.replacingOccurrences(of: "'", with: "\\'"))'")
+            steps.append("format=\(clear ? "rgba64le" : "rgb48le"),lut3d=file='\(cube.path.replacingOccurrences(of: "'", with: "\\'"))'")
         } else if let path, let toneMap = EditorRenderSettings.toneMap(path) {
             steps.append(toneMap)
         }
         return steps
     }
 
+    /// How much earlier than asked a file is read, in seconds: its frames' times are rounded (to a millisecond in some), and a
+    /// frame a hair before its cut would be left out.
+    static let early = 0.002
+
     /// The same for ffmpeg: a filter chain from an input's picture to `[v<k>]` (trimmed to the
     /// clip, at its speed), fitted to width × height.
     /// `hold`: one frame (at `start`) kept for this long (a held frame). `clear`: on nothing rather
     /// than black, keeping what's around the picture see-through (laid over another).
+    /// `frames`: exactly this many, each the one on screen at its moment (the last one again if the file runs out).
     /// `pixelFormat`: the export's (`EditorRenderSettings.pixelFormat`); one with alpha (ProRes
     /// 4444) is on nothing too. An HDR file is tone-mapped to SDR Rec.709 first.
-    static func ffmpegChain(input: String, start: Double, end: Double, length: Double, look: ClipLook?, k: Int,
+    static func ffmpegChain(input: String, start: Double, end: Double, length: Double, frames exactly: Int? = nil, look: ClipLook?, k: Int,
                             width: Int, height: Int, rate: String, steadied: Bool = false, finish: [String] = [],
                             hold: Double? = nil, clear: Bool = false, path: String? = nil, pixelFormat: String = "yuv420p") -> [String] {
-        func number(_ value: Double) -> String { String(format: "%.4f", value) }
+        func number(_ value: Double) -> String { String(format: "%.6f", value) }
         let look = look ?? ClipLook()
-        var steps = ffmpegSourceSteps(start: start, end: end, look: look, steadied: steadied, hold: hold, path: path)
-        // 10-bit exports (ProRes) stay deeper than 8 bits through the colour steps.
-        let deep = pixelFormat != "yuv420p", rgb = deep ? "rgb48le" : "rgb24"
         let seeThrough = clear || pixelFormat.hasPrefix("yuva")
+        var steps = ffmpegSourceSteps(start: exactly == nil ? start : max(start - early, 0), end: end, look: look, steadied: steadied, hold: hold,
+                                      clear: seeThrough, path: path)
+        // 10-bit exports (ProRes) stay deeper than 8 bits through the colour steps.
+        let deep = pixelFormat != "yuv420p", rgb = seeThrough ? (deep ? "rgba64le" : "rgba") : deep ? "rgb48le" : "rgb24"
         let clearFormat = pixelFormat.hasPrefix("yuva") ? pixelFormat : "yuva" + pixelFormat.dropFirst(3)
         if !look.color.isDefault, let cube = look.color.cubeFile() {
             steps.append("format=\(rgb),lut3d=file='\(cube.path.replacingOccurrences(of: "'", with: "\\'"))'")
@@ -249,11 +263,14 @@ extension ClipLook {
         case .stretch: steps.append("scale=\(width):\(height)")
         }
         steps.append("setsar=1")
+        // What a crop or a turn leaves is see-through too, not black.
+        if seeThrough, look.hasCrop || look.rotation != 0 { steps.append("format=\(rgb)") }
+        let around = seeThrough ? "black@0" : "black"
         if look.hasCrop {
             // Cut, then put back where it was on black: cropping doesn't move the picture.
             let keepW = max(1 - look.cropLeft - look.cropRight, 0.01), keepH = max(1 - look.cropTop - look.cropBottom, 0.01)
             steps.append("crop=floor(iw*\(number(keepW))/2)*2:floor(ih*\(number(keepH))/2)*2:iw*\(number(look.cropLeft)):ih*\(number(look.cropTop))")
-            steps.append("pad=ceil(iw/\(number(keepW))/2)*2:ceil(ih/\(number(keepH))/2)*2:iw/\(number(keepW))*\(number(look.cropLeft)):ih/\(number(keepH))*\(number(look.cropTop)):black")
+            steps.append("pad=ceil(iw/\(number(keepW))/2)*2:ceil(ih/\(number(keepH))/2)*2:iw/\(number(keepW))*\(number(look.cropLeft)):ih/\(number(keepH))*\(number(look.cropTop)):\(around)")
         }
         if look.flipH { steps.append("hflip") }
         if look.flipV { steps.append("vflip") }
@@ -261,14 +278,14 @@ extension ClipLook {
         if look.rotation != 0 {
             // ffmpeg turns clockwise; the look anticlockwise.
             let angle = -look.rotation * .pi / 180
-            steps.append("rotate=\(number(angle)):ow='ceil(rotw(\(number(angle)))/2)*2':oh='ceil(roth(\(number(angle)))/2)*2':c=black")
+            steps.append("rotate=\(number(angle)):ow='ceil(rotw(\(number(angle)))/2)*2':oh='ceil(roth(\(number(angle)))/2)*2':c=\(around)")
         }
         if look.opacity < 1 {
             let o = number(max(look.opacity, 0))
-            steps.append("format=\(rgb),colorchannelmixer=rr=\(o):gg=\(o):bb=\(o)")
+            steps.append("format=\(rgb),colorchannelmixer=" + (clear ? "aa=\(o)" : "rr=\(o):gg=\(o):bb=\(o)"))
         }
         let dx = number(look.x * Double(width)), dy = number(-look.y * Double(height))
-        var after = "fps=\(rate)"
+        var after = "fps=\(rate)" + (exactly.map { ",trim=end_frame=\($0)" } ?? "")
         if let from = look.zoomFrom?.fitted(), let to = look.zoomTo?.fitted() {
             // Dynamic zoom over the composed frame: zoompan makes one frame per frame it gets.
             let fraction = rate.split(separator: "/").compactMap { Double($0) }
@@ -285,11 +302,25 @@ extension ClipLook {
             let size = lerp(from.size, to.size), cx = lerp(from.x, to.x), cy = lerp(from.y, to.y)
             after += ",zoompan=z='1/\(size)':x='\(cx)*iw-iw/zoom/2':y='\(cy)*ih-ih/zoom/2':d=1:s=\(width)x\(height):fps=\(rate)"
         }
-        if seeThrough { steps.append("format=\(clearFormat)") }
+        // Without colour tags where clips meet: ffmpeg turns a tagged one's colours into an untagged one's, or back (the export is tagged at the end).
+        let untagged = "setparams=color_primaries=unknown:color_trc=unknown:colorspace=unknown"
+        if seeThrough {
+            // Placed by padding and cropping: ffmpeg's `overlay` gets half see-through colours on nothing wrong in 10 bits.
+            // The frame on screen at each moment (`round=up`), the last one again if the file runs out.
+            // shortcut: a clip that starts past its file's end gives no frames here, needs a clear background when ProRes 4444 is used for that.
+            let sideX = Int(abs(look.x * Double(width)).rounded(.up)), sideY = Int(abs(look.y * Double(height)).rounded(.up))
+            if exactly != nil { steps.append("settb=1/120000,setpts=PTS-\(Int(early * 120_000))") }
+            steps.append("format=\(rgb),pad='max(iw,\(width))+\(2 * sideX)':'max(ih,\(height))+\(2 * sideY)':'(ow-iw)/2+\(dx)':'(oh-ih)/2+\(dy)':black@0,crop=\(width):\(height)")
+            if exactly != nil { steps.append("tpad=stop=-1:stop_mode=clone") }
+            after = after.replacingOccurrences(of: "fps=\(rate),trim", with: "fps=\(rate):round=up:start_time=0,trim")
+            return [input + (steps + [after] + finish).joined(separator: ",") + ",format=\(clearFormat),\(untagged)[v\(k)]"]
+        }
+        // (A hair early again, in a time base that holds it: `overlay` takes the last frame before each moment.)
+        if exactly != nil { steps.append("settb=1/120000,setpts=PTS-\(Int(early * 120_000))") }
         return [
-            seeThrough ? "color=black@0.0:s=\(width)x\(height):r=\(rate),format=\(clearFormat)[bg\(k)]" : "color=black:s=\(width)x\(height):r=\(rate)[bg\(k)]",
+            "color=black:s=\(width)x\(height):r=\(rate)[bg\(k)]",
             input + steps.joined(separator: ",") + "[fg\(k)]",
-            "[bg\(k)][fg\(k)]overlay=x=(W-w)/2+\(dx):y=(H-h)/2+\(dy):shortest=1\(seeThrough || deep ? ":format=auto" : ""),\(([after] + finish).joined(separator: ",")),format=\(seeThrough ? clearFormat : pixelFormat)[v\(k)]",
+            "[bg\(k)][fg\(k)]overlay=x=(W-w)/2+\(dx):y=(H-h)/2+\(dy)\(exactly == nil ? ":shortest=1" : "")\(deep ? ":format=auto" : ""),\(([after] + finish).joined(separator: ",")),format=\(pixelFormat),\(untagged)[v\(k)]",
         ]
     }
 }
@@ -435,10 +466,8 @@ struct ClipLookEditor: View {
                         .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                     Spacer()
                     Button("Choose…") {
-                        let panel = NSOpenPanel()
-                        panel.allowedContentTypes = [UTType(filenameExtension: "cube")].compactMap { $0 }
-                        guard panel.runModal() == .OK, let url = panel.url, LUTFile.read(url.path) != nil else { return }
-                        change(true) { $0.color.lut = url.path }
+                        guard let path = LUTFile.choose() else { return }
+                        change(true) { $0.color.lut = path }
                     }
                     if look.color.lut != nil {
                         Button { change(true) { $0.color.lut = nil } } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
@@ -540,13 +569,15 @@ struct ClipColor: Codable, Hashable {
 
     static let size = 33
 
-    nonisolated(unsafe) private static var cubes: [ClipColor: Data] = [:]
+    private struct Made: Hashable { var color: ClipColor; var lut: Date? }
+    nonisolated(unsafe) private static var cubes: [Made: Data] = [:]
     private static let lock = NSLock()
 
     /// The table, as RGBA floats (red fastest), in sRGB-encoded values.
     func cube() -> Data {
+        let key = Made(color: self, lut: lut.flatMap(LUTFile.changed))
         Self.lock.lock()
-        if let known = Self.cubes[self] { Self.lock.unlock(); return known }
+        if let known = Self.cubes[key] { Self.lock.unlock(); return known }
         Self.lock.unlock()
         let n = Self.size
         let user = lut.flatMap(LUTFile.read)
@@ -576,7 +607,7 @@ struct ClipColor: Codable, Hashable {
             }
         }
         let data = values.withUnsafeBufferPointer { Data(buffer: $0) }
-        Self.lock.lock(); Self.cubes[self] = data; if Self.cubes.count > 32 { Self.cubes.removeValue(forKey: Self.cubes.keys.first!) }; Self.lock.unlock()
+        Self.lock.lock(); Self.cubes[key] = data; if Self.cubes.count > 32 { Self.cubes.removeValue(forKey: Self.cubes.keys.first!) }; Self.lock.unlock()
         return data
     }
 
@@ -605,12 +636,36 @@ struct LUTFile {
     let values: [Double]   // r fastest, rgb triples
     let domainMin: [Double], domainMax: [Double]
 
-    nonisolated(unsafe) private static var known: [String: LUTFile] = [:]
+    nonisolated(unsafe) private static var known: [String: (changed: Date?, file: LUTFile)] = [:]
+    nonisolated(unsafe) private static var dates: [String: (date: Date?, seen: Date)] = [:]
     private static let lock = NSLock()
 
+    /// When the file was last written (nil: not there). Looked up once a second at most: the viewer asks for every frame.
+    static func changed(_ path: String) -> Date? {
+        if let last = lock.withLock({ dates[path] }), Date.now.timeIntervalSince(last.seen) < 1 { return last.date }
+        let date = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        lock.withLock { dates[path] = (date, .now) }
+        return date
+    }
+
+    /// Asks for a .cube file; says so when it isn't one Pluck can read. Its path.
+    @MainActor static func choose() -> String? {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "cube")].compactMap { $0 }
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        if read(url.path) != nil { return url.path }
+        let alert = NSAlert()
+        alert.messageText = String(localized: "“\(url.lastPathComponent)” isn’t a LUT Pluck can read.")
+        alert.informativeText = String(localized: "Only 3D .cube files.")
+        alert.runModal()
+        return nil
+    }
+
     static func read(_ path: String) -> LUTFile? {
-        lock.lock(); if let found = known[path] { lock.unlock(); return found }; lock.unlock()
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        let changed = changed(path)
+        if let found = lock.withLock({ known[path] }), found.changed == changed { return found.file }
+        // (An older LUT's title or comments can be in another encoding; the numbers read the same.)
+        guard let text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? (try? String(contentsOfFile: path, encoding: .isoLatin1)) else { return nil }
         var size = 0, values: [Double] = [], low = [0.0, 0, 0], high = [1.0, 1, 1]
         for line in text.split(whereSeparator: \.isNewline) {
             let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
@@ -626,7 +681,7 @@ struct LUTFile {
         }
         guard size > 1, values.count == size * size * size * 3, low.count == 3, high.count == 3 else { return nil }
         let file = LUTFile(size: size, values: values, domainMin: low, domainMax: high)
-        lock.lock(); known[path] = file; lock.unlock()
+        lock.withLock { known[path] = (changed, file) }
         return file
     }
 

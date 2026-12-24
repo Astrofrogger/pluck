@@ -209,6 +209,8 @@ extension PhotoSelfTest {
         check("choice: the same NAS folder listed once from three Macs, a local one with its Mac",
               merged.shares.count == 2 && merged.owners["nas1"] == [a, b, d] && merged.shares.contains { $0.name == "Scratch · Office B" },
               "\(merged.shares.map(\.name))")
+        let owners = OfficeGroup.owners(["nas1": [a]], before: ["nas1": [a, b, d], "loc1": [b], "old": [a]], away: [b])
+        check("choice: a share only on an office Mac that's off is still known to be its", owners == ["nas1": [a, b], "loc1": [b]], "\(owners)")
     }
 
     private static func queueChecks() {
@@ -301,6 +303,9 @@ extension PhotoSelfTest {
             check("group wire: the online office Mac is then used", home.active == me)
             let shares = try? await home.shares()
             check("group wire: shares from the office Macs online", shares != nil)
+            if let own = home.shareOwners.first(where: { $0.value == [me] })?.key {
+                check("group wire: a share is only asked of the office Macs that have it", home.route("browse", ["share": own]) == [me])
+            }
         }
 
         // A home Mac removed on another office Mac goes here; leaving takes the group's key away.

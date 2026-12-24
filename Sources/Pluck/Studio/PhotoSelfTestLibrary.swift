@@ -104,6 +104,8 @@ extension PhotoSelfTest {
         catalog.saveNow()
         let after = (try? String(contentsOf: URL(fileURLWithPath: UserDefaults.standard.string(forKey: "PluckScreenshotCatalog") ?? ""), encoding: .utf8)) ?? ""
         check("no smart albums, no key", !after.contains("smartAlbums"), "a catalogue without them saves as before")
+        await bigCatalogTest()
+        pageRules()
     }
 
     // MARK: - Map

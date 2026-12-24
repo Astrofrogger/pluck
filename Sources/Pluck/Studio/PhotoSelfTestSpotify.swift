@@ -24,6 +24,11 @@ extension PhotoSelfTest {
             check("spotify: short link \(link)", Spotify.isShortLink(link) && MusicLinks.isMusicLink(link) && Links.validated(link) != nil)
         }
 
+        // YouTube's "Artist - Title" is the song too, and another song by the artist isn't.
+        let hello = SpotifyTrack(id: "1", title: "Hello", artists: ["Adele"])
+        check("spotify: \"Artist - Title\" matches", Spotify.titlesMatch("Adele - Hello (Official Music Video)", hello) && Spotify.titlesMatch("Hello - Live", hello)
+              && !Spotify.titlesMatch("Adele - Skyfall (Lyrics)", hello))
+
         // What spotify.app.link returns (saved 2026-11-20): a page that sends you on with JavaScript.
         let branch = """
         <html><head><title>Spotify</title></head><body><div class="content">You can also <a class="secondary-action" \

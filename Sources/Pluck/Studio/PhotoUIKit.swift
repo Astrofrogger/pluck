@@ -379,8 +379,8 @@ extension PhotoRecord {
 struct PhotoLooks: View {
     let path: String
     let record: PhotoRecord
-    /// The look chosen; with a Lightroom preset's own settings, which go on top of each photo's edit.
-    let apply: (PhotoRecord, [String: String]?) -> Void
+    /// The look chosen: what it sets, on each photo's own edit (and whether that photo is a RAW).
+    let apply: (@escaping (inout PhotoRecord, Bool) -> Void) -> Void
     let save: () -> Void
     @State private var catalog = PhotoCatalog.shared
     @State private var editing = PhotoEditing.shared
@@ -394,40 +394,45 @@ struct PhotoLooks: View {
         let title: String
         let record: PhotoRecord
         var preset: UUID?
-        var lightroom: [String: String]?
         var film = false
+        let set: (inout PhotoRecord, Bool) -> Void
+    }
+
+    /// A look, shown as what it makes of this photo.
+    private func look(_ id: String, _ title: String, preset: UUID? = nil, film: Bool = false, set: @escaping (inout PhotoRecord, Bool) -> Void) -> Look {
+        var r = record
+        set(&r, PhotoRender.isRaw(path))
+        return Look(id: id, title: title, record: r, preset: preset, film: film, set: set)
     }
 
     private var profiles: [Look] {
         let raw = PhotoRender.isRaw(path)
         return PhotoEngine.Profile.choices(raw: raw, process: record.adjust.process, chosen: record.adjust.profile).map { profile in
-            var r = record
-            r.adjust.profile = profile
-            return Look(id: "profile-" + profile.rawValue, title: profile.name(process: record.adjust.process), record: r)
+            look("profile-" + profile.rawValue, profile.name(process: record.adjust.process)) { r, _ in r.adjust.profile = profile }
         }
     }
 
     private var presets: [Look] {
-        catalog.presets.map { preset in
-            var r = record
+        let known = Set(catalog.presets.flatMap(\.adjust.masks))
+        return catalog.presets.map { preset in
             if let crs = preset.lightroom {
-                // Only what the Lightroom preset sets, on this photo's own edit.
-                r.adjust = LightroomPresets.adjustments(crs, base: record.adjust.current(isRaw: PhotoRender.isRaw(path))).0
-                return Look(id: preset.id.uuidString, title: preset.name, record: r, preset: preset.id, lightroom: crs)
+                // Only what the Lightroom preset sets, on each photo's own edit.
+                return look(preset.id.uuidString, preset.name, preset: preset.id) { r, raw in
+                    r.adjust = LightroomPresets.adjustments(crs, base: r.adjust.current(isRaw: raw)).0
+                }
             }
-            r.adjust = preset.adjust.keepingDecoder(of: record.adjust)
-            r.filmOn = preset.filmOn
-            r.film = preset.film
-            return Look(id: preset.id.uuidString, title: preset.name, record: r, preset: preset.id, film: preset.filmOn)
+            return look(preset.id.uuidString, preset.name, preset: preset.id, film: preset.filmOn) { r, _ in
+                r.adjust = preset.adjust.keepingOwn(of: r.adjust, known: known)
+                r.filmOn = preset.filmOn
+                r.film = preset.film
+            }
         }
     }
 
     /// The film stocks (from the tables in Pluck), each with the photo's own settings.
     private var films: [Look] {
         engine.films.map { film in
-            var r = record
-            r.useFilm(film.id, engine: engine)
-            return Look(id: "film-" + film.id, title: film.name, record: r, film: true)
+            look("film-" + film.id, film.name, film: true) { r, _ in r.useFilm(film.id, engine: engine) }
         }
     }
 
@@ -463,7 +468,7 @@ struct PhotoLooks: View {
 
     private func tile(_ look: Look) -> some View {
         let current = look.record.adjust == record.adjust && look.record.filmOn == record.filmOn && look.record.film == record.film
-        return Button { apply(look.record, look.lightroom) } label: {
+        return Button { apply(look.set) } label: {
             VStack(spacing: 4) {
                 ZStack {
                     Design.Photo.surround

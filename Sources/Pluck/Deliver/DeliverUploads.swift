@@ -24,6 +24,17 @@ final class DeliverUploads {
         }.value
     }
 
+    /// The same, kept while the file stays as it is: a try every 30 s doesn't read 40 GB again.
+    private var hashes: [String: (size: Int, modified: Date?, sha: String)] = [:]
+    private func hash(_ url: URL) async -> String? {
+        let now = URL(fileURLWithPath: url.path), values = try? now.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) // (a new URL: no cached values)
+        guard let size = values?.fileSize else { return nil }
+        if let known = hashes[url.path], known.size == size, known.modified == values?.contentModificationDate { return known.sha }
+        guard let sha = await Self.sha256(url) else { return nil }
+        hashes[url.path] = (size, values?.contentModificationDate, sha)
+        return sha
+    }
+
     /// The uploads root's id, when the host has one ("renders").
     static func writableRoot(_ host: Deliver.Host) async -> String? {
         (try? await ReviewHostClient.ask(host, ["op": "roots"]))?["writable"].flatMap { ($0 as? [String])?.first }
@@ -47,7 +58,7 @@ final class DeliverUploads {
 
     /// The same, with more fields for `upload-begin` (a backup's `folder`, §13.25); the host's `upload-end` answer.
     func send(_ url: URL, to path: String, host: Deliver.Host, extra: [String: Any] = [:], attempts: Int = 5) async throws -> [String: Any] {
-        guard let sha = await Self.sha256(url), let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) else {
+        guard let sha = await hash(url), let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) else {
             throw Deliver.Failure("notFound")
         }
         progress[path] = 0
@@ -78,6 +89,7 @@ final class DeliverUploads {
                     }
                     final = try await session.ask(["op": "upload-end", "upload": id])
                 }
+                hashes[url.path] = nil
                 return final
             } catch let failure as Deliver.Failure where ["checksum", "space", "exists", "limit", "scope"].contains(failure.code) {
                 throw failure
@@ -133,7 +145,7 @@ final class DeliverUploads {
         }
     }
 
-    private func fail(_ failure: Failure, project: UUID?, host: Deliver.Host) {
+    func fail(_ failure: Failure, project: UUID?, host: Deliver.Host) {
         failures.append(failure)
         DeliverNASAlert.shared.report(.init(title: String(localized: "\(failure.name) didn’t go to \(host.name)"), detail: failure.why, asset: failure.asset, project: project))
     }

@@ -250,7 +250,7 @@ struct BasePicker: View {
     var body: some View {
         Color.clear
             .contentShape(.rect)
-            .onHover { inside in if inside { NSCursor.crosshair.push() } else { NSCursor.pop() } }
+            .crosshairWhileInside()
             .gesture(SpatialTapGesture().onEnded { tap in pick(at: tap.location) })
     }
 

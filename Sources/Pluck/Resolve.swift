@@ -220,7 +220,7 @@ enum Resolve {
 
     /// The .wav files the camera wrote for a clip: in a clip's folder (a RED .RDC, a CinemaDNG
     /// folder) all of them, else those next to it named after it.
-    private static func cameraSounds(for clip: URL, video: URL) -> [URL] {
+    static func cameraSounds(for clip: URL, video: URL) -> [URL] {
         func wavs(in folder: URL) -> [URL] {
             ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
                 .filter { $0.pathExtension.lowercased() == "wav" }
@@ -230,7 +230,11 @@ enum Resolve {
         let folder = video.deletingLastPathComponent()
         if folder.pathExtension.lowercased() == "rdc" { return wavs(in: folder) }
         let base = video.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_001", with: "")
-        return wavs(in: folder).filter { $0.deletingPathExtension().lastPathComponent.hasPrefix(base) }
+        // ("Clip1.mov" has "Clip1.wav" and "Clip1_2.wav", not "Clip10.wav".)
+        return wavs(in: folder).filter {
+            let name = $0.deletingPathExtension().lastPathComponent
+            return name.hasPrefix(base) && name.dropFirst(base.count).first.map { $0.isLetter || $0.isNumber } != true
+        }
     }
 
     /// Imports the files; returns the project name.

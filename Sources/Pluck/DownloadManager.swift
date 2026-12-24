@@ -154,11 +154,16 @@ final class DownloadManager {
         process.terminate()
     }
 
-    /// A cancelled download's own partial files: what yt-dlp was writing for it, nothing else.
+    /// A cancelled download's own partial files: what yt-dlp was writing for it, nothing else. A picture or sound
+    /// already in ("Title.f137.mp4") and the two being put together ("Title.temp.mp4") are partial too.
     private func removePartialFiles(of item: DownloadItem) {
         let fm = FileManager.default
         for target in item.downloadTargets {
-            for leftover in [target + ".part", target + ".ytdl"] { try? fm.removeItem(atPath: leftover) }
+            var leftovers = [target + ".part", target + ".ytdl"]
+            if target != item.fileURL?.path, let format = target.range(of: #"\.f[\w-]+\.\w+$"#, options: .regularExpression) {
+                leftovers += [target, target[..<format.lowerBound] + ".temp." + item.options.container.rawValue]
+            }
+            for leftover in leftovers { try? fm.removeItem(atPath: leftover) }
             let folder = (target as NSString).deletingLastPathComponent
             let fragments = (target as NSString).lastPathComponent + ".part-Frag"
             for name in (try? fm.contentsOfDirectory(atPath: folder)) ?? [] where name.hasPrefix(fragments) {
@@ -329,8 +334,18 @@ final class DownloadManager {
              fromOtherDevice: Bool) {
         guard !urls.isEmpty, let folder = override ?? destinationFolder(count: urls.count) else { return }
         for url in urls {
-            if Playlists.looksLikePlaylist(url) {
+            // (A video in a playlist, sent from another device: that video. Nobody may be here to choose.)
+            if Playlists.looksLikePlaylist(url), !(fromOtherDevice && Playlists.focusedVideoID(in: url) != nil) {
                 presentPicker(for: url, options: options, folder: folder, fromOtherDevice: fromOtherDevice)
+                continue
+            }
+            // The same link in the same format, still on its way: once is enough (a paused one carries on).
+            var wanted = options
+            if MusicLinks.isMusicLink(url) { wanted.kind = .audio }
+            let key = Links.identity(url)
+            if let same = items.first(where: { ($0.isActive || $0.state == .paused) && $0.conversion == nil && $0.clip == clip
+                && $0.options == wanted && $0.folder == folder && Links.identity($0.url) == key }) {
+                resume(same)
             } else if !fromOtherDevice,
                       let existing = alreadyDownloaded(url, isAudio: options.isAudio || MusicLinks.isMusicLink(url), clip: clip) {
                 duplicates.append(DuplicatePrompt(existing: existing, url: url, options: options, folder: folder, clip: clip,
@@ -487,22 +502,24 @@ final class DownloadManager {
                                           name: source.deletingPathExtension().lastPathComponent + String(localized: " (compressed)"),
                                           fileExtension: settings.format.fileExtension)
         item.phase = String(localized: "Compressing photo…")
+        let run = item.run
         Task {
-            let ok = await Task.detached { () -> Bool in
-                guard let data = Photos.compress(source, settings) else { return false }
-                return (try? data.write(to: output)) != nil
+            let problem = await Task.detached { () -> String? in
+                guard let data = Photos.compress(source, settings) else { return Converting.Failure.unreadable.localizedDescription }
+                do { try data.write(to: output) } catch { return error.localizedDescription }
+                return nil
             }.value
-            guard item.state == .starting else {
+            guard item.run == run, item.state == .starting else {
                 try? FileManager.default.removeItem(at: output)
                 return
             }
-            if ok {
-                item.fileURL = output
-            } else {
+            if let problem {
                 try? FileManager.default.removeItem(at: output)
-                item.errorMessage = Converting.Failure.unreadable.localizedDescription
+                item.errorMessage = problem
+            } else {
+                item.fileURL = output
             }
-            finish(item, status: ok ? 0 : 1)
+            finish(item, run: run, status: problem == nil ? 0 : 1)
         }
     }
 
@@ -590,17 +607,18 @@ final class DownloadManager {
                 + cut + ["-i", source.path] + limit
             var passes = [input + plan.arguments + [output.path]]
             if let first = plan.firstPass { passes.insert(input + first + ["/dev/null"], at: 0) }
+            let run = item.run
             Task {
                 let status = await runFFmpeg(item, ffmpeg: ffmpeg, passes: passes, duration: info.duration)
                 for suffix in ["-0.log", "-0.log.mbtree", "-0.log.temp", "-0.log.mbtree.temp"] {
                     try? FileManager.default.removeItem(atPath: passLog + suffix)
                 }
-                if status == 0 {
+                if status == 0, item.run == run {
                     item.fileURL = output
                 } else {
                     try? FileManager.default.removeItem(at: output)
                 }
-                finish(item, status: status)
+                finish(item, run: run, status: status)
             }
         }
     }
@@ -608,10 +626,10 @@ final class DownloadManager {
     /// Runs ffmpeg once per pass, with one progress bar across all of them. Returns the exit
     /// status of the last pass that ran.
     private func runFFmpeg(_ item: DownloadItem, ffmpeg: String, passes: [[String]], duration: Double?) async -> Int32 {
-        let started = Date()
+        let started = Date(), run = item.run
         var status: Int32 = 0
         for (index, arguments) in passes.enumerated() {
-            guard item.state == .starting || item.state == .downloading else { return 15 }
+            guard item.run == run, item.state == .starting || item.state == .downloading else { return 15 }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: ffmpeg)
             process.arguments = arguments
@@ -635,7 +653,7 @@ final class DownloadManager {
             let count = Double(passes.count)
             for await line in PipeLines.stream(out.fileHandleForReading) where line.hasPrefix("out_time_us=") {
                 guard let micro = Double(line.dropFirst("out_time_us=".count)), let duration, duration > 0,
-                      item.state == .starting || item.state == .downloading else { continue }
+                      item.run == run, item.state == .starting || item.state == .downloading else { continue }
                 let progress = (Double(index) + min(max(micro / 1_000_000 / duration, 0), 1)) / count
                 item.state = .downloading
                 item.progress = progress
@@ -645,7 +663,7 @@ final class DownloadManager {
             await Task.detached { process.waitUntilExit() }.value
             status = process.terminationStatus
             if status != 0 {
-                if let last = await errors.value { item.errorMessage = last }
+                if let last = await errors.value, item.run == run { item.errorMessage = last }
                 return status
             }
         }
@@ -688,8 +706,16 @@ final class DownloadManager {
     }
 
     private func run(_ session: SearchSession) async {
-        guard let data = await capture(Searching.arguments(query: session.query, kind: session.kind)) else {
-            if search?.id == session.id { session.phase = .failed }
+        // With the cookies a download uses: YouTube's bot check hits searches too.
+        let (found, error) = await captureReporting(cookieArguments() + Searching.arguments(query: session.query, kind: session.kind), timeout: 60)
+        guard let data = found else {
+            guard search?.id == session.id else { return }
+            if let error {
+                let said = Self.explain(error, folder: "", drive: "")
+                if !said.network { session.problem = said.message }
+                repair(said.repair)
+            }
+            session.phase = .failed
             return
         }
         guard search?.id == session.id else { return }
@@ -743,6 +769,11 @@ final class DownloadManager {
         }
     }
 
+    /// Everything `alreadyDownloaded` would find, looked up once for a whole playlist.
+    private func downloadedIdentities(isAudio: Bool) -> Set<String> {
+        Set(items.filter { $0.clip == nil && $0.options.isAudio == isAudio && $0.existingFile != nil }.map { Links.identity($0.url) })
+    }
+
     enum DuplicateChoice { case showInFinder, downloadAgain, cancel }
 
     func resolve(_ prompt: DuplicatePrompt, with choice: DuplicateChoice) {
@@ -755,6 +786,7 @@ final class DownloadManager {
                 addSpotify(prompt.url, options: prompt.options, folder: prompt.folder, clip: prompt.clip, fromOtherDevice: prompt.fromOtherDevice)
             } else {
                 let item = DownloadItem(url: prompt.url, options: prompt.options, folder: prompt.folder)
+                item.wantsNewFile = true
                 item.clip = prompt.clip
                 item.fromOtherDevice = prompt.fromOtherDevice
                 items.insert(item, at: 0)
@@ -828,7 +860,8 @@ final class DownloadManager {
 
         // Mark what's already downloaded; those aren't selected to begin with.
         let isAudio = pick.options.isAudio || pick.entries.first?.spotify != nil
-        pick.downloaded = Set(pick.entries.filter { alreadyDownloaded($0.url, isAudio: isAudio) != nil }.map(\.id))
+        let had = downloadedIdentities(isAudio: isAudio)
+        pick.downloaded = Set(pick.entries.filter { had.contains(Links.identity($0.url)) }.map(\.id))
 
         // A video link inside a playlist starts with just that video; a playlist link with everything new.
         if let focus = Playlists.focusedVideoID(in: pick.sourceURL), pick.entries.contains(where: { $0.id == focus }) {
@@ -962,6 +995,8 @@ final class DownloadManager {
         guard item.isActive || item.state == .paused else { return }
         item.state = .cancelled
         Self.terminateWithChildren(item.process)
+        // (One that's running does this when it has ended.)
+        if item.process == nil { removePartialFiles(of: item) }
         pump()
         saveHistory()
     }
@@ -975,6 +1010,8 @@ final class DownloadManager {
             addSpotify(item.url, options: item.options, folder: item.folder, clip: item.clip, fromOtherDevice: item.fromOtherDevice)
             return
         }
+        // A failed one may have a part to carry on with; for any other the name may have been taken since.
+        if item.state != .failed { item.ownsName = false; item.nameNumber = 0; item.usesEarlierFile = false }
         item.reset()
         item.retryCount = 0
         item.retryAt = nil
@@ -1001,7 +1038,9 @@ final class DownloadManager {
 
     /// Stops a download but keeps what's been downloaded so far; resuming continues from there.
     func pause(_ item: DownloadItem) {
-        guard item.state == .downloading || item.state == .queued else { return }
+        // (Also at "Fetching info…", for Pause all; not a conversion, nor a music link whose songs aren't read yet.)
+        let starting = item.state == .starting && item.conversion == nil && (item.spotify != nil || !MusicLinks.isMusicLink(item.url))
+        guard item.state == .downloading || item.state == .queued || starting else { return }
         item.state = .paused
         Self.terminateWithChildren(item.process)
         pump()
@@ -1010,6 +1049,9 @@ final class DownloadManager {
 
     func resume(_ item: DownloadItem) {
         guard item.state == .paused else { return }
+        // (A music link whose songs weren't read yet: read again.)
+        if item.spotify == nil, MusicLinks.isMusicLink(item.url) { retry(item); return }
+        if item.pageStream == nil { item.triedPageSearch = false }
         item.state = .queued
         item.errorMessage = nil
         item.retryCount = 0
@@ -1041,8 +1083,10 @@ final class DownloadManager {
     private func fail(_ item: DownloadItem, _ message: String) {
         item.state = .failed
         item.errorMessage = message
+        batchFailed += 1
         pump()
         saveHistory()
+        notifyIfBatchDone(last: item)
     }
 
     /// Called when Pluck quits: remembers unfinished downloads (as interrupted) and stops yt-dlp,
@@ -1068,7 +1112,9 @@ final class DownloadManager {
         ]
         args += options.arguments
         // Only download part of the video; cut exactly at the chosen times.
-        let clipSuffix = item.clip?.fileSuffix ?? ""
+        // The video's id when another video already has the plain name.
+        let idSuffix = item.nameNumber == 0 ? "" : " [%(id)s]" + (item.nameNumber > 1 ? " \(item.nameNumber)" : "")
+        let clipSuffix = idSuffix + (item.clip?.fileSuffix ?? "")
         // The user's file name style (Settings → Downloads), plus the clip range for clips.
         let outputName = FileNaming.template(isAudio: options.isAudio) + clipSuffix + ".%(ext)s"
         if let clip = item.clip {
@@ -1076,7 +1122,7 @@ final class DownloadManager {
         } else if item.splitChapters, item.spotify == nil {
             // One file per chapter, in a folder named like the whole video would have been.
             args += ["--split-chapters",
-                     "-o", "chapter:" + FileNaming.template(isAudio: options.isAudio) + "/%(section_number)02d - %(section_title)s.%(ext)s"]
+                     "-o", "chapter:" + FileNaming.template(isAudio: options.isAudio) + idSuffix + "/%(section_number)02d - %(section_title)s.%(ext)s"]
         }
 
         if let stream = item.pageStream {
@@ -1139,11 +1185,82 @@ final class DownloadManager {
         // device is that device's choice. Never send the user's browser cookies along with them.
         let isPageStream = item.pageStream != nil // (an embed the page pointed to as well)
         if !isPageStream, !item.fromOtherDevice { args += cookieArguments() }
+        if !item.ownsName { args += ["--exec", Self.stopIfTaken(options, folders: splitsChapters(item))] }
         args += ["--", url]
         return args
     }
 
+    /// What yt-dlp runs just before it downloads: a file with this name (or the part of one) already there ends it, with
+    /// that file's path said. Left alone, yt-dlp takes any file with the name for this video, tags it as this one and says
+    /// it's done. `folders`: a folder with the name too (chapters go in it).
+    private static func stopIfTaken(_ options: DownloadOptions, folders: Bool) -> String {
+        // The names it could end up with: as downloaded, and as converted. (%% is yt-dlp's way to write %.)
+        let names = (["${f##*.}"] + finalExtensions(options)).flatMap { ["\"$b.\($0)\"", "\"$b.\($0).part\""] }
+            + ["\"$b\".f*.part"] + (folders ? ["\"$b\""] : [])
+        return "before_dl:f=%(_filename)q; b=\"${f%%.*}\"; for p in \(names.joined(separator: " ")); do "
+            + "if [ -e \"$p\" ]; then echo \"PLUCKTAKEN $p\"; kill $PPID; exit 75; fi; done; exit 0"
+    }
+
+    private static func finalExtensions(_ options: DownloadOptions) -> [String] {
+        guard options.isAudio else { return [options.container.rawValue] }
+        return options.audioFormat == .original ? ["opus", "m4a", "mp3", "ogg", "flac", "wav", "aac"] : [options.audioFormat.rawValue]
+    }
+
+    /// Unfinished downloads of other videos with this one's title, in its folder: they get the same file name.
+    private func sharesName(_ item: DownloadItem) -> Bool {
+        guard item.title != DownloadItem.placeholderTitle(item.url) else { return false }
+        return items.contains {
+            $0 !== item && $0.conversion == nil && ($0.isRunning || ($0.ownsName && [.queued, .paused, .failed].contains($0.state)))
+                && $0.title == item.title && $0.folder == item.folder && $0.options.isAudio == item.options.isAudio
+                && $0.spotify?.artists == item.spotify?.artists && $0.clip == item.clip && $0.nameNumber == item.nameNumber
+        }
+    }
+
+    /// yt-dlp stopped because `taken` is there: the same video downloaded before is used as it is, a part of this
+    /// download carries on, and anything else keeps its name (this one gets another).
+    private func startAgain(_ item: DownloadItem, taken: String) {
+        let entry = LibraryStore.shared.entries.first { $0.path == taken }
+        // (Only in the format asked for: yt-dlp makes any other into that one and deletes it.)
+        let isFile = Self.finalExtensions(item.options).contains((taken as NSString).pathExtension.lowercased())
+        if taken.hasSuffix(".part") {
+            let target = String(taken.dropLast(5))
+            let another = sharesName(item) || items.contains { $0 !== item && $0.downloadTargets.contains(target) }
+            // (No file named, and the other one just ended: looked at again when it starts.)
+            if another { item.nameNumber += 1 } else if !target.isEmpty { item.ownsName = true }
+        } else if !item.wantsNewFile, let entry, entry.source.map(Links.identity) == Links.identity(item.url),
+                  isFile || (entry.kind == .other && splitsChapters(item)) {
+            item.ownsName = true
+            item.usesEarlierFile = isFile
+        } else {
+            clearExtras(of: item, beside: URL(fileURLWithPath: taken))
+            item.nameNumber += 1
+        }
+        item.errorMessage = nil
+        launch(item)
+    }
+
+    /// The picture and subtitles yt-dlp fetched for the name it then couldn't use.
+    private func clearExtras(of item: DownloadItem, beside file: URL) {
+        let isFolder = (try? file.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+        let name = (isFolder ? file : file.deletingPathExtension()).lastPathComponent + "."
+        let extras = ["jpg", "jpeg", "png", "webp", "vtt", "srt", "ass", "ttml"]
+        for other in (try? FileManager.default.contentsOfDirectory(at: file.deletingLastPathComponent(), includingPropertiesForKeys: [.creationDateKey])) ?? []
+        where other.lastPathComponent.hasPrefix(name) && extras.contains(other.pathExtension.lowercased())
+            && ((try? other.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast) >= item.launched {
+            try? FileManager.default.removeItem(at: other)
+        }
+    }
+
+    private func repair(_ what: YouTubeRepair?) {
+        switch what {
+        case .ytdlp: AppDelegate.shared?.updater.repair()
+        case .helper: Task { await AppDelegate.shared?.toolsUpdater.check() }
+        case nil: break
+        }
+    }
+
     private func start(_ item: DownloadItem) {
+        item.run += 1
         item.state = .starting
         item.retryAt = nil
         item.phase = nil
@@ -1171,13 +1288,11 @@ final class DownloadManager {
                 } else if let error {
                     // yt-dlp couldn't search (a bot check, an old yt-dlp, no connection): said as for a download.
                     let said = Self.explain(error, folder: folder, drive: Self.driveName(of: folder))
+                    item.networkProblem = said.network
+                    if scheduleRetryIfNetworkProblem(item) { return }
                     fail(item, said.message)
                     item.needsLogin = said.login
-                    switch said.repair {
-                    case .ytdlp: AppDelegate.shared?.updater.repair()
-                    case .helper: Task { await AppDelegate.shared?.toolsUpdater.check() }
-                    case nil: break
-                    }
+                    repair(said.repair)
                 } else {
                     fail(item, String(localized: "Couldn’t find this song on YouTube Music."))
                 }
@@ -1238,6 +1353,12 @@ final class DownloadManager {
             return
         }
         let folder = item.folder, drive = Self.driveName(of: item.folder)
+        if !item.ownsName, item.nameNumber == 0, sharesName(item) { item.nameNumber = 1 }
+        item.run += 1
+        item.launched = .now
+        item.takenName = nil
+        item.networkProblem = false
+        let run = item.run
         let process = Process()
         process.executableURL = exe
         process.arguments = arguments(for: item, url: item.resolvedURL ?? item.url)
@@ -1256,34 +1377,54 @@ final class DownloadManager {
 
         let errors = Task.detached {
             for await line in PipeLines.stream(err.fileHandleForReading) where line.hasPrefix("ERROR:") {
-                let (message, login, repair, local) = Self.explain(line, folder: folder, drive: drive)
-                let final = message, skip = local, fix = repair, wantsLogin = login
+                let said = Self.explain(line, folder: folder, drive: drive)
                 await MainActor.run {
-                    item.errorMessage = final
-                    item.needsLogin = wantsLogin
-                    if skip { item.triedPageSearch = true }
-                    switch fix {
-                    case .ytdlp: AppDelegate.shared?.updater.repair()
-                    case .helper: Task { await AppDelegate.shared?.toolsUpdater.check() }
-                    case nil: break
-                    }
+                    guard item.run == run else { return }
+                    item.errorMessage = said.message
+                    item.needsLogin = said.login
+                    item.networkProblem = said.network
+                    if said.local { item.triedPageSearch = true }
+                    self.repair(said.repair)
                 }
             }
         }
         Task.detached {
             for await line in PipeLines.stream(out.fileHandleForReading) {
-                await self.handle(line, for: item)
+                await self.handle(line, for: item, run: run)
             }
             process.waitUntilExit()
             // Let the error text land before deciding what to do next.
             await errors.value
-            await self.finish(item, status: process.terminationStatus)
+            await self.finish(item, run: run, status: process.terminationStatus)
         }
     }
 
-    /// A yt-dlp "ERROR:" line in plain words: whether it needs a login, which repair helps, and whether it's a
-    /// problem on this Mac or the connection (no point looking on the page instead).
-    nonisolated static func explain(_ line: String, folder: String, drive: String) -> (message: String, login: Bool, repair: YouTubeRepair?, local: Bool) {
+    /// yt-dlp errors that mean the connection failed, not the video.
+    private nonisolated static let networkErrors = [
+        "timed out", "timeout", "connection", "network is unreachable", "temporary failure in name resolution",
+        "nodename nor servname", "getaddrinfo", "unable to download", "incompleteread", "remote end closed",
+        "eof occurred", "ssl", "errno 50", "errno 51", "errno 54", "errno 60", "errno 61", "giving up after",
+    ]
+
+    /// Whether a yt-dlp error is the connection's fault, so trying again by itself helps. Told from yt-dlp's own (English)
+    /// text, never from the translated message.
+    private nonisolated static func isNetworkError(_ lower: String) -> Bool {
+        if ["http error 5", "http error 408", "http error 429"].contains(where: lower.contains) { return true }
+        // A full, locked or read-only drive ("unable to download video data: [Errno 28] No space left").
+        if ["errno 28", "no space left", "errno 30", "read-only file", "errno 13", "permission denied"].contains(where: lower.contains) { return false }
+        // The site answered: it isn't there, or not for you. (While downloading the video itself, a refusal is often an
+        // address that ran out: asking for a new one helps.)
+        if lower.contains("http error 4"), !lower.contains("video data"), !lower.contains("fragment") { return false }
+        if ["unavailable", "private", "drm", "logged in", "logged-in", "log in", "login required", "copyright", "removed"].contains(where: lower.contains) {
+            return false
+        }
+        return networkErrors.contains(where: lower.contains)
+    }
+
+    /// A yt-dlp "ERROR:" line in plain words: whether it needs a login, which repair helps, whether it's a
+    /// problem on this Mac or the connection (no point looking on the page instead), and whether it's the connection.
+    nonisolated static func explain(_ line: String, folder: String, drive: String)
+        -> (message: String, login: Bool, repair: YouTubeRepair?, local: Bool, network: Bool) {
         // "ERROR: [youtube] abc123: Video unavailable" → "Video unavailable"
         var message = line
             .replacingOccurrences(of: "ERROR: ", with: "")
@@ -1304,7 +1445,7 @@ final class DownloadManager {
         // YouTube's checks: a person (cookies), or yt-dlp behind on how YouTube serves
         // videos now (the newest one is fetched at once).
         var repair: YouTubeRepair?
-        if lower.contains("not a bot") || lower.contains("confirm you") {
+        if lower.contains("not a bot") || (lower.contains("confirm you") && !lower.contains("confirm your age")) {
             message = String(localized: "YouTube wants to be sure you’re a person. Log in to YouTube in your browser, then choose that browser under Settings → Advanced → Use cookies from.")
             login = true
         } else if lower.contains("javascript runtime") || lower.contains("js runtime") || lower.contains("deno") {
@@ -1332,11 +1473,12 @@ final class DownloadManager {
         } else {
             local = false
         }
-        return (message, login, repair, local)
+        return (message, login, repair, local, !login && repair == nil && isNetworkError(lower))
     }
 
-    private func handle(_ line: String, for item: DownloadItem) {
-        guard item.state != .cancelled else { return }
+    private func handle(_ line: String, for item: DownloadItem, run: Int) {
+        // (Lines still on their way after Pause or Cancel, or from the run before, no longer count.)
+        guard item.run == run, item.state != .cancelled, item.state != .paused else { return }
 
         if line.hasPrefix("PLUCK|") {
             let f = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
@@ -1351,7 +1493,10 @@ final class DownloadManager {
                 let name = f[7...].joined(separator: "|")
                 if name.hasPrefix("/"), name != "NA" { item.downloadTargets.insert(name) }
             }
+            item.ownsName = true
             item.state = .downloading
+        } else if line.hasPrefix("PLUCKTAKEN ") {
+            item.takenName = String(line.dropFirst("PLUCKTAKEN ".count))
         } else if line.hasPrefix("PLUCKPP|") {
             item.state = .processing
             item.phase = Self.describe(postprocessor: String(line.dropFirst("PLUCKPP|".count)))
@@ -1373,8 +1518,15 @@ final class DownloadManager {
             if let t = meta["title"] as? String { item.title = t }
             item.uploader = (meta["uploader"] as? String) ?? (meta["channel"] as? String)
             item.duration = meta["duration"] as? Double
+            // Another one with this title is on its way: this one starts again under its own name, before either is written.
+            if !item.ownsName, item.takenName == nil, sharesName(item) {
+                item.takenName = ".part"
+                Self.terminateWithChildren(item.process)
+            }
         } else if line.hasPrefix("PLUCKFILE ") {
-            item.fileURL = Self.tidiedName(URL(fileURLWithPath: String(line.dropFirst("PLUCKFILE ".count))))
+            let file = URL(fileURLWithPath: String(line.dropFirst("PLUCKFILE ".count)))
+            // (Chapters are found by the name yt-dlp gave it: tidied after them.)
+            item.fileURL = splitsChapters(item) ? file : Self.tidiedName(file)
         }
     }
 
@@ -1425,11 +1577,14 @@ final class DownloadManager {
         item.splitChapters && item.conversion == nil && item.clip == nil
     }
 
-    private func finish(_ item: DownloadItem, status: Int32, finishingDone: Bool = false) {
+    /// `run`: the run that ended. One from before a pause or retry has nothing left to say.
+    private func finish(_ item: DownloadItem, run: Int, status: Int32, finishingDone: Bool = false) {
+        guard item.run == run else { return }
         item.process = nil
         if item.state == .cancelled { removePartialFiles(of: item) }
         guard item.state != .cancelled, item.state != .paused else { pump(); return }
 
+        if let taken = item.takenName { startAgain(item, taken: taken); return }
         if status != 0, scheduleRetryIfNetworkProblem(item) { return }
 
         // The work after the download, in order: chapter files, the music service's own cover
@@ -1450,7 +1605,7 @@ final class DownloadManager {
                     item.phase = String(localized: "Adding lyrics…")
                     await addLyrics(to: item, artist: song.artist, title: song.title, duration: song.duration)
                 }
-                finish(item, status: 0, finishingDone: true)
+                finish(item, run: run, status: 0, finishingDone: true)
             }
             return
         }
@@ -1487,6 +1642,11 @@ final class DownloadManager {
             batchFailed += 1
         }
 
+        notifyIfBatchDone(last: item)
+    }
+
+    /// One notification once nothing is left to do (a single failed download is named).
+    private func notifyIfBatchDone(last item: DownloadItem) {
         guard !items.contains(where: { $0.isActive && $0.id != item.id }) else { return }
         switch (batchFinished.count, batchFailed) {
         case (1, 0): notify(title: String(localized: "Download complete"), body: batchFinished[0], files: batchFiles)
@@ -1503,27 +1663,10 @@ final class DownloadManager {
 
     static let retryDelays: [TimeInterval] = [5, 15, 30, 60, 120]
 
-    /// yt-dlp errors that mean the connection failed, not the video.
-    private static let networkErrors = [
-        "timed out", "timeout", "connection", "network is unreachable", "temporary failure in name resolution",
-        "nodename nor servname", "getaddrinfo", "unable to download", "incompleteread", "remote end closed",
-        "eof occurred", "ssl", "errno 50", "errno 51", "errno 54", "errno 60", "errno 61", "http error 5",
-        "giving up after",
-    ]
-
-    private func isNetworkProblem(_ item: DownloadItem) -> Bool {
-        if !isOnline { return true }
-        let message = item.errorMessage?.lowercased() ?? ""
-        if ["unavailable", "private", "drm", "logged in", "log in", "copyright", "removed"].contains(where: message.contains) {
-            return false
-        }
-        return Self.networkErrors.contains(where: message.contains)
-    }
-
     /// Queues the download again after a pause that grows with each try (up to five). It continues
     /// from the partial file, and waits for the connection if the Mac is offline.
     private func scheduleRetryIfNetworkProblem(_ item: DownloadItem) -> Bool {
-        guard item.conversion == nil, isNetworkProblem(item), item.retryCount < Self.retryDelays.count else { return false }
+        guard item.conversion == nil, !isOnline || item.networkProblem, item.retryCount < Self.retryDelays.count else { return false }
         let delay = Self.retryDelays[item.retryCount]
         item.retryCount += 1
         item.retryAt = Date().addingTimeInterval(delay)
@@ -1649,7 +1792,10 @@ final class DownloadManager {
         let pieces = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
             .filter { Self.isChapterPiece($0, since: began) }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        guard !pieces.isEmpty else { return }
+        guard !pieces.isEmpty else {
+            if !item.usesEarlierFile { item.fileURL = Self.tidiedName(file) }
+            return
+        }
         let album = item.title
         let env = environment
         await Task.detached {
@@ -1676,7 +1822,8 @@ final class DownloadManager {
                 }
             }
         }.value
-        try? FileManager.default.removeItem(at: file)
+        // (A video that was there before this download stays.)
+        if !item.usesEarlierFile { try? FileManager.default.removeItem(at: file) }
         item.fileURL = folder
         item.chapterCount = pieces.count
     }
@@ -1708,7 +1855,7 @@ final class DownloadManager {
         let skip = ["youtube.com", "youtu.be", "spotify.com", "music.apple.com"]
         if skip.contains(where: { host == $0 || host.hasSuffix(".\($0)") }) { return false }
         let message = item.errorMessage?.lowercased() ?? ""
-        return !["cookies", "logged-in", "log in", "login", "drm"].contains { message.contains($0) }
+        return !item.needsLogin && !["cookie", "logged-in", "log in", "login", "drm"].contains { message.contains($0) }
     }
 
     private func searchPage(for item: DownloadItem) {
@@ -1718,11 +1865,12 @@ final class DownloadManager {
         item.state = .starting
         item.errorMessage = nil
         item.phase = String(localized: "Looking for a video on the page…")
+        let run = item.run
 
         Task {
             let sniffer = PageSniffer()
             let result = await sniffer.sniff(url)
-            guard item.state == .starting else { return }
+            guard item.run == run, item.state == .starting else { return }
             guard let result else {
                 fail(item, originalError.map { String(localized: "\($0) No playable video was found on the page either.") }
                      ?? String(localized: "No playable video was found on this page."))

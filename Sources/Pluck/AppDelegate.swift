@@ -25,6 +25,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// Whether the main window has already been through its first appearance this launch.
     static var didHandleLaunchWindow = false
 
+    /// What quitting would cut short, a sentence each, by who does it ("live"): set while it runs, removed when it ends.
+    static var runningWork: [String: String] = [:]
+
+    /// That, with the downloads and offloads running now.
+    static var allWork: [String: String] {
+        var work = runningWork
+        if let manager = shared?.manager, manager.activeCount > 0 {
+            work["download"] = String(localized: "Downloads are running. They’re paused, ready to resume when you open Pluck again.")
+        }
+        #if STUDIO
+        if OffloadCenter.shared.isCopying {
+            work["offload"] = String(localized: "An offload is copying. It carries on when you open Pluck again: don’t format the card yet.")
+        }
+        #endif
+        return work
+    }
+
     private var showsMenuBarIcon: Bool { UserDefaults.standard.bool(forKey: Prefs.showMenuBarIcon) }
 
     /// Start silently in the menu bar when asked to (and there's a menu bar icon to come back to), and only when macOS opened
@@ -143,9 +160,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
+    /// Whether quitting asks first: something is running, and it isn't an update restarting Pluck or a test.
+    static func asksBeforeQuitting(work: [String: String], updating: Bool, testing: Bool) -> Bool { !work.isEmpty && !updating && !testing }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard Self.asksBeforeQuitting(work: Self.allWork, updating: appUpdater.step == .relaunching, testing: ScreenshotMode.scene != nil) else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = String(localized: "Quit Pluck?")
+        alert.informativeText = Self.allWork.sorted { $0.key < $1.key }.map(\.value).joined(separator: "\n")
+        alert.addButton(withTitle: String(localized: "Quit"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        NSApp.activate()
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        #if STUDIO
+        Task {
+            await LiveRecorderView.shared.finishNow()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+        #else
+        return .terminateNow
+        #endif
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         manager.shutDown()
         #if STUDIO
+        // (An update restarting Pluck doesn't ask: the recording is still closed cleanly.)
+        LiveRecorderView.shared.stop()
         // AI jobs' ffmpeg would otherwise go on running after Pluck has quit.
         ai.stopAll()
         // Photo edits made in the last second (saves wait a moment) are written before Pluck goes.
@@ -159,7 +201,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        !showsMenuBarIcon
+        // (A live recording goes on without a window.)
+        !showsMenuBarIcon && Self.allWork.isEmpty
     }
 
     /// Relaunching Pluck from Finder, Spotlight or the Dock while it's running brings the window back.

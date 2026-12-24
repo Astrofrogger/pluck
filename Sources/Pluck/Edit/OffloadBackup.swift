@@ -98,11 +98,13 @@ enum OffloadBackup {
         }
     }
 
-    /// What isn't on the backup yet (nothing when the main drive isn't connected), or why it can't be known.
+    /// What isn't on the backup yet, or why it can't be known (the main drive isn't connected, part of it can't be read).
     static func pending(project: OffloadProject, to drive: URL, skipping: [String] = []) -> (files: Int, bytes: Int64, unreadable: String?) {
         let parts: [Part]
         do {
-            guard let found = try self.parts(of: project, skipping: skipping) else { return (0, 0, nil) }
+            guard let found = try self.parts(of: project, skipping: skipping) else {
+                return (0, 0, String(localized: "The project’s main drive isn’t connected"))
+            }
             parts = found
         } catch { return (0, 0, error.localizedDescription) }
         var files = 0, bytes: Int64 = 0

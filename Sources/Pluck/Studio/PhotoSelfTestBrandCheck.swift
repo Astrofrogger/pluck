@@ -133,6 +133,22 @@ extension PhotoSelfTest {
         let onRequired = await issues(exact, needsText)
         check("brand: required text missing", onRequired.contains { $0.title == "Required text missing" }, describe(onRequired))
 
+        // …and asked for in the end card with a logo that's always there: looked for in the end card only.
+        var always = profile
+        always.forbiddenTexts = []
+        always.timing.mode = .always
+        always.requiredTexts = [.init(text: "Sample", when: .endCard)]
+        let shown = await issues(crowded, always)
+        check("brand: end card text found whatever the logo's rule", !shown.contains { $0.title == "Required text missing" }, describe(shown))
+        always.requiredTexts = [.init(text: "All rights reserved", when: .endCard)]
+        let absent = await issues(crowded, always)
+        check("brand: end card text missing whatever the logo's rule", absent.contains { $0.title == "Required text missing" && abs(($0.time ?? 0) - 2) < 0.6 }, describe(absent))
+        // A file that can't be read says so.
+        let unreadable = base.appendingPathComponent("unreadable.mkv")
+        try? Data("not a movie".utf8).write(to: unreadable)
+        let unread = await issues(unreadable, profile)
+        check("brand: an unreadable file isn't passed", unread.count == 1, describe(unread))
+
         // Measuring an approved video.
         if let measured = await BrandCheck.measure(file: exact, logo: profile.logos[0]) {
             let p = measured.placement
@@ -187,6 +203,34 @@ extension PhotoSelfTest {
         BrandBookImport.apply(suggestions, to: &fromBook)
         check("brand: ticked suggestions applied", fromBook.palette.contains { $0.hex == "#E4002B" } && fromBook.clearSpace.amount == 20 && fromBook.minimumWidth == 120)
 
+        // A JPEG picture with a soft mask of half its size (as layout apps write them): see-through at the left, there at the right.
+        let masked = base.appendingPathComponent("masked.pdf")
+        let red = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 32, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
+                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        if let red, let bytes = red.bitmapData {
+            for i in 0..<(red.bytesPerRow * 32) { bytes[i] = 200 }
+            let jpeg = red.representation(using: .jpeg, properties: [:]) ?? Data()
+            let mask = Data((0..<16).flatMap { _ in (0..<32).map { UInt8($0 < 16 ? 0 : 255) } })
+            var file = Data("%PDF-1.4\n".utf8), offsets: [Int] = []
+            func object(_ text: String, _ stream: Data? = nil) {
+                offsets.append(file.count)
+                file.append(Data("\(offsets.count) 0 obj\n\(text)\n".utf8))
+                if let stream { file.append(Data("stream\n".utf8)); file.append(stream); file.append(Data("\nendstream\n".utf8)) }
+                file.append(Data("endobj\n".utf8))
+            }
+            object("<</Type/Catalog/Pages 2 0 R>>")
+            object("<</Type/Pages/Kids[3 0 R]/Count 1>>")
+            object("<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<</XObject<</I 4 0 R>>>>>>")
+            object("<</Type/XObject/Subtype/Image/Width 64/Height 32/BitsPerComponent 8/ColorSpace/DeviceRGB/Filter/DCTDecode/SMask 5 0 R/Length \(jpeg.count)>>", jpeg)
+            object("<</Type/XObject/Subtype/Image/Width 32/Height 16/BitsPerComponent 8/ColorSpace/DeviceGray/Length \(mask.count)>>", mask)
+            let start = file.count
+            file.append(Data(("xref\n0 6\n0000000000 65535 f \n" + offsets.map { String(format: "%010d 00000 n \n", $0) }.joined()
+                              + "trailer<</Size 6/Root 1 0 R>>\nstartxref\n\(start)\n%%EOF\n").utf8))
+            try? file.write(to: masked)
+            let picture = BrandBookImport.logos(masked, logoPages: []).lazy.compactMap { if case .logo(let logo) = $0.kind { NSBitmapImageRep(data: logo.data) } else { nil } }.first
+            let left = picture?.colorAt(x: 8, y: 16)?.alphaComponent ?? -1, right = picture?.colorAt(x: 56, y: 16)?.alphaComponent ?? -1
+            check("brand: a JPEG logo in a brand book keeps its transparency", left == 0 && right == 1, "\(left) \(right)")
+        }
         let percent = BrandBookImport.rules(in: "Clear space\n25% of the logo width")
         check("brand: brand book percent clear space", percent.contains { if case .clearSpace(let s) = $0.kind { s.amount == 25 && s.percent } else { false } }, percent.map(\.label).joined(separator: ", "))
         // The editor drawn off screen (never shown), beside the log, for looking at.

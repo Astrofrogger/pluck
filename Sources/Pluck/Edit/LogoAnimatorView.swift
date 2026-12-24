@@ -87,6 +87,12 @@ struct LogoAnimatorView: View {
         }
     }
 
+    /// The background the video gets, which the preview shows: a file without transparency has the colour the logo reads on.
+    private var shownBackground: CGColor? {
+        guard output != .still, let logo = shownAnimation else { return backgroundColour }
+        return Self.background(backgroundColour, file: fileKind, logo: logo)
+    }
+
     // Layout board ToolLogo: the preview panel, and a 320 pt inspector.
     var body: some View {
         HStack(spacing: Design.Studio.panelGap) {
@@ -173,10 +179,10 @@ struct LogoAnimatorView: View {
     /// The preview filling the panel: a checkerboard for transparent, else the background colour.
     private var stage: some View {
         ZStack(alignment: .bottomLeading) {
-            if background == .transparent {
-                Checkerboard()
+            if let shownBackground {
+                Color(cgColor: shownBackground)
             } else {
-                Color(cgColor: backgroundColour ?? CGColor(gray: 0, alpha: 1))
+                Checkerboard()
             }
             preview
                 .aspectRatio(format.aspect, contentMode: .fit)
@@ -398,11 +404,11 @@ struct LogoAnimatorView: View {
     }
 
     /// Intro, hold and outro for the chosen settings.
-    private var plan: LogoAnimation.Plan? { plan(for: output, design: design) }
+    private var plan: LogoAnimation.Plan? { plan(for: output, design: design, length: length) }
 
     /// The video for an output: the loop on its own; otherwise the design (or style) at the
-    /// output's length (or the chosen one).
-    private func plan(for output: LogoOutput, design: LogoAnimation.Design?) -> LogoAnimation.Plan? {
+    /// output's own length (`length` 0) or the chosen one.
+    private func plan(for output: LogoOutput, design: LogoAnimation.Design?, length: Double) -> LogoAnimation.Plan? {
         guard let shown = shownAnimation else { return nil }
         if output == .loop { return shown.loopPlan() }
         let chosen = length > 0 ? length : output == .still ? nil : output.length
@@ -591,6 +597,12 @@ struct LogoAnimatorView: View {
 }
 
 extension LogoAnimatorView {
+    /// The chosen background, or, when it's transparent and the file can't be, the colour the whole logo reads on.
+    static func background(_ chosen: CGColor?, file: LogoFile, logo: LogoAnimation) -> CGColor? {
+        guard chosen == nil, !file.resolved(transparent: true).hasAlpha else { return chosen }
+        return BrandPack(logo: logo, font: "Helvetica Neue", lowerThirdStyle: .plate, background: nil).contrasting
+    }
+
     /// Writes one output: a still (PNG and SVG), or a video in the chosen file (with its sound).
     /// Returns what was written.
     static func write(_ output: LogoOutput, _ shown: LogoAnimation, plan: LogoAnimation.Plan, folder: URL, name: String, size: CGSize,
@@ -608,6 +620,7 @@ extension LogoAnimatorView {
             progress(1)
             return png
         }
+        let background = Self.background(background, file: file, logo: shown)
         let kind = file.resolved(transparent: background == nil)
         let target = kind == .pngSequence ? Converting.outputFolder(in: folder, name: name)
             : Converting.outputURL(folder: folder.path, name: name, fileExtension: kind.fileExtension)
@@ -636,7 +649,8 @@ extension LogoAnimatorView {
         let outputs = LogoOutput.allCases
         let plans = outputs.compactMap { output -> (LogoOutput, LogoAnimation.Plan)? in
             let design = uses ? shown.design(edits: edits, pace: output.pace) : nil
-            return plan(for: output, design: design?.valid == true ? design : nil).map { (output, $0) }
+            // (The length chosen is for the output shown: a kit's reveal, sting… each have their own.)
+            return plan(for: output, design: design?.valid == true ? design : nil, length: 0).map { (output, $0) }
         }
         exporting = 0
         done = nil

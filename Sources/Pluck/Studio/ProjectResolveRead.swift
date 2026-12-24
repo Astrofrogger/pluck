@@ -7,6 +7,8 @@ struct ResolveLink: Codable, Hashable {
     var timeline: String
     var rate: Double
     var sent: [Sent]?
+    /// Where each sound went, from the timeline's start.
+    var sounds: [ResolveTimelineRead.Sound]?
     /// New with each send; a merge keeps it (so undo can tell the two apart). Nil in older projects.
     var id: UUID? = UUID()
 
@@ -57,7 +59,7 @@ struct ResolveTimelineRead: Decodable {
         var type: String
     }
 
-    struct Sound: Decodable {
+    struct Sound: Codable, Hashable {
         var track: Int
         var start: Int
         var end: Int
@@ -288,7 +290,10 @@ enum ProjectResolveRead {
 
         // The sound isn't read: edits to it there are said, not lost silently.
         let cuts = Set(read.items.filter { $0.track == 1 }.map { "\($0.start)-\($0.end)" })
-        let soundEdited = (read.sounds ?? []).contains { $0.track > 1 || !cuts.contains("\($0.start)-\($0.end)") }
+        let sentSounds = Set((link.sounds ?? []).filter { $0.track > 1 })
+        let sounds = (read.sounds ?? []).map { ResolveTimelineRead.Sound(track: $0.track, start: $0.start - read.start, end: $0.end - read.start) }
+        let soundEdited = sounds.contains { !sentSounds.contains($0) && ($0.track > 1 || !cuts.contains("\($0.start + read.start)-\($0.end + read.start)")) }
+            || (read.sounds != nil && !sentSounds.isSubset(of: sounds))
         if speedChanged > 0 { summary.skipped.append(String(localized: "speed changes on ^[\(speedChanged) clip](inflect: true)")) }
         if soundEdited { summary.skipped.append(String(localized: "sound edits")) }
         if generators > 0 { summary.skipped.append(String(localized: "^[\(generators) title or generator](inflect: true)")) }

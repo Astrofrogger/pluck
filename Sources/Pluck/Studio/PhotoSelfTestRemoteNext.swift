@@ -141,6 +141,8 @@ extension PhotoSelfTest {
         check("next: a share with No Access isn't listed, nor its projects (but the one it has checked out)",
               hidden == true && hiddenStatus == true && hiddenFolders == true && shut && RemoteResolveProject.sees(project, mac),
               "\(String(describing: hidden)) \(String(describing: hiddenStatus)) \(String(describing: hiddenFolders)) \(shut)")
+        let noRoot = await refused { _ = try await client.ask("resolveRoot", ["share": id]) }
+        check("next: nor where it is, nor its renders", noRoot && !RemoteResolveProject.sees(share: id, mac))
         let noProxies = await refused { _ = try await client.ask("proxyMake", ["folder": id, "format": "light"]) }
         let noManifest = await refused { _ = try await client.ask("shareManifest", ["share": id, "path": "", "format": "light"]) }
         check("next: its proxies and manifest are refused, and a render into it", noProxies && noManifest
@@ -151,6 +153,13 @@ extension PhotoSelfTest {
         let noStream = await refused { _ = try await client.ask("driveInfo") }
         let noList = await refused { _ = try await client.ask("shareManifest", ["share": id, "path": "", "format": "light"]) }
         let noShut = await refused { _ = try await client.ask("shareManifest", ["share": id, "path": "Shut", "format": "light"]) }
+        let watch: [String: Any] = ["share": id, "path": "Open", "format": "light", "on": false]
+        RemoteShares.shared.addWatch("Open", format: .light, in: root)
+        let noStop = await refused { _ = try await client.ask("shareWatch", watch) }
+        access.set(subject: subject, folder: open, role: .editor)
+        let stops = (try? await client.ask("shareWatch", watch))?["on"] as? Bool
+        access.set(subject: subject, folder: open, role: .downloader)
+        check("next: only an Editor stops a watched folder", noStop && stops == false, "\(noStop) \(String(describing: stops))")
         check("next: Downloader in one folder only: the share, its manifest and streaming work, another folder stays shut",
               shown == true && !noStream && !noList && noShut,
               "\(String(describing: shown)) \(noStream) \(noList) \(noShut)")
@@ -187,10 +196,57 @@ extension PhotoSelfTest {
         let more = await pulls.pass(job)
         let here = try? Data(contentsOf: URL(fileURLWithPath: job.destination).appendingPathComponent("Open/a.mov"))
         check("next: an original that changed is fetched as it is now", !more && here == changed, "\(more) \(here?.count ?? -1) \(String(describing: pulls.progress[job.id]))")
+        // Changed or deleted here: it stays so until it's asked for again.
+        let copy = URL(fileURLWithPath: job.destination).appendingPathComponent("Open/a.mov"), mine = Data("mine".utf8)
+        func again() async { if let job = pulls.jobs.first(where: { $0.id == job.id }) { _ = await pulls.pass(job) } }
+        try? mine.write(to: copy)
+        await again()
+        let kept = try? Data(contentsOf: copy)
+        try? fm.removeItem(at: copy)
+        await again()
+        let gone = !fm.fileExists(atPath: copy.path) && pulls.progress[job.id]?.finished == true
+        try? mine.write(to: copy)
+        try? await pulls.pullOriginal(share: share, path: "Open/a.mov", into: local)
+        await again()
+        check("next: an original changed or deleted here is only fetched when asked again", kept == mine && gone && (try? Data(contentsOf: copy)) == changed,
+              "\(kept?.count ?? -1) \(gone)")
+        // Replaced at the office by one of the same size, halfway: never half of each.
+        let slow = root.appendingPathComponent("Open/slow.mov"), older = Data(repeating: 5, count: 3 << 20), newer = Data(repeating: 6, count: 3 << 20)
+        try? older.write(to: slow)
+        try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000)], ofItemAtPath: slow.path)
+        let limit = pulls.limit
+        pulls.limit = 1 << 20
+        try? await pulls.pullOriginal(share: share, path: "Open/slow.mov", into: local)
+        if let job = pulls.jobs.first(where: { $0.paths == ["Open/slow.mov"] }) {
+            let passing = Task { await pulls.pass(job) }
+            for _ in 0..<500 where (pulls.progress[job.id]?.bytesHere ?? 0) == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+            let part = pulls.progress[job.id]?.bytesHere ?? 0
+            try? newer.write(to: slow)
+            _ = await passing.value
+            check("next: an original replaced by one of the same size halfway comes whole", part > 0 && part < Int64(newer.count)
+                  && (try? Data(contentsOf: URL(fileURLWithPath: job.destination).appendingPathComponent("Open/slow.mov"))) == newer, "\(part)")
+            pulls.remove(job)
+        } else {
+            check("next: an original replaced by one of the same size halfway comes whole", false, "no pull")
+        }
+        pulls.limit = limit
+        // Sending: a file whose drive is away stays on the list and is said; one added during a pass isn't lost.
+        let sync = SendSync.shared, away = base.appendingPathComponent("Unplugged/x.mov"), one = base.appendingPathComponent("one.mov"), two = base.appendingPathComponent("two.mov")
+        for file in [one, two] { fm.createFile(atPath: file.path, contents: Data(repeating: 7, count: 5000)) }
+        sync.send([away, one])
+        let sendingPass = Task { await sync.pass() }
+        for _ in 0..<2000 where sync.sending == nil { await Task.yield() }
+        let during = sync.sending != nil
+        sync.send([two])
+        await sendingPass.value
+        check("next: a file whose drive is away stays on the list, and one added meanwhile", during && sync.files.contains(away.path) && sync.files.contains(two.path)
+              && sync.problem != nil, "\(during) \(sync.files) \(sync.problem ?? "")")
+        sync.removeFiles()
+        check("next: files waiting can be taken off the list", sync.files.isEmpty && fm.fileExists(atPath: two.path))
         pulls.remove(job)
         // One whose size wasn't known: never an empty file.
         pulls.pullPieces(share: share, items: [RemotePieces.Item(share: id, path: "Open/a.mov", range: nil, frames: nil)], sizes: [:], into: local)
-        if let job = pulls.jobs.first {
+        if let job = pulls.jobs.last {
             _ = await pulls.pass(job)
             let file = URL(fileURLWithPath: job.destination).appendingPathComponent(RemotePieces.folder + "/Open/a.mov")
             check("next: an original of unknown size comes whole", (try? Data(contentsOf: file)) == changed, "\(String(describing: pulls.progress[job.id]))")

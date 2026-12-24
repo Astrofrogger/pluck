@@ -62,6 +62,8 @@ extension PhotoSelfTest {
         check("sync rates: a phone's 29.98 and 29.87 make a 29.97 timeline, 15 stays 15",
               CameraSyncExport.rate(camera([29.98, 29.87, 30000.0 / 1001])) == 30000.0 / 1001 && CameraSyncExport.rate(camera([15])) == 15,
               "\(CameraSyncExport.rate(camera([29.98, 29.87, 30000.0 / 1001]))) \(CameraSyncExport.rate(camera([15])))")
+        check("sync rates: as many of two rates make the lower one, every time", (0..<20).allSatisfy { n in
+            CameraSyncExport.rate(camera(n % 2 == 0 ? [25, 50] : [50, 25])) == 25 && CameraSyncExport.rate(camera([24, 60, 30, 48])) == 24 } && CameraSyncExport.rate(camera([25, 50, 50])) == 50)
         // A sound recorder's timecode (no picture rate) checked to a frame: one 0.5 s off its other clip goes by its sound.
         var recorder = SyncCamera(name: "R", key: "r", clips: [100.0, 200].enumerated().map { n, tc in
             var clip = SyncClip(path: "/sync-rates/rec/\(n).wav"); clip.hasAudio = true; clip.duration = 60; clip.timecode = tc; return clip

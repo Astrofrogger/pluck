@@ -86,12 +86,19 @@ extension OfficeRenderClient {
     /// can be asked for at once, each on its own connection.
     func fileData(share: String, path: String, kind: FileKind, format: OfficeProxies.Format = .light,
                   offset: Int64, length: Int = OfficeLink.fileChunk, extra: [String: Any] = [:]) async throws -> (data: Data, size: Int64) {
+        let piece = try await filePiece(share: share, path: path, kind: kind, format: format, offset: offset, length: length, extra: extra)
+        return (piece.data, piece.size)
+    }
+
+    /// The same with the file's date at the office (nil: an office Mac from before it said so).
+    func filePiece(share: String, path: String, kind: FileKind, format: OfficeProxies.Format = .light,
+                   offset: Int64, length: Int = OfficeLink.fileChunk, extra: [String: Any] = [:]) async throws -> (data: Data, size: Int64, modified: Double?) {
         let answer = try await ask("fileData", ["share": share, "path": path, "kind": kind.rawValue, "format": format.rawValue,
                                                 "offset": offset, "length": length].merging(extra) { a, _ in a }, timeout: 120)
         guard let data = answer[OfficeActions.bytesKey] as? Data, let size = (answer["size"] as? NSNumber)?.int64Value else {
             throw OfficeLink.Failure.garbled
         }
-        return (data, size)
+        return (data, size, (answer["modified"] as? NSNumber)?.doubleValue)
     }
 
     /// The host's name, whether it's rendering, and its shares.

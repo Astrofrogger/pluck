@@ -217,6 +217,42 @@ extension PhotoSelfTest {
         let apart = file.count == shown.count && !file.isEmpty
             ? zip(file, shown).enumerated().filter { $0.offset % 4 != 3 }.reduce(0.0) { $0 + abs(Double($1.element.0) - Double($1.element.1)) } / Double(file.count / 4 * 3) : -1
         check("denoised export matches the screen", apart >= 0 && apart < 0.5, "under 0.5/255 apart on average; got \(apart)")
+
+        // Saved before the clean decode was made (two sizes at once): it's made first, once.
+        var fresh = catalog.record(paths[2])
+        fresh.denoise = 60; fresh.adjust.moire = 15
+        let before = PhotoRender.hasClean(paths[2], record: fresh)
+        calls = 0
+        PhotoRender.denoiseEngineForTests = { _, output, _ in
+            calls += 1
+            try await Task.sleep(for: .milliseconds(100))
+            try PhotoEngine.context.writeOpenEXRRepresentation(of: truth, to: output)
+        }
+        let late = paths[2], lateRecord = fresh, lateSettings = settings, lateFolder = folder.appendingPathComponent("late", isDirectory: true)
+        async let one = try? PhotoRender.export(late, record: lateRecord, to: lateFolder, settings: lateSettings)
+        async let two = try? PhotoRender.export(late, record: lateRecord, to: lateFolder, settings: lateSettings)
+        let saves = await [one, two]
+        check("export waits for denoise", !before && saves.allSatisfy { $0 != nil } && PhotoRender.hasClean(late, record: fresh) && calls == 1,
+              "no clean decode before, one after, one engine run; got \(before), \(saves.compactMap { $0 }.count) files, \(calls) runs")
+
+        // The clean decode arriving isn't an edit.
+        catalog.endStep()
+        catalog.update([path]) { $0.adjust.exposure = 0.7 }
+        catalog.undo()
+        let redo = catalog.canRedo
+        catalog.touch(path)
+        check("denoise done keeps Redo", redo && catalog.canRedo, "Redo there before and after; got \(redo), \(catalog.canRedo)")
+
+        // The film engine's process dies on a job: that job fails as stopped, the one waiting gets a new process.
+        let mark = folder.appendingPathComponent("died").path
+        let worker = FilmWorker(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c",
+            "read l; if [ -e '\(mark)' ]; then echo '{\"ok\":true}'; sleep 5; else touch '\(mark)'; exit 1; fi"], environment: [:])
+        func ask() async -> Int { do { return try await worker.ask([:])["ok"] as? Bool == true ? 0 : -1 } catch { return (error as NSError).code } }
+        async let died = ask()
+        async let next = ask()
+        let codes = await [died, next].sorted()
+        worker.stop()
+        check("a dead film engine is replaced", codes == [0, 3], "one stopped (3), one answered (0); got \(codes)")
     }
 
     /// With the Python engine in the test copy: its steps go there and back exactly, and both denoisers clean a made-up

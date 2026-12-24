@@ -106,6 +106,20 @@ extension EditSelfTest {
             check("clips not sent stay", back.clips.last?.id == added && back.clips.count == 4, "the clip added since, last; got \(back.clips.count)")
         }
 
+        // Sounds sent there and left alone aren't an edit; one moved or taken out is.
+        func music(_ sounds: String) -> [String]? {
+            var with = link
+            with.sounds = [.init(track: 1, start: 0, end: 100), .init(track: 2, start: 20, end: 90)]
+            return read("""
+            {"start":\(start),"rate":25,"items":[\(item(a, 0, 100, 0, 100)),\(item(a, 100, 200, 125, 225)),\(item(a, 200, 300, 250, 350))],"sounds":[\(sounds)],"markers":[]}
+            """).map { ProjectResolveRead.merge($0, into: before, link: with).1.skipped }
+        }
+        let own = #"{"track":1,"start":\#(start),"end":\#(start + 100)}"#
+        let untouched = music(own + #",{"track":2,"start":\#(start + 20),"end":\#(start + 90)}"#)
+        let movedThere = music(own + #",{"track":2,"start":\#(start + 30),"end":\#(start + 100)}"#), takenOut = music(own)
+        check("sent music left alone isn't a sound edit", untouched?.isEmpty == true && movedThere?.count == 1 && takenOut?.count == 1,
+              "\(untouched ?? []) \(movedThere ?? []) \(takenOut ?? [])")
+
         // A speed change and a sound edit there are said, not silently lost.
         if let other = read("""
         {"start":0,"rate":25,"items":[{"track":1,"path":"\(a)","start":0,"end":100,"sourceStart":0,"sourceEnd":200,"fps":25}],
@@ -125,14 +139,35 @@ extension EditSelfTest {
         print(is_empty({"video": [0], "audio": [0, 0], "subtitle": []}), is_empty({"video": [0], "audio": [0, 3]}),
               is_empty({"video": [0], "audio": [0], "subtitle": [1]}), is_empty({"video": [0, 2]}), is_empty({}))
         """
+        let said = python(code)
+        check("resolve reuses only an empty timeline", said == "True False False False True", said)
+        // The numbers measured in Resolve: a tall clip fitted in a wide timeline, in a project that crops other shapes; the same shape as is.
+        let placed = python(ResolveBridge.placing + "\n" + """
+        class Stub:
+            def GetSetting(self, key):
+                return {"timelineResolutionWidth": "1920", "timelineResolutionHeight": "1080"}.get(key, "scaleToCrop")
+            def GetClipProperty(self, key):
+                return self.size
+        def said(size, **look):
+            stub = Stub()
+            stub.size = size
+            return ",".join(str(round(v)) for v in placed_as(stub, stub, look).values())
+        print(said("1080x1920", Scaling=2, Pan=192.0, Tilt=54.0, CropLeft=0.25, CropTop=0.1), said("3840x2160", Scaling=2, Pan=384.0, CropLeft=0.25), said("", Pan=5.0))
+        """)
+        check("resolve places and crops another shape as Pluck does", placed == "2,607,54,480,341 2,384,480 5", placed)
+        let tall = ProjectResolve.properties(nil, size: CGSize(width: 1920, height: 1080))
+        check("resolve is told to fit a clip without a look", tall["Scaling"] as? Int == 2 && tall.count == 1, "\(tall)")
+    }
+
+    /// What the Mac's own Python prints for this.
+    private static func python(_ code: String) -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         process.arguments = ["-c", code]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
-        guard (try? process.run()) != nil else { return check("resolve reuses only an empty timeline", false, "no python3") }
-        let said = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        check("resolve reuses only an empty timeline", said == "True False False False True", said)
+        guard (try? process.run()) != nil else { return "no python3" }
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

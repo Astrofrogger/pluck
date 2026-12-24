@@ -71,12 +71,11 @@ extension AIStudio {
         item?.aiProgress = nil
         let audio = try await extractAudio(from: file)
         defer { try? FileManager.default.removeItem(at: audio) }
-        let turns = try await Task.detached(priority: .userInitiated) {
+        let turns = try await Self.offMain {
             try await Speakers.turns(in: audio) { progress in
                 Task { @MainActor in item?.aiProgress = progress }
             }
-        }.value
-        transcript.speakerTurns = turns
-        TranscriptStore.save(transcript)
+        }
+        TranscriptStore.update(&transcript) { $0.speakerTurns = turns }
     }
 }

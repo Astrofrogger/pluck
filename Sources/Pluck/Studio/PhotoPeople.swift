@@ -135,9 +135,14 @@ final class PhotoPeople {
                 while Self.editing { try? await Task.sleep(for: .seconds(2)) }
                 let path = waiting.removeFirst()
                 // A file that can't be read now (a drive not plugged in) isn't marked looked at: it's tried again next time.
-                guard let found = await Task.detached(priority: .background, operation: { Self.readable(path) ? Self.faces(in: path) : nil }).value
-                else { continue }
-                add(found, from: path)
+                // (Who they look like is worked out there too: with many faces known it takes a while.)
+                let known = faces
+                guard let (found, near) = await Task.detached(priority: .background, operation: { () -> ([PhotoFace], [[UUID]])? in
+                    guard Self.readable(path) else { return nil }
+                    let found = Self.faces(in: path)
+                    return (found, found.map { Self.near($0, in: known) })
+                }).value else { continue }
+                add(found, from: path, near: near)
             }
             working = false
         }
@@ -158,26 +163,44 @@ final class PhotoPeople {
         CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil).flatMap { CGImageSourceGetCount($0) > 0 ? $0 : nil } != nil
     }
 
-    /// A file's faces, placed with the people already known.
-    func add(_ found: [PhotoFace], from path: String) {
+    /// A file's faces, placed with the people already known (`near`: the faces each looks like, when already worked out).
+    func add(_ found: [PhotoFace], from path: String, near: [[UUID]]? = nil) {
         scanned.insert(path)
-        for var face in found {
-            face.person = match(for: face)
+        for (index, face) in found.enumerated() {
+            var face = face
+            face.person = match(for: face, near: near?[index] ?? Self.near(face, in: faces))
             faces.append(face)
         }
+        if !found.isEmpty { revision += 1 }
+        // (The file holds every face there is: not written after each photo while many are looked at.)
+        scheduleSave(after: waiting.isEmpty ? 2 : 30)
+    }
+
+    /// Files moved through Pluck: their faces go along.
+    func relocate(_ moved: (String) -> String?, one: String?) {
+        let files = (one.map { scanned.contains($0) ? [$0] : [] } ?? Array(scanned)).compactMap { path in moved(path).map { (path, $0) } }
+        guard !files.isEmpty else { return }
+        for (old, new) in files { scanned.remove(old); scanned.insert(new) }
+        for index in faces.indices { if let new = moved(faces[index].path) { faces[index].path = new } }
         changed()
+    }
+
+    /// The faces that look like the same person as this one, the most alike first.
+    nonisolated private static func near(_ face: PhotoFace, in faces: [PhotoFace]) -> [UUID] {
+        faces.filter { $0.path != face.path && $0.removed != true }
+            .map { ($0.id, distance(face.print, $0.print)) }
+            .filter { $0.1 < sameBelow }
+            .sorted { $0.1 < $1.1 }
+            .map(\.0)
     }
 
     /// The person a new face belongs to: the one of the nearest face close enough that isn't in the
     /// same photo already. A face close enough that has no person yet starts one with it.
-    private func match(for face: PhotoFace) -> UUID? {
+    private func match(for face: PhotoFace, near: [UUID]) -> UUID? {
         let taken = Set(faces.filter { $0.path == face.path }.compactMap(\.person))
-        let near = faces.indices
-            .filter { faces[$0].path != face.path && faces[$0].removed != true }
-            .map { ($0, Self.distance(face.print, faces[$0].print)) }
-            .filter { $0.1 < Self.sameBelow }
-            .sorted { $0.1 < $1.1 }
-        for (index, _) in near {
+        for id in near {
+            // (Taken off a person since: never put with anyone by itself.)
+            guard let index = faces.firstIndex(where: { $0.id == id }), faces[index].removed != true else { continue }
             if let person = faces[index].person {
                 if !taken.contains(person) { return person }
             } else {
@@ -365,10 +388,14 @@ final class PhotoPeople {
 
     private func changed() {
         revision += 1
+        scheduleSave(after: 2)
+    }
+
+    private func scheduleSave(after seconds: Double) {
         guard !saveScheduled else { return }
         saveScheduled = true
         Task {
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: .seconds(seconds))
             saveScheduled = false
             save(wait: false)
         }
@@ -430,6 +457,8 @@ struct PeopleSidebarSection: View {
     @State private var people = PhotoPeople.shared
     @State private var renaming: UUID?
     @State private var name = ""
+    /// Two people to put together, asked first: it can't be taken apart again.
+    @State private var merging: (from: PhotoPerson, into: PhotoPerson)?
 
     var body: some View {
         let shown = people.shown
@@ -449,6 +478,17 @@ struct PeopleSidebarSection: View {
                 TextField("Name", text: $name)
                 Button("OK") { if let id = renaming { people.rename(id, to: name) }; renaming = nil }
                 Button("Cancel", role: .cancel) { renaming = nil }
+            }
+            .alert(Text(merging.map { "Merge “\(people.title($0.from))” into “\(people.title($0.into))”?" } ?? ""),
+                   isPresented: Binding(get: { merging != nil }, set: { if !$0 { merging = nil } })) {
+                Button("Merge") {
+                    guard let pair = merging else { return }
+                    people.merge(pair.from.id, into: pair.into.id)
+                    if selected == pair.from.id { open(pair.into.id) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This can’t be undone.")
             }
         }
     }
@@ -473,17 +513,15 @@ struct PeopleSidebarSection: View {
             if !others.isEmpty {
                 Menu("Merge Into") {
                     ForEach(others) { other in
-                        Button(people.title(other)) {
-                            people.merge(person.id, into: other.id)
-                            if selected == person.id { open(other.id) }
-                        }
+                        Button(people.title(other)) { merging = (person, other) }
                     }
                 }
             }
         }
         .draggable(person.id.uuidString)
         .dropDestination(for: String.self) { ids, _ in
-            for id in ids.compactMap(UUID.init(uuidString:)) where id != person.id { people.merge(id, into: person.id) }
+            guard let id = ids.compactMap(UUID.init(uuidString:)).first(where: { $0 != person.id }), let from = people.person(id) else { return false }
+            merging = (from, person)
             return true
         }
     }

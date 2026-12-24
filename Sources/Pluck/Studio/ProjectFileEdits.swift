@@ -266,6 +266,7 @@ extension Project {
                 } else {
                     part.end = part.start + (to - from) * item.speed
                 }
+                part.look?.shiftKeys(by: from - at)
                 if from > at { part.fadeIn = 0 }
                 if to < at + item.length { part.fadeOut = 0 }
                 part.at = from - range.lowerBound

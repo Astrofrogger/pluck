@@ -53,7 +53,7 @@ final class Stabilizer {
 
     // MARK: - Measuring and making
 
-    nonisolated private static func make(_ path: String, progress: @escaping @Sendable (Double) -> Void) async throws {
+    nonisolated static func make(_ path: String, progress: @escaping @Sendable (Double) -> Void) async throws {
         let url = URL(fileURLWithPath: path)
         let asset = AVURLAsset(url: url)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
@@ -93,6 +93,8 @@ final class Stabilizer {
                 }
                 previous = buffer
             }
+            // Ended by an error (its drive went away, a damaged file), not by the end of the file.
+            if reader.status == .failed { throw reader.error ?? NSError(domain: "Pluck", code: 21) }
         }
         // 2. The path the camera should have taken (smoothed over about a second), and the
         //    correction to get there, full size.
@@ -119,6 +121,8 @@ final class Stabilizer {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let partial = target.deletingPathExtension().appendingPathExtension("part.mov")
         try? FileManager.default.removeItem(at: partial)
+        // Nothing half made stays behind (once whole it's moved away, and there's nothing here).
+        defer { try? FileManager.default.removeItem(at: partial) }
         let reader = try AVAssetReader(asset: asset)
         let videoOut = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         reader.add(videoOut)
@@ -194,9 +198,13 @@ final class Stabilizer {
                 try await Task.sleep(for: .milliseconds(3))
             }
         }
+        // A copy cut short would be used from then on as if it were whole.
+        guard reader.status != .failed else {
+            writer.cancelWriting()
+            throw reader.error ?? NSError(domain: "Pluck", code: 21)
+        }
         await writer.finishWriting()
         guard writer.status == .completed else {
-            try? FileManager.default.removeItem(at: partial)
             throw writer.error ?? NSError(domain: "Pluck", code: 21)
         }
         try? FileManager.default.removeItem(at: target)

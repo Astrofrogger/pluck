@@ -87,6 +87,7 @@ enum DeliverShareForReview {
                       queue: DeliverShareQueue = .shared) async {
         let target = upload.flatMap { publish.host($0.host) }
         if let upload { DeliverUploadDestination.remember(upload.folder, host: upload.host, project: project) }
+        var left = 0
         for (item, match) in plan(items, project: project, asVersions: asVersions, store: store) {
             var reference: (path: String, size: Int64)?
             var local: URL?
@@ -119,7 +120,7 @@ enum DeliverShareForReview {
                 else if let local { _ = try? store.addVersion(local, to: match.id) }
             } else if let reference {
                 if item.folder, case .nas(let id, let path) = item.location, let host = ReviewPublish.shared.host(id) {
-                    await addNASFolder(host, path: path, name: item.name, into: project, parent: nil, depth: 0, store: store)
+                    left += await addNASFolder(host, path: path, name: item.name, into: project, parent: nil, depth: 0, store: store)
                 } else {
                     store.addReferences([(name: item.stem, kind: item.kind, path: reference.path, size: reference.size)], to: project)
                 }
@@ -127,19 +128,24 @@ enum DeliverShareForReview {
                 _ = try? store.add([local], to: project, folder: nil)
             }
         }
+        if left > 0 {
+            DeliverNASAlert.shared.report(.init(title: String(localized: "Not everything was added"),
+                                                detail: String(localized: "\(left) files or folders were left out: too many, too deep, or the NAS didn’t list them."), project: project))
+        }
         // Another host than the data host: published there as before (§12).
         if let host, host.id != DeliverSync.shared.state.host { await ReviewPublish.shared.publish(.project(project), to: host) }
     }
 
-    /// A NAS folder: a folder of its files by reference (≤ 8 deep, ≤ 2,000 files).
-    private static func addNASFolder(_ host: Deliver.Host, path: String, name: String, into project: UUID, parent: UUID?, depth: Int, store: DeliverStore) async {
+    /// A NAS folder: a folder of its files by reference (≤ 8 deep, ≤ 2,000 files). Returns how many files or folders were left out.
+    private static func addNASFolder(_ host: Deliver.Host, path: String, name: String, into project: UUID, parent: UUID?, depth: Int, store: DeliverStore) async -> Int {
         guard depth < 8, let made = store.newFolder(name, in: project, parent: parent),
-              let entries = try? await ReviewHostClient.browse(host, path: path) else { return }
-        let files = entries.filter { !$0.folder && DeliverStore.kind(URL(fileURLWithPath: $0.name)) != .other }.prefix(2000)
-        let added = store.addReferences(files.map { (name: ($0.name as NSString).deletingPathExtension, kind: DeliverStore.kind(URL(fileURLWithPath: $0.name)),
-                                                     path: ReviewPublish.nasPath(host: host.id, path: $0.path), size: $0.size ?? 0) }, to: project)
-        for asset in added { store.move(asset: asset.id, to: made.id) }
-        for folder in entries where folder.folder { await addNASFolder(host, path: folder.path, name: folder.name, into: project, parent: made.id, depth: depth + 1, store: store) }
+              let entries = try? await ReviewHostClient.browse(host, path: path) else { return 1 }
+        let files = entries.filter { !$0.folder && DeliverStore.kind(URL(fileURLWithPath: $0.name)) != .other }
+        let added = store.addReferences(files.prefix(2000).map { (name: ($0.name as NSString).deletingPathExtension, kind: DeliverStore.kind(URL(fileURLWithPath: $0.name)),
+                                                     path: ReviewPublish.nasPath(host: host.id, path: $0.path), size: $0.size ?? 0) }, to: project, folder: made.id)
+        var left = files.count - added.count
+        for folder in entries where folder.folder { left += await addNASFolder(host, path: folder.path, name: folder.name, into: project, parent: made.id, depth: depth + 1, store: store) }
+        return left
     }
 
     /// An Edit Anywhere file through the pull manager into Review/Imported/ (waits until it's here, up to 6 hours).

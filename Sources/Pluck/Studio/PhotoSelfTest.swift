@@ -194,5 +194,15 @@ enum PhotoSelfTest {
         PhotoPasteboard.paste(PasteGroup.chosen, to: [b])
         catalog.undo()
         check("paste is one undo step", catalog.record(b).adjust.exposure == 0.5, "exposure 0.5; got \(catalog.record(b).adjust.exposure)")
+
+        catalog.update([a]) { $0.adjust.border = PhotoBorder(); $0.adjust.straighten = 2; $0.adjust.fillEdges = true; $0.denoise = 40 }
+        PhotoPasteboard.copy(a)
+        PhotoPasteboard.paste([.crop, .presence, .detail], to: [b])
+        let whole = catalog.record(b)
+        check("paste brings edge fill, border and denoise", whole.adjust.fillEdges == true && whole.adjust.border != nil && whole.denoise == 40)
+        catalog.takeSnapshot(of: b)
+        catalog.update([b]) { $0.denoise = 0 }
+        if let kept = catalog.record(b).snapshots.last { catalog.restore(kept, on: b) }
+        check("a snapshot brings its denoise back", catalog.record(b).denoise == 40, "40; got \(catalog.record(b).denoise)")
     }
 }

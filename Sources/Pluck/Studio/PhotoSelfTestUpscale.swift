@@ -6,6 +6,15 @@ import ImageIO
 /// enlargement; and a whole 24 MP RAW done end to end as a DNG beside it, with its time.
 extension PhotoSelfTest {
     static func upscaleTest() async {
+        // One photo that can't be read doesn't end the rest.
+        let bad = ["one", "two"].map { FileManager.default.temporaryDirectory.appendingPathComponent("pluck-\($0).jpg") }
+        for url in bad { try? Data("not a photo".utf8).write(to: url) }
+        PhotoMerger.shared.enlarge(bad.map(\.path))
+        for _ in 0..<200 where PhotoMerger.shared.working != nil { try? await Task.sleep(for: .milliseconds(50)) }
+        let said = PhotoMerger.shared.problem ?? ""
+        check("enlarging goes on past a bad photo", bad.allSatisfy { said.contains($0.lastPathComponent) }, "both names; got “\(said)”")
+        PhotoMerger.shared.dismissProblem()
+        for url in bad { try? FileManager.default.removeItem(at: url) }
         guard PhotoUpscale.isSupported else { skip("upscale", "not on this Mac"); return }
         let folder = URL(fileURLWithPath: photos).deletingLastPathComponent()
         let raw = folder.appendingPathComponent("raws/DSC02845.ARW")

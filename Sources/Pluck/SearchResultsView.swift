@@ -50,8 +50,8 @@ struct SearchResultsView: View {
                 .controlSize(.large)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .failed:
-            ContentUnavailableView("Search Didn’t Work", systemImage: "wifi.exclamationmark",
-                                   description: Text("Check your internet connection and try again."))
+            ContentUnavailableView("Search Didn’t Work", systemImage: session.problem == nil ? "wifi.exclamationmark" : "exclamationmark.triangle",
+                                   description: session.problem.map { Text($0) } ?? Text("Check your internet connection and try again."))
                 .frame(maxHeight: .infinity)
         case .ready where session.results.isEmpty:
             ContentUnavailableView.search(text: session.query)

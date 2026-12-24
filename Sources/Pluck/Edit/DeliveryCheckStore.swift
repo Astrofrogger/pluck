@@ -68,6 +68,14 @@ final class DeliveryCheckStore {
         check(all: false, manager: manager)
     }
 
+    /// Takes a file out of the queue (the file itself stays); one being checked stops counting.
+    func remove(_ id: Item.ID) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items.remove(at: index)
+        if current == id { current = items.indices.contains(index) ? items[index].id : items.last?.id }
+        save()
+    }
+
     func setSpec(_ specID: String?, for id: Item.ID, manager: DownloadManager?) {
         guard let index = items.firstIndex(where: { $0.id == id }), items[index].specID != specID else { return }
         items[index].specID = specID
@@ -113,6 +121,7 @@ final class DeliveryCheckStore {
             }
             for (item, spec) in queue {
                 guard !Task.isCancelled else { break }
+                guard items.contains(where: { $0.id == item.id }) else { continue }
                 let id = item.id, file = item.file
                 if items.count == 1 || current == nil { current = id }
                 progress = 0

@@ -19,26 +19,27 @@ enum ProjectKeyframeRender {
                        ffmpeg: String, folder: URL) async -> (files: [UUID: URL], problem: String?) {
         var files: [UUID: URL] = [:]
         let clips = project.clips
-        let overlap = ProjectModel.dissolveOverlaps(clips, lengths: lengths)
-        var jobs: [(clip: ProjectClip, before: Double, after: Double, main: Bool)] = []
+        let grid = ProjectFrames(clips, lengths: lengths, fps: fps)
+        var jobs: [(clip: ProjectClip, part: ProjectFrames.Segment, main: Bool)] = []
         for (k, clip) in clips.enumerated() where isKeyed(clip) && streams[clip.path]?.contains("video") == true {
-            jobs.append((clip, overlap[k], k + 1 < clips.count ? overlap[k + 1] : 0, true))
+            jobs.append((clip, grid.segments[k], true))
         }
         for track in project.tracks ?? [] where track.kind == .video && !track.hidden {
-            for item in track.items where isKeyed(item) && streams[item.path]?.contains("video") == true { jobs.append((item, 0, 0, false)) }
+            for item in track.items where isKeyed(item) && streams[item.path]?.contains("video") == true {
+                jobs.append((item, grid.segment(from: item.at ?? 0, to: (item.at ?? 0) + item.length), false))
+            }
         }
-        for job in jobs {
+        for job in jobs where job.part.count > 0 {
             guard !Task.isCancelled else { return (files, nil) }
             let source = folder.appendingPathComponent("k-\(job.clip.id.uuidString)-src.mov")
             let out = folder.appendingPathComponent("k-\(job.clip.id.uuidString).mov")
-            let length = job.clip.length + job.before + job.after
-            let arguments = sourceArguments(job.clip, before: job.before, after: job.after, fps: fps, output: source)
+            let length = Double(job.part.count) / grid.fps
+            let arguments = sourceArguments(job.clip, before: job.part.before, after: job.part.after, fps: fps, output: source)
             let outcome = await EditorExport.run(ffmpeg, arguments, total: length, progress: { _ in })
             guard outcome.isDone else {
                 return (files, outcome.isFailed ? EditorExport.readable(outcome) ?? String(localized: "A keyframed clip couldn’t be drawn.") : nil)
             }
-            let frames = max(Int((length * fps).rounded()), 1)
-            guard await place(source, to: out, clip: job.clip, before: job.before, frames: frames, size: size, fps: fps, main: job.main) else {
+            guard await place(source, to: out, clip: job.clip, before: job.part.before, frames: job.part.count, size: size, fps: grid.fps, main: job.main) else {
                 return (files, Task.isCancelled ? nil : String(localized: "A keyframed clip couldn’t be drawn."))
             }
             try? FileManager.default.removeItem(at: source)
@@ -49,18 +50,18 @@ enum ProjectKeyframeRender {
 
     /// ffmpeg's command for a clip's own frames (with a dissolve's extra frames either side), as ProRes 4444.
     static func sourceArguments(_ clip: ProjectClip, before: Double, after: Double, fps: Double, output: URL) -> [String] {
-        func number(_ value: Double) -> String { String(format: "%.4f", value) }
+        func number(_ value: Double) -> String { String(format: "%.6f", value) }
         let look = clip.look ?? ClipLook()
         let copy = look.stabilize ? Stabilizer.copy(for: clip.path)?.path : nil
         let length = clip.length + before + after
         let from: Double, steps: [String]
         if let freeze = clip.freeze {
-            from = freeze
+            from = max(freeze - ClipLook.early, 0)
             steps = ClipLook.ffmpegSourceSteps(start: 0, end: 1, look: look, steadied: copy != nil, hold: length, path: clip.path)
         } else {
             let start = clip.start - before * clip.speed, end = clip.end + after * clip.speed
-            from = max(start, 0)
-            steps = ClipLook.ffmpegSourceSteps(start: start - from, end: end - from, look: look, steadied: copy != nil, path: clip.path)
+            from = max(start - ClipLook.early, 0)
+            steps = ClipLook.ffmpegSourceSteps(start: 0, end: end - from, look: look, steadied: copy != nil, path: clip.path)
         }
         var inputs: [String] = []
         if from > 0 { inputs += ["-ss", number(from)] }
@@ -112,14 +113,15 @@ enum ProjectKeyframeRender {
             let progress = min(max(at / max(clip.length, 0.001), 0), 1)
             var picture = ClipLook.place(frame, look: look.resolved(at: at), progress: progress, in: size, onBlack: main)
             picture = ProjectTransitionRender.clipped(picture)
-            // ProRes keeps its alpha straight.
-            if !main { picture = picture.unpremultiplyingAlpha() }
+            // ProRes keeps its alpha straight: taken out of the video's own numbers (not out of light), written as they are.
+            let own = main ? nil : picture.matchedFromWorkingSpace(to: ProjectCompositor.video)
+            if let own { picture = own.unpremultiplyingAlpha() }
             while !input.isReadyForMoreMediaData, writer.status == .writing, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
             guard writer.status == .writing, let pool = adaptor.pixelBufferPool else { break }
             var buffer: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
             guard let buffer else { break }
-            context.render(picture, to: buffer, bounds: rect, colorSpace: ProjectCompositor.video)
+            context.render(picture, to: buffer, bounds: rect, colorSpace: own == nil ? ProjectCompositor.video : nil)
             let time = CMTime(value: CMTimeValue(made) * 1000, timescale: CMTimeScale((fps * 1000).rounded()))
             guard adaptor.append(buffer, withPresentationTime: time) else { break }
             made += 1

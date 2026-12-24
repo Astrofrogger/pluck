@@ -77,6 +77,8 @@ enum RemoteDriveWriteHost {
         // {share, path, baseSize?, baseModified?} → {trashed} (false: changed at the office since, kept there)
         OfficeActions.register("driveRemove") { arguments, device in
             let place = try RemoteEditHost.share(arguments["share"])
+            // (Gone already: the answer to an earlier try was lost.)
+            if gone(arguments, device) { return ["trashed": true] }
             let file = try OfficeActions.require(\.render, device, share: place, path: try OfficeActions.text(arguments["path"]))
             guard RemoteEditHost.relative(file, in: place.root) != "" else { throw OfficeActions.incomplete() }
             guard !inHidden(RemoteEditHost.relative(file, in: place.root)) else { throw OfficeInbox.Problem.badPath }
@@ -86,14 +88,31 @@ enum RemoteDriveWriteHost {
         // {share, path (from), to, baseSize?, baseModified? (the file at `to` as this Mac knows it)} → {name, conflict}
         OfficeActions.register("driveRename") { arguments, device in
             let place = try RemoteEditHost.share(arguments["share"])
-            let from = try OfficeActions.require(\.render, device, share: place, path: try OfficeActions.text(arguments["path"]))
-            guard !inHidden(RemoteEditHost.relative(from, in: place.root)) else { throw OfficeInbox.Problem.badPath }
             var moved = arguments
             moved["path"] = arguments["to"]
-            let (folder, name) = try target(moved, device)
             let base = stamp(arguments), mac = device.name, root = place.root
+            // (Moved already, the answer lost: the name is there, and it isn't the file this Mac knew under it.)
+            if gone(arguments, device), let (folder, name) = try? target(moved, device), exists(folder.appendingPathComponent(name)),
+               base == nil || stamp(of: folder.appendingPathComponent(name)) != base { return ["name": name, "conflict": false] }
+            let from = try OfficeActions.require(\.render, device, share: place, path: try OfficeActions.text(arguments["path"]))
+            guard !inHidden(RemoteEditHost.relative(from, in: place.root)) else { throw OfficeInbox.Problem.badPath }
+            // Folder roles go by path: under another name, a No Access folder in it would be open.
+            if RemoteEditHost.isDirectory(from) {
+                let key = OfficeAccess.folderKey(root: root, share: place.id, relative: RemoteEditHost.relative(from, in: root))
+                guard !OfficeAccess.shared.grants.contains(where: { $0.live != nil && ($0.folder == key || $0.folder?.hasPrefix(key + "/") == true) }) else {
+                    throw OfficeLink.Failure.office(String(localized: "This folder, or one in it, has its own access rights, so it can only be renamed on the office Mac."))
+                }
+            }
+            let (folder, name) = try target(moved, device)
             return try await Task.detached { try rename(from, root: root, folder: folder, name: name, base: base, mac: mac) }.value
         }
+    }
+
+    /// Whether a path isn't there (any more), in a folder where this Mac is an Editor.
+    private static func gone(_ arguments: [String: Any], _ device: OfficeRenderServer.Device) -> Bool {
+        guard let (folder, name) = try? target(arguments, device) else { return false }
+        var info = stat()
+        return lstat(folder.appendingPathComponent(name).path, &info) != 0 && errno == ENOENT
     }
 
     /// The folder (resolved in the share, where this Mac is an Editor) and the checked name of `path`'s last part.
@@ -1021,11 +1040,21 @@ final class RemoteDriveWrites {
                 }
             } catch OfficeLink.Failure.office(let message) {
                 overlay.refused(path, message)
+            } catch let error where isLocal(error) {
+                // This Mac's own trouble, not the office's: said, and the files after it go on.
+                overlay.refused(path, String(localized: "This Mac couldn’t read it to send it. Is its disk full?"))
             } catch {
                 return false
             }
         }
         return true
+    }
+
+    /// An error of this Mac's disk, not of the connection to the office.
+    nonisolated static func isLocal(_ error: Error) -> Bool {
+        if error is RemoteDriveError { return true }
+        let error = error as NSError
+        return error.domain == NSCocoaErrorDomain && error.code <= NSFileErrorMaximum
     }
 
     /// One file: a copy of its spool as it is now (later writes go with the next pass), resumed, checked, placed.
@@ -1045,6 +1074,7 @@ final class RemoteDriveWrites {
         var have = (try await client.ask("driveWriteState", file)["have"] as? NSNumber)?.int64Value ?? 0
         let handle = try FileHandle(forReadingFrom: copy)
         defer { try? handle.close() }
+        var restarted = false
         while true {
             // Written again meanwhile (a slow writer): this copy is old, the newer one goes once it's left alone.
             guard overlay.unchanged(path, spool: spoolName, version: item.version) else { return overlay.slowed(path) }
@@ -1055,7 +1085,15 @@ final class RemoteDriveWrites {
             piece["data"] = chunk.base64EncodedString()
             let last = have + Int64(chunk.count) == size
             if last { piece["sha256"] = sha }
-            let answer = try await client.ask("driveWrite", piece, timeout: last ? RemoteSendInto.lastTimeout(size) : 120)
+            let answer: [String: Any]
+            do {
+                answer = try await client.ask("driveWrite", piece, timeout: last ? RemoteSendInto.lastTimeout(size) : 120)
+            } catch OfficeLink.Failure.office(_) where !restarted {
+                // The office had another part of it, or it arrived damaged: once more from what's there now.
+                restarted = true
+                have = (try await client.ask("driveWriteState", file)["have"] as? NSNumber)?.int64Value ?? 0
+                continue
+            }
             have = (answer["have"] as? NSNumber)?.int64Value ?? have
             if let name = answer["name"] as? String {
                 let folder = RemoteDriveOverlay.parent(remote)

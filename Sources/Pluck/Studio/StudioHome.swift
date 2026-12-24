@@ -160,10 +160,7 @@ struct HomeActivity: View {
     private var fresh: [(entry: LibraryStore.Entry, subscription: Subscription)] {
         var found: [(entry: LibraryStore.Entry, subscription: Subscription)] = []
         for subscription in subscriptions.list {
-            let downloaded = Set(subscription.downloaded)
-            for entry in library.entries where entry.source.map({ downloaded.contains(Links.identity($0)) }) ?? false {
-                found.append((entry, subscription))
-            }
+            found += library.entries(from: subscription.downloaded).map { ($0, subscription) }
         }
         return Array(found.sorted { $0.entry.added > $1.entry.added }.prefix(6))
     }
@@ -199,7 +196,7 @@ struct HomeActivity: View {
                 if manager.hasFinished {
                     Button("Clear finished") { withAnimation { manager.clearFinished() } }.buttonStyle(.plain)
                 }
-                if manager.items.count > 4 {
+                if manager.items.count > 4 || allDownloads || manager.items.contains(where: { $0.state == .failed || $0.state == .paused }) {
                     Button(allDownloads ? "Show less" : "See all") { withAnimation(.snappy) { allDownloads.toggle() } }.buttonStyle(.plain)
                 }
                 if !active.isEmpty {
@@ -255,6 +252,7 @@ private struct HomeVideoCard: View {
 private struct DownloadLine: View {
     let item: DownloadItem
     @Environment(DownloadManager.self) private var manager
+    @Environment(\.openPluckSettings) private var openSettings
 
     var body: some View {
         HStack(spacing: 12) {
@@ -288,7 +286,7 @@ private struct DownloadLine: View {
         .onTapGesture {
             if let file = item.existingFile, EditorTarget.canOpen(file) { StudioNavigator.shared.open(EditorTarget(path: file.path)) }
         }
-        .help(item.existingFile != nil ? Text("Open in the Editor") : Text(item.title))
+        .help(item.existingFile != nil ? Text("Open in the Editor") : Text(item.state == .failed ? item.errorMessage ?? item.title : item.title))
     }
 
     private var shownProgress: Double {
@@ -303,11 +301,16 @@ private struct DownloadLine: View {
         Group {
             switch item.state {
             case .failed:
-                Button("Retry") { manager.retry(item) }.buttonStyle(.plain).foregroundStyle(.orange)
+                HStack(spacing: 10) {
+                    if item.needsLogin, !item.fromOtherDevice {
+                        Button("Choose Browser…") { openSettings(.advanced) }.buttonStyle(.plain)
+                    }
+                    Button("Retry") { manager.retry(item) }.buttonStyle(.plain).foregroundStyle(.orange)
+                }
             case .finished:
                 Text("Done")
             case .paused:
-                Text("Paused")
+                Button("Resume") { manager.resume(item) }.buttonStyle(.plain).foregroundStyle(.orange)
             case .cancelled:
                 Text("Stopped")
             case .queued:

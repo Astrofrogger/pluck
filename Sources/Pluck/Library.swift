@@ -65,6 +65,7 @@ final class LibraryStore {
     private(set) var duplicates: [Entry] = []
     @ObservationIgnored private var duplicatesTask: Task<Void, Never>?
     @ObservationIgnored private var countsCache: (version: Int, counts: Counts)?
+    @ObservationIgnored private var linksCache: (version: Int, byLink: [String: [Int]])?
     @ObservationIgnored private var saveScheduled = false
     /// Files taken out of the Library, and when: the download list doesn't put them back (only
     /// downloading them again does).
@@ -146,6 +147,9 @@ final class LibraryStore {
     /// A file (or a folder) moved or renamed through Pluck: its entries follow it.
     func relocate(from old: String, to new: String) {
         guard old != new else { return }
+        #if STUDIO
+        PhotoCatalog.shared.relocate(from: old, to: new)
+        #endif
         var list = entries, moved = Set<Int>()
         var pairs: [(String, String)] = []
         for index in list.indices {
@@ -177,6 +181,8 @@ final class LibraryStore {
     func setTitle(_ title: String, for path: String) {
         guard let position = entries.firstIndex(where: { $0.path == path }) else { return }
         entries[position].title = title
+        // (Its row in the download list too: that one's title comes back here with every save.)
+        for item in AppDelegate.shared?.manager.items ?? [] where item.fileURL?.path == path { item.title = title }
         scheduleSave()
     }
 
@@ -212,6 +218,16 @@ final class LibraryStore {
         return counts
     }
 
+    /// The entries downloaded from any of these links (as `Links.identity`), in the Library's order.
+    func entries(from links: some Sequence<String>) -> [Entry] {
+        if linksCache?.version != version {
+            var byLink: [String: [Int]] = [:]
+            for (index, entry) in entries.enumerated() { if let source = entry.source { byLink[Links.identity(source), default: []].append(index) } }
+            linksCache = (version, byLink)
+        }
+        return Set(links).flatMap { linksCache?.byLink[$0] ?? [] }.sorted().map { entries[$0] }
+    }
+
     private func changed() {
         version += 1
         duplicatesTask?.cancel()
@@ -225,13 +241,15 @@ final class LibraryStore {
         }
     }
 
-    /// Entries that look like the same thing saved more than once: the same page, or the same
-    /// size and length. Grouped together, newest first within a group.
-    nonisolated private static func findDuplicates(_ entries: [Entry]) -> [Entry] {
+    /// Entries that look like the same thing saved more than once: the same page as the same kind (its video and its
+    /// sound are two things, and so is each clip of it), or the same size and length. Grouped together, newest first
+    /// within a group.
+    nonisolated static func findDuplicates(_ entries: [Entry]) -> [Entry] {
         var groups: [String: [Entry]] = [:]
         for entry in entries where FileManager.default.fileExists(atPath: entry.path) {
             let key: String
-            if let source = entry.source { key = "page:" + source }
+            let isClip = entry.file.deletingPathExtension().lastPathComponent.range(of: #" \(clip [^()]+\)$"#, options: .regularExpression) != nil
+            if let source = entry.source, !isClip { key = "page:\(entry.kind.rawValue):\(source)" }
             else if let size = entry.size, size > 0 { key = "size:\(size):\(Int((entry.duration ?? 0).rounded()))" }
             else { continue }
             groups[key, default: []].append(entry)

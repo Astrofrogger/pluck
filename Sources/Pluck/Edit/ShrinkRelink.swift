@@ -46,7 +46,11 @@ enum ShrinkRelink {
 
     // needs Resolve: checked against Resolve 21's scripting API stubs, not yet run against a real project.
     static let script = #"""
-import os
+import os, unicodedata
+
+def same(path):
+    # (An accented letter can be stored two ways.)
+    return unicodedata.normalize("NFC", path or "")
 
 def clips_in(folder):
     found = list(folder.GetClipList() or [])
@@ -73,7 +77,7 @@ if action == "relink":
     before = current.GetName() if current else None
     if before:
         pm.SaveProject()
-    mapping = cmd["map"]
+    mapping = dict((same(old), new) for old, new in cmd["map"].items())
     names = list(cmd.get("projects", []))
     results = []
     exported = {}
@@ -92,7 +96,7 @@ if action == "relink":
         replaced = 0
         failed = []
         for clip in clips_in(project.GetMediaPool().GetRootFolder()):
-            old = clip.GetClipProperty("File Path")
+            old = same(clip.GetClipProperty("File Path"))
             if old in mapping:
                 if replace(clip, mapping[old]):
                     replaced += 1

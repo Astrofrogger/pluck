@@ -238,7 +238,7 @@ extension AIStudio {
 
                 item.aiStatus = String(localized: "Reading sound…")
                 let decoded = work.appendingPathComponent("in.wav")
-                try await ffmpeg(["-y", "-v", "error", "-i", file.path, "-vn", "-ac", "1", "-ar", "48000", "-c:a", "pcm_f32le", decoded.path],
+                try await ffmpeg(["-y", "-v", "error", "-i", file.path, "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-c:a", "pcm_f32le", decoded.path],
                                  failure: AudioCleanup.Failure.noSound)
 
                 item.aiStatus = String(localized: "Isolating the voice…")
@@ -267,8 +267,9 @@ extension AIStudio {
                 var args = ["-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-i", file.path, "-i", isolated.path,
                             "-filter_complex", audioFilter, "-map_metadata", "0"]
                 if video {
-                    args += ["-map", "0:v", "-map", "[a]", "-map", "0:s?", "-map_chapters", "0", "-c:v", "copy", "-c:s", "copy",
-                             "-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+                    // The first sound track is the clean one; other tracks (a second microphone, a language) stay as they were.
+                    args += ["-map", "0:v", "-map", "[a]", "-map", "0:a?", "-map", "-0:a:0", "-map", "0:s?", "-map_chapters", "0", "-c", "copy",
+                             "-c:a:0", "aac", "-b:a:0", "192k", "-ac:a:0", "2"]
                     if fileExtension != "mkv" { args += ["-movflags", "+faststart"] }
                 } else {
                     args += ["-map", "[a]", "-ac", "2"] + (lossless ? ["-c:a", "pcm_s24le"] : ["-c:a", "aac", "-b:a", "256k"])
@@ -320,6 +321,8 @@ extension AIStudio {
                     Task { @MainActor in item.aiProgress = (Double(index) + progress) / count }
                 }
             }
+            // (Done with: hours of eight channels would be tens of GB.)
+            try? FileManager.default.removeItem(at: decoded)
             try Task.checkCancellation()
             let chain = AudioCleanup.polish(trimming: delay)
             let measured = await AudioCleanup.measure(isolated, chain: chain, loudness: options.loudness, ffmpeg: ffmpegPath)

@@ -179,34 +179,22 @@ extension DeliveryCheck {
 
     // MARK: - Running ffmpeg
 
-    /// The picture's issues, and the transitions found (for the sound: silence at a transition is fine).
-    static func picture(_ file: URL, fps: Double, duration: Double, ffmpeg: String,
-                        progress: @escaping @Sendable (Double) -> Void) async -> (issues: [Issue], transitions: [Transition]) {
-        if ScreenshotMode.scene != nil { measured = [] }
-        let grey = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-delivery-\(UUID().uuidString).gray")
-        defer { try? FileManager.default.removeItem(at: grey) }
-        // shortcut: the grey copy is 2.3 KB a frame on disk (200 MB for an hour at 25 fps); sample it if hour-long checks get common.
-        let graph = "[0:v]scale=320:-2,split[a][b];"
-            + "[a]blackdetect=d=0:pix_th=0.1:pic_th=0.98,freezedetect=n=0.001:d=2,scdet=threshold=100,signalstats,metadata=print:file=-[meta];"
-            + "[b]scale=\(Pixels.w):\(Pixels.h):flags=area,format=gray[grey]"
-        let output = await Self.output(ffmpeg, ["-nostdin", "-v", "error", "-i", file.path, "-an", "-filter_complex", graph,
-                                                "-map", "[meta]", "-fps_mode", "passthrough", "-f", "null", "-",
-                                                "-map", "[grey]", "-fps_mode", "passthrough", "-f", "rawvideo", "-y", grey.path]) { line in
-            if line.hasPrefix("frame:"), let range = line.range(of: "pts_time:"), let t = Double(line[range.upperBound...].trimmingCharacters(in: .whitespaces)) {
-                progress(min(t / max(duration, 1), 1) * 0.9)
-            }
-        }
+    /// ffmpeg's numbers for each frame, taken in line by line (as text, three hours is hundreds of MB).
+    /// The lines come one at a time, and are read once ffmpeg is done.
+    private final class Measured: @unchecked Sendable {
         var times: [Double] = [], mafd: [Double] = [], lows: [Double] = [], highs: [Double] = [], averages: [Double] = []
         var blacks: [(Double, Double?)] = [], freezes: [(Double, Double?)] = []
-        for line in output.split(separator: "\n") {
+
+        /// A frame's time when the line starts one.
+        func add(_ line: Substring, fps: Double) -> Double? {
             if line.hasPrefix("frame:") {
                 let time = line.range(of: "pts_time:").flatMap { Double(line[$0.upperBound...].trimmingCharacters(in: .whitespaces)) }
                 times.append(time ?? (times.last ?? 0) + 1 / max(fps, 1))
                 mafd.append(0); lows.append(0); highs.append(255); averages.append(128)
-                continue
+                return time
             }
             let parts = line.split(separator: "=", maxSplits: 1)
-            guard parts.count == 2, let value = Double(parts[1]), !times.isEmpty else { continue }
+            guard parts.count == 2, let value = Double(parts[1]), !times.isEmpty else { return nil }
             let last = times.count - 1
             switch parts[0] {
             case "lavfi.scd.mafd": mafd[last] = value
@@ -219,9 +207,31 @@ extension DeliveryCheck {
             case "lavfi.signalstats.YAVG": averages[last] = value
             default: break
             }
+            return nil
         }
+    }
+
+    /// The picture's issues, the transitions found (for the sound: silence at a transition is fine), and how many
+    /// frames it has up to when.
+    static func picture(_ file: URL, fps: Double, duration: Double, ffmpeg: String,
+                        progress: @escaping @Sendable (Double) -> Void) async -> (issues: [Issue], transitions: [Transition], frames: Int, end: Double) {
+        if ScreenshotMode.scene != nil { measured = [] }
+        let grey = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-delivery-\(UUID().uuidString).gray")
+        defer { try? FileManager.default.removeItem(at: grey) }
+        // shortcut: the grey copy is 2.3 KB a frame on disk (200 MB for an hour at 25 fps); sample it if hour-long checks get common.
+        // (8 bit for the measurements too: a 10-bit file's numbers are four times as high.)
+        let graph = "[0:v]scale=320:-2,format=yuv420p,split[a][b];"
+            + "[a]blackdetect=d=0:pix_th=0.1:pic_th=0.98,freezedetect=n=0.001:d=2,scdet=threshold=100,signalstats,metadata=print:file=-[meta];"
+            + "[b]scale=\(Pixels.w):\(Pixels.h):flags=area,format=gray[grey]"
+        let measured = Measured()
+        _ = await Self.output(ffmpeg, ["-nostdin", "-v", "error", "-i", file.path, "-an", "-filter_complex", graph,
+                                                "-map", "[meta]", "-fps_mode", "passthrough", "-f", "null", "-",
+                                                "-map", "[grey]", "-fps_mode", "passthrough", "-f", "rawvideo", "-y", grey.path]) { line in
+            if let t = measured.add(line, fps: fps) { progress(min(t / max(duration, 1), 1) * 0.9) }
+        }
+        let times = measured.times, blacks = measured.blacks
         let data = (try? Data(contentsOf: grey, options: .alwaysMapped)) ?? Data()
-        let frames = Frames(times: times, mafd: mafd, low: lows, high: highs, average: averages, fps: fps, duration: duration)
+        let frames = Frames(times: times, mafd: measured.mafd, low: measured.lows, high: measured.highs, average: measured.averages, fps: fps, duration: duration)
         var result = data.withUnsafeBytes { raw -> (issues: [Issue], transitions: [Transition], strays: [Stray]) in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return frames.analyse(nil, blacks: blacks) }
             return frames.analyse(Pixels(base: base, count: min(times.count, raw.count / Pixels.size)), blacks: blacks)
@@ -238,7 +248,7 @@ extension DeliveryCheck {
         progress(1)
         // A picture that stands still in the middle (an end card or a title is fine).
         let frame = 1 / max(fps, 1)
-        for (start, endTime) in freezes {
+        for (start, endTime) in measured.freezes {
             let end = endTime ?? duration
             guard end < duration - frame * 2, start > frame * 2 else { continue }
             result.issues.append(Issue(severity: .note, time: start, end: end, title: String(localized: "Picture stands still"),
@@ -251,7 +261,7 @@ extension DeliveryCheck {
                                        detail: length >= 0.15 ? "\(transition.kind.label), \(String(format: "%.1f", length)) s" : transition.kind.label,
                                        kind: .transition))
         }
-        return (result.issues, result.transitions)
+        return (result.issues, result.transitions, times.count, times.last ?? 0)
     }
 
     struct Stray {

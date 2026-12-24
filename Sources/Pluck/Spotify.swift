@@ -202,17 +202,18 @@ enum Spotify {
     // MARK: - Matching
 
     /// Loose comparison key: lowercase letters and digits only, with "(feat. …)" style suffixes removed.
-    static func normalize(_ s: String) -> String {
-        s.lowercased()
-            .replacingOccurrences(of: #"\s*[\(\[].*?[\)\]]"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #" - .*$"#, with: "", options: .regularExpression)
+    /// `whole`: with what comes after " - " ("Artist - Title" on YouTube, "Title - Remastered" on Spotify).
+    static func normalize(_ s: String, whole: Bool = false) -> String {
+        let plain = s.lowercased().replacingOccurrences(of: #"\s*[\(\[].*?[\)\]]"#, with: "", options: .regularExpression)
+        return (whole ? plain : plain.replacingOccurrences(of: #" - .*$"#, with: "", options: .regularExpression))
             .filter { $0.isLetter || $0.isNumber }
     }
 
     static func titlesMatch(_ candidate: String, _ track: SpotifyTrack) -> Bool {
-        let a = normalize(candidate), b = normalize(track.title)
-        guard !a.isEmpty, !b.isEmpty else { return false }
-        return a.contains(b) || b.contains(a)
+        let b = normalize(track.title)
+        guard !b.isEmpty else { return false }
+        let a = normalize(candidate)
+        return (!a.isEmpty && (a.contains(b) || b.contains(a))) || normalize(candidate, whole: true).contains(b)
     }
 
     static func musicSearchURL(for track: SpotifyTrack) -> String {

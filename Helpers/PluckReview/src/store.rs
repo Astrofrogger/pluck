@@ -55,10 +55,101 @@ pub fn merge_comment(stored: &Value, incoming: &Value) -> Value {
     }
     replies.sort_by(|a, b| (a["created"].as_str(), a["id"].as_str()).cmp(&(b["created"].as_str(), b["id"].as_str())));
     base["replies"] = json!(replies);
+    // Text, complete and reactions each from the side that changed them last (Swift: DeliverMerge.comment, the same vectors).
+    if let (Some(b), Some(o)) = (field_at(&base).cloned(), field_at(other)) {
+        let mut at = b.clone();
+        for (group, keys) in COMMENT_FIELDS {
+            if o[group].as_str() > b[group].as_str() {
+                at[group] = o[group].clone();
+                for k in keys {
+                    match other.get(*k) {
+                        Some(v) => base[*k] = v.clone(),
+                        None => { base.as_object_mut().map(|x| x.remove(*k)); }
+                    }
+                }
+            }
+        }
+        base["fieldAt"] = at;
+    }
     if !deleted.is_empty() {
         base["deletedReplies"] = json!(deleted);
     }
     base
+}
+
+/// What a comment's `fieldAt` times stand for: each is merged on its own.
+const COMMENT_FIELDS: [(&str, &[&str]); 3] = [
+    ("text", &["text", "edited", "drawing", "frame", "endFrame", "page", "anchor", "mentions"]),
+    ("completed", &["completed"]),
+    ("reactions", &["reactions"]),
+];
+
+/// `fieldAt`, when it belongs to this revision: software from before it changes the comment and leaves the times as
+/// they were (or drops them), and then the whole comment goes by its rev, as before.
+fn field_at(c: &Value) -> Option<&Value> {
+    c.get("fieldAt").filter(|f| f["rev"].is_u64() && f["rev"] == c["rev"])
+}
+
+/// A comment changed here (its rev and at are set): when each part last changed.
+pub fn stamp_comment(prev: &Value, new: &mut Value) {
+    let was = prev["at"].as_str().or(prev["created"].as_str()).unwrap_or("");
+    let mut at = json!({"rev": new["rev"]});
+    for (group, keys) in COMMENT_FIELDS {
+        let same = keys.iter().all(|k| prev[*k] == new[*k]);
+        at[group] = if same { field_at(prev).map_or(json!(was), |f| f[group].clone()) } else { new["at"].clone() };
+    }
+    new["fieldAt"] = at;
+}
+
+/// Two copies of an asset changed at once (Swift: DeliverMerge.versions, the same vectors): the winner under M, with the
+/// versions the other one has and it doesn't, minus what either removed. Both must carry `removedVersions` (Pluck 4.1.8);
+/// without it the winner's versions count as before, and those that go are remembered. None: the plain rule is enough.
+fn join_versions(stored: &Value, incoming: &Value, incoming_wins: bool) -> Option<Value> {
+    let (win, lose) = if incoming_wins { (incoming, stored) } else { (stored, incoming) };
+    let ids = |v: &Value| -> Vec<Value> { arr(v, "versions").map(|x| x["id"].clone()).collect() };
+    let has = ids(win);
+    let mut removed: Vec<Value> = arr(win, "removedVersions").chain(arr(lose, "removedVersions")).cloned().collect();
+    let both = win["removedVersions"].is_array() && lose["removedVersions"].is_array();
+    if !both {
+        if !incoming_wins || win["removedVersions"].is_array() {
+            return None;
+        }
+        removed.extend(ids(lose));
+        removed.retain(|x| !has.contains(x));
+    }
+    removed.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    removed.dedup();
+    let mut out = win.clone();
+    if !both {
+        out["removedVersions"] = json!(removed);
+        return (!removed.is_empty()).then_some(out);
+    }
+    let mut all: Vec<Value> = arr(win, "versions").filter(|v| !removed.contains(&v["id"])).cloned().collect();
+    let mut more: Vec<Value> = arr(lose, "versions").filter(|v| !has.contains(&v["id"]) && !removed.contains(&v["id"])).cloned().collect();
+    if all.is_empty() && more.is_empty() {
+        all = arr(win, "versions").cloned().collect(); // an asset has at least one
+        removed.retain(|x| !has.contains(x));
+    }
+    // The winner's order stays (the last one is current); another goes in by when it was added, under a number of its own.
+    let added = |v: &Value| v["added"].as_str().unwrap_or("9").to_owned();
+    more.sort_by_key(|v| (added(v), v["id"].as_str().unwrap_or("").to_owned()));
+    for mut v in more {
+        if all.iter().any(|x| x["number"] == v["number"]) {
+            v["number"] = json!(all.iter().filter_map(|x| x["number"].as_i64()).max().unwrap_or(0) + 1);
+        }
+        let at = all.iter().rposition(|x| added(x) <= added(&v)).map_or(0, |i| i + 1);
+        all.insert(at, v);
+    }
+    out["versions"] = json!(all);
+    out["removedVersions"] = json!(removed);
+    let mut was: Vec<Value> = arr(win, "removedVersions").cloned().collect();
+    was.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    if ids(&out) == has && was == removed {
+        return None;
+    }
+    // A revision above both, so every copy takes it (and all make the same one).
+    out["rev"] = json!(win["rev"].as_u64().unwrap_or(0).max(lose["rev"].as_u64().unwrap_or(0)) + 1);
+    Some(out)
 }
 
 fn arr<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> {
@@ -298,7 +389,16 @@ pub fn merge_publish(raw: &Value, m: &Value, tombstones: &Value, fill: bool) -> 
                 if fill && kind == "asset" {
                     keep_workflow(&mut inc, stored.as_ref());
                 }
-                if decide(&out, kind, stored.as_ref(), &inc) {
+                let wins = decide(&out, kind, stored.as_ref(), &inc);
+                let joined = stored.as_ref().filter(|_| fill && kind == "asset").and_then(|s| join_versions(&without_seq(s), &inc, wins));
+                if !wins && joined.is_some() {
+                    stale.push(inc["id"].clone()); // (its versions came in, the rest lost)
+                }
+                let wins = wins || joined.is_some();
+                if let Some(j) = joined {
+                    inc = j;
+                }
+                if wins {
                     let px = obj_mut(&mut out, "project", &Value::Null, &pid).unwrap();
                     let l = px[list].as_array_mut().unwrap();
                     match l.iter_mut().find(|o| o["id"] == inc["id"]) {
@@ -580,6 +680,51 @@ mod tests {
         assert_eq!((r6["rev"].as_u64(), ids(&r6)), (Some(3), vec!["r1".to_owned(), "r3".into()]), "6");
         let r7 = merge_comment(&c(3, &["r1", "r4"], &[]), &c(2, &["r1", "r3"], &[]));
         assert_eq!((r7["rev"].as_u64(), ids(&r7)), (Some(3), vec!["r1".to_owned(), "r3".into(), "r4".into()]), "7");
+    }
+
+    /// The vectors Pluck runs too (PhotoSelfTestReview.mergeVectors holds the same text, checked here).
+    #[test]
+    fn shared_merge_vectors() {
+        let text = include_str!("merge_vectors.json");
+        if let Ok(swift) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Sources/Pluck/Studio/PhotoSelfTestMergeVectors.swift")) {
+            assert!(swift.contains(text.trim_end()), "the Swift copy differs");
+        }
+        let all: Value = serde_json::from_str(text).unwrap();
+        let uid = |n: &Value| format!("00000000-0000-4000-8000-{:012}", n.as_u64().unwrap());
+        let asset = |v: &Value| {
+            let mut a = v.clone();
+            a["id"] = json!("A1");
+            a["versions"] = arr(v, "versions").map(|x| json!({"id": uid(&x[0]), "number": x[1], "added": format!("2026-11-16T{}:00:00Z", x[2].as_str().unwrap())})).collect();
+            if v["removedVersions"].is_array() {
+                a["removedVersions"] = arr(v, "removedVersions").map(|x| json!(uid(x))).collect();
+            }
+            a
+        };
+        for v in arr(&all, "versions") {
+            let raw = json!({"format": 1, "projects": [{"id": "P", "name": "P", "folders": [], "assets": [asset(&v["stored"])]}], "links": []});
+            let inc = json!({"projects": [{"id": "P", "assets": [asset(&v["incoming"])]}]});
+            let (out, _) = merge_publish(&raw, &inc, &Value::Null, true);
+            let got = &out["projects"][0]["assets"][0];
+            let name = v["name"].as_str().unwrap();
+            assert_eq!((&got["rev"], &got["by"]), (&v["rev"], &v["by"]), "{name}");
+            let want: Vec<Value> = arr(v, "versions").map(|x| json!([uid(&x[0]), x[1]])).collect();
+            assert_eq!(arr(got, "versions").map(|x| json!([x["id"], x["number"]])).collect::<Vec<_>>(), want, "{name}");
+            assert_eq!(arr(got, "removedVersions").cloned().collect::<Vec<_>>(), arr(v, "removed").map(|x| json!(uid(x))).collect::<Vec<_>>(), "{name}");
+            // Again, both ways: nothing changes any more.
+            for again in [inc.clone(), json!({"projects": [{"id": "P", "assets": [got]}]})] {
+                assert_eq!(merge_publish(&out, &again, &Value::Null, true).0, out, "{name}: settled");
+            }
+            // A backup takes the main's as it is.
+            let (plain, _) = merge_publish(&raw, &inc, &Value::Null, false);
+            assert!([&raw["projects"][0]["assets"][0], &inc["projects"][0]["assets"][0]].contains(&&plain["projects"][0]["assets"][0]), "{name}: backup");
+        }
+        for v in arr(&all, "comments") {
+            let c = merge_comment(&v["stored"], &v["incoming"]);
+            let name = v["name"].as_str().unwrap();
+            assert_eq!((&c["text"], &c["completed"], &c["rev"], &c["by"]), (&v["text"], &v["completed"], &v["rev"], &v["by"]), "{name}");
+            assert_eq!(c["reactions"].as_object().map_or(0, |r| r.len()) as u64, v["reactions"].as_u64().unwrap(), "{name}");
+            assert_eq!(merge_comment(&c, &v["stored"])["text"], v["text"], "{name}: settled");
+        }
     }
 
     fn m() -> Value {

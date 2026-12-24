@@ -111,7 +111,9 @@ enum Captions {
         case .medium: 0.05
         case .large: 0.06
         }
-        let size = Double(height) * factor
+        // (A tall picture has less room for a line: its width counts too.)
+        let size = min(Double(height), Double(width) * 1.2) * factor
+        let font = measuringFont(face.postScriptName, size: size), room = Double(width) * 0.8
         let style: String
         switch design.emphasis {
         case .box:
@@ -125,7 +127,7 @@ enum Captions {
         let blur = design.emphasis == .box ? "" : "{\\blur1.2}"
         let events = cues.map { cue in
             dialogue(layer: 0, cue.start, cue.end, style: "Sub",
-                     blur + escape(Transcript.twoLines(cue.text)).replacingOccurrences(of: "\n", with: "\\N"))
+                     blur + escape(lines(cue.text, within: room, font: font)).replacingOccurrences(of: "\n", with: "\\N"))
         }
         return header(width: width, height: height, styles: [style]) + events.joined(separator: "\n") + "\n"
     }
@@ -174,6 +176,32 @@ enum Captions {
         let probe = CTFontCreateWithName(postScriptName as CFString, 100, nil)
         let cell = (CTFontGetAscent(probe) + CTFontGetDescent(probe)) / 100
         return CTFontCreateWithName(postScriptName as CFString, size / cell, nil)
+    }
+
+    /// The text in two lines like the subtitle files, or in as many as it takes to stay `room`
+    /// wide, about equally long (also for scripts without spaces).
+    private static func lines(_ text: String, within room: Double, font: CTFont) -> String {
+        let two = Transcript.twoLines(text)
+        if two.components(separatedBy: "\n").allSatisfy({ width($0, font) <= room }) { return two }
+        let attributed = NSAttributedString(string: text, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font])
+        let typesetter = CTTypesetterCreateWithAttributedString(attributed)
+        func broken(_ room: Double) -> [String] {
+            var result: [String] = [], start = 0
+            while start < attributed.length {
+                let count = min(max(CTTypesetterSuggestLineBreak(typesetter, start, room), 1), attributed.length - start)
+                result.append((text as NSString).substring(with: NSRange(location: start, length: count)).trimmingCharacters(in: .whitespacesAndNewlines))
+                start += count
+            }
+            return result
+        }
+        var best = broken(room), narrower = room * 0.95
+        while narrower > room / 3 {
+            let next = broken(narrower)
+            guard next.count == best.count else { break }
+            best = next
+            narrower *= 0.95
+        }
+        return best.joined(separator: "\n")
     }
 
     private static func width(_ text: String, _ font: CTFont) -> Double {

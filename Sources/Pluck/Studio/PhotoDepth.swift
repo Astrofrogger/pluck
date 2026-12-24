@@ -84,8 +84,14 @@ final class PhotoDepth {
     nonisolated private static func loaded() -> VNCoreMLModel? {
         modelLock.withLock {
             if let model { return model }
-            guard FileManager.default.fileExists(atPath: compiled.path), let ml = try? MLModel(contentsOf: compiled),
-                  let vision = try? VNCoreMLModel(for: ml) else { return nil }
+            guard FileManager.default.fileExists(atPath: compiled.path) else { return nil }
+            guard let ml = try? MLModel(contentsOf: compiled), let vision = try? VNCoreMLModel(for: ml) else {
+                // A damaged copy: taken away, so it can be downloaded again (as PhotoRemove's).
+                try? FileManager.default.removeItem(at: compiled)
+                let message = String(localized: "The download didn’t check out. Try again.")
+                Task { @MainActor in shared.state = .failed(message) }
+                return nil
+            }
             model = vision
             return vision
         }

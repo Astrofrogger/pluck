@@ -8,16 +8,12 @@ enum FusionExport {
             .appendingPathComponent("Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Templates/Edit/Titles/Pluck")
     }
 
-    /// Whether Resolve is on this Mac (its support folder is there).
-    static var hasResolve: Bool {
-        FileManager.default.fileExists(atPath: resolveTitles.deletingLastPathComponent().deletingLastPathComponent().path)
-    }
-
     /// The template as a Fusion macro (a .setting), or nil for one it can't be made of.
     static func macro(_ template: MotionTemplate, style: MotionStyle, placement: MotionPlacement,
                       canvas: CGSize = CGSize(width: 1920, height: 1080), fps: Double = 25) -> String? {
         guard let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let style = template.overPicture(style)
         let scene = MotionScene(context: context, canvas: canvas, t: 0, style: style, placement: placement, logo: nil, logoPlan: nil,
                                 defaults: template.defaults)
         let title = FusionTitle(template, style: style, placement: placement, canvas: canvas, fps: fps)

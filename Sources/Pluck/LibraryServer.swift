@@ -109,11 +109,12 @@ final class LibraryServer {
         return URL(string: "http://\(ip):\(port)/s/\(token)")
     }
 
-    func start() {
+    /// `anyPort`: not the usual one (taken by another program, or by Pluck in another account).
+    func start(anyPort: Bool = false) {
         guard listener == nil else { return }
         problem = nil
         // A self-test takes any free port, never the one a running Pluck shares on.
-        let preferred = UserDefaults.standard.bool(forKey: "PluckScreenshotAnyPort") ? nil : NWEndpoint.Port(rawValue: Self.preferredPort)
+        let preferred = anyPort || UserDefaults.standard.bool(forKey: "PluckScreenshotAnyPort") ? nil : NWEndpoint.Port(rawValue: Self.preferredPort)
         for candidate in [preferred, NWEndpoint.Port.any] {
             guard let candidate else { continue }
             let parameters = NWParameters.tcp
@@ -124,8 +125,12 @@ final class LibraryServer {
             listener.newConnectionHandler = { [weak self] connection in
                 Task { @MainActor in self?.accept(connection) }
             }
-            listener.stateUpdateHandler = { [weak self] state in
-                Task { @MainActor in self?.listenerChanged(state) }
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                Task { @MainActor in
+                    // (One stopped before has nothing to say about the one running now.)
+                    guard let self, let listener, listener === self.listener else { return }
+                    self.listenerChanged(state, anyPort: candidate == .any)
+                }
             }
             listener.start(queue: queue)
             self.listener = listener
@@ -155,14 +160,15 @@ final class LibraryServer {
         String(format: "%06d", Int.random(in: 0..<1_000_000))
     }
 
-    private func listenerChanged(_ state: NWListener.State) {
+    private func listenerChanged(_ state: NWListener.State, anyPort: Bool) {
         switch state {
         case .ready:
             isRunning = true
             port = listener?.port?.rawValue
         case .failed(let error):
-            problem = error.localizedDescription
             stop()
+            // (A port in use is only said here, not when the listener is made.)
+            if anyPort { problem = error.localizedDescription } else { start(anyPort: true) }
         case .cancelled:
             isRunning = false
         default:
@@ -543,8 +549,10 @@ final class LibraryServer {
         guard !links.isEmpty else { return respond(connection, status: 400, type: "text/plain", body: Data("No link".utf8)) }
         // Into the Downloads folder from Settings, never a save panel nobody is there to answer.
         let folder = UserDefaults.standard.string(forKey: Prefs.downloadPath) ?? NSHomeDirectory() + "/Downloads"
+        let asking = manager.picks.count
         manager.add(Array(links), folder: folder, fromOtherDevice: true)
-        respond(connection, status: 200, type: "application/json", body: Data("{\"added\":\(links.count)}".utf8))
+        respond(connection, status: 200, type: "application/json",
+                body: Data("{\"added\":\(links.count),\"choose\":\(manager.picks.count > asking)}".utf8))
     }
 
     /// A file sent from another device, streamed into the Downloads folder and added to the Library.

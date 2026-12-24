@@ -90,6 +90,16 @@ extension PhotoSelfTest {
         let restarted = RemoteRenderQueue(file: queueFile, automatic: false)
         check("resolve: after a restart a render going is followed first, one getting ready starts again",
               restarted.next?.id == third.id && restarted.items.first?.state == .queued, "\(restarted.items.map(\.state))")
+        stored[0].state = .done
+        stored[0].making = true
+        try? JSONEncoder().encode(stored).write(to: queueFile)
+        check("resolve: a preview cut short by a restart is made again", RemoteRenderQueue(file: queueFile, automatic: false).previewsCut == [first.id])
+
+        // Which host project the one open here is.
+        let opened = RemoteResolve.remembered(RemoteResolve.remembered([:], "Film", as: "1"), "Film 2", as: "2")
+        check("resolve: another project open than the one it's sent as is noticed", RemoteResolve.isOther("Film 2", than: "1", opened: opened)
+              && !RemoteResolve.isOther("Film", than: "1", opened: opened) && !RemoteResolve.isOther("New", than: "3", opened: opened)
+              && RemoteResolve.isOther("Film", than: "3", opened: opened) && RemoteResolve.remembered(opened, "Film", as: "2") == ["2": ["Film 2", "Film"]])
 
         // Check-out rules and versions.
         let store = RemoteCheckout(folder: base.appendingPathComponent("Projects", isDirectory: true))
@@ -120,6 +130,15 @@ extension PhotoSelfTest {
         } else {
             check("resolve: check-in of a new project", false)
         }
+        // A list that can't be read is kept aside, not written over.
+        let damaged = base.appendingPathComponent("Damaged", isDirectory: true)
+        try? fm.createDirectory(at: damaged, withIntermediateDirectories: true)
+        fm.createFile(atPath: damaged.appendingPathComponent("projects.json").path, contents: Data("[{".utf8))
+        let empty = RemoteCheckout(folder: damaged)
+        _ = try? empty.checkIn(nil, name: "New", share: nil, file: drp("v1"), by: a, deviceName: "Mac A", keep: false)
+        let aside = (try? fm.contentsOfDirectory(atPath: damaged.path))?.first { $0.hasPrefix("projects-damaged-") }
+        check("resolve: a damaged project list is kept aside", aside.flatMap { try? Data(contentsOf: damaged.appendingPathComponent($0)) } == Data("[{".utf8)
+              && RemoteCheckout(folder: damaged).projects.map(\.name) == ["New"])
 
         // The Resolve script compiles (no Resolve needed).
         let pythons = ["/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython", "/Library/Developer/CommandLineTools/usr/bin/python3"]

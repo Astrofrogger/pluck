@@ -157,6 +157,7 @@ enum ScreenshotMode {
                 manager.startSearch(String(search.dropFirst("search:".count)), kind: .music)
             case "convert": if let file = item?.existingFile { manager.openConverter(for: [file]) }
             case "downloadtest":
+                // -PluckScreenshotLocal YES: the checks of the whole download path, against a server on this Mac only. Or:
                 // -PluckScreenshotLink <link> downloaded into each of -PluckScreenshotFile <a|b|…>; to -PluckScreenshotLog.
                 Task { await DownloadSelfTest.run(defaults: defaults, manager: manager) }
             case "converttest":

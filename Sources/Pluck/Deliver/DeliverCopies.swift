@@ -18,6 +18,8 @@ final class DeliverCopies {
     private(set) var working: UUID?
     /// Per-link burned-in copies to make (after the plain ones).
     private(set) var marks: [(asset: UUID, version: UUID, link: UUID)] = []
+    /// Assets whose burned-in copies are made but not sent to the hosts yet.
+    @ObservationIgnored private var markedAssets: Set<UUID> = []
     /// Transcripts to make (DeliverTranscripts.swift), only once every copy above is made: one job at a time on this Mac.
     var transcripts: [(asset: UUID, version: UUID)] = []
     private(set) var transcribing: UUID?
@@ -39,6 +41,16 @@ final class DeliverCopies {
                     case .pending, .making: enqueue(asset: asset.id, version: version.id)
                     case .ready, .failed: break
                     }
+                }
+            }
+        }
+        // Burned-in copies the last run didn't get to.
+        let server = DeliverServer(store: store)
+        for link in store.links where link.isLive && link.watermark?.burned == true {
+            for asset in store.content(link.project).assets where (asset.kind == .video || asset.kind == .image) && server.inScope(asset, link) {
+                for version in asset.versions {
+                    guard case .ready = version.copy, !Self.isMarked(Self.marked(store.copies(version.id), link: link.id)), store.original(version) != nil else { continue }
+                    enqueueMark(asset: asset.id, version: version.id, link: link.id)
                 }
             }
         }
@@ -90,7 +102,19 @@ final class DeliverCopies {
         }
     }
 
+    /// The hosts get finished burned-in copies: the data NAS by sync, the others by publishing again.
+    private func sendMarked() {
+        let done = markedAssets
+        markedAssets = []
+        for (project, assets) in Dictionary(grouping: done.compactMap { store.find($0) }, by: \.project) {
+            store.note(.objects(project: project, meta: false, folders: [], assets: assets.map(\.asset.id), links: []))
+        }
+        ReviewPublish.shared.resend(done)
+    }
+
     func next() {
+        // (Here, not after the last job that ran: the last in line may be one there's nothing to do for.)
+        if task == nil, marks.isEmpty, !markedAssets.isEmpty { sendMarked() }
         if task == nil, queue.isEmpty, !marks.isEmpty {
             let job = marks.removeFirst()
             guard let link = store.link(job.link), let mark = link.watermark, mark.burned, let (_, asset) = store.find(job.asset),
@@ -102,6 +126,7 @@ final class DeliverCopies {
                 let ok = await Self.makeMarked(source, kind: kind, probe: probe, plain: plain, into: out, mark: mark, text: text, ffmpeg: ffmpeg)
                 markProblem = ok ? nil : await Self.hasDrawtext(ffmpeg) ? String(localized: "The watermarked copy couldn’t be made.")
                     : String(localized: "This ffmpeg can’t burn text into copies.")
+                if ok { markedAssets.insert(job.asset) }
                 task = nil
                 next()
             }
@@ -404,6 +429,8 @@ final class DeliverCopies {
 
     // MARK: - Burned-in watermark copies (per link, §6.1)
 
+    /// Written last: a link's burned-in copies are whole.
+    nonisolated static func isMarked(_ folder: URL) -> Bool { FileManager.default.fileExists(atPath: folder.appendingPathComponent("ready").path) }
     nonisolated static func marked(_ copies: URL, link: UUID) -> URL { copies.appendingPathComponent("wm-\(link.uuidString)", isDirectory: true) }
 
     /// {name} = the recipient (else the link's title), {email} left out, {date} today, {link} the title (as pB's host).
@@ -463,6 +490,17 @@ final class DeliverCopies {
         default: return false
         }
         return FileManager.default.createFile(atPath: out.appendingPathComponent("ready").path, contents: Data())
+    }
+
+    /// A still (a JPEG) with a link's text burned in, beside it.
+    static func burned(_ picture: URL, mark: Deliver.ShareLink.Watermark, text: String) async -> URL? {
+        guard let ffmpeg = AppDelegate.shared?.manager.tool("ffmpeg") else { return nil }
+        let textFile = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-wm-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: textFile) }
+        guard (try? text.write(to: textFile, atomically: true, encoding: .utf8)) != nil else { return nil }
+        let out = picture.deletingPathExtension().appendingPathExtension("marked.jpg")
+        _ = await DeliveryCheck.output(ffmpeg, ["-nostdin", "-v", "error", "-y", "-i", picture.path, "-vf", drawtext(mark, textFile: textFile.path, width: 1), "-q:v", "3", out.path])
+        return FileManager.default.fileExists(atPath: out.path) ? out : nil
     }
 
     /// The 1080 copy as one MP4: its init piece then every segment, neighbouring ranges of one file joined.

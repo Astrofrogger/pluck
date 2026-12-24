@@ -194,6 +194,7 @@ extension AIStudio {
                 let source = file.deletingPathExtension().lastPathComponent
                 let folder = Converting.outputFolder(in: file.deletingLastPathComponent(), name: source + String(localized: " (deliverables)"))
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                defer { rmdir(folder.path) }     // (only goes when it's empty: nothing was made)
                 let work = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-deliverables-\(UUID().uuidString)", isDirectory: true)
                 try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
                 defer { try? FileManager.default.removeItem(at: work) }
@@ -237,10 +238,8 @@ extension AIStudio {
                         }
                     }
                     if !missing.isEmpty {
-                        let alert = NSAlert()
-                        alert.messageText = String(localized: "Some subtitle languages weren’t made")
-                        alert.informativeText = String(localized: "Download these languages in System Settings → General → Language & Region → Translation Languages, then try again: \(missing.formatted(.list(type: .and))).")
-                        alert.runModal()
+                        report(String(localized: "Some subtitle languages weren’t made"),
+                               String(localized: "Download these languages in System Settings → General → Language & Region → Translation Languages, then try again: \(missing.formatted(.list(type: .and)))."))
                     }
                 }
                 let burned = options.burnIn.flatMap { choice in tracks.first { $0.id == choice } }?.cues
@@ -268,7 +267,7 @@ extension AIStudio {
                     let name = options.naming.name(source: source, format: format.tag, language: nil)
                     let output = Converting.outputURL(folder: folder.path, name: name, fileExtension: "mp4")
                     var args = ["-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-i", file.path,
-                                "-filter_complex", graph, "-map", "[out]", "-map", "0:a?",
+                                "-filter_complex", await inSDR(graph, from: file), "-map", "[out]"] + (await soundMaps(file)) + [
                                 "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"]
                     if let audioFilter { args += ["-af", audioFilter] }
                     args += ["-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", output.path]
@@ -276,17 +275,10 @@ extension AIStudio {
                     made.append(output)
                 }
 
-                item.aiStatus = nil
-                item.aiProgress = nil
+                finishJob(item)
                 NSWorkspace.shared.activateFileViewerSelecting(made.isEmpty ? [folder] : made)
-            } catch is CancellationError {
             } catch {
-                item.aiStatus = nil
-                item.aiProgress = nil
-                let alert = NSAlert()
-                alert.messageText = String(localized: "The deliverables for “\(item.title)” couldn’t be made")
-                alert.informativeText = error.localizedDescription
-                alert.runModal()
+                failJob(item, error, title: String(localized: "The deliverables for “\(item.title)” couldn’t be made"))
             }
         }
     }

@@ -226,6 +226,8 @@ struct DeliveryCheckView: View {
                             ForEach(specs) { Text($0.title).tag(String?.some($0.id)) }
                         }
                         .pickerStyle(.inline)
+                        Divider()
+                        Button("Remove from Queue") { store.remove(item.id); show(current) }
                     }
                     .help(item.file.path)
                 }
@@ -548,8 +550,8 @@ struct DeliveryCheckView: View {
     }
 
     private func open(_ urls: [URL], append: Bool = false) {
-        guard running == nil || append else { return }
-        store.open(urls, append: append, manager: manager)
+        // (Dropped while a check runs: they join the queue.)
+        store.open(urls, append: append || running != nil, manager: manager)
         show(current)
     }
 

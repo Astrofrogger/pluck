@@ -260,8 +260,8 @@ extension AIStudio {
                                                   name: file.deletingPathExtension().lastPathComponent + String(localized: " (blurred)"),
                                                   fileExtension: file.pathExtension.lowercased() == "mov" ? "mov" : "mp4")
                 let source = await FrameRewriter.keepingSource(file, input: 1, ffprobe: toolPath("ffprobe"))
-                try await ffmpeg(["-y", "-v", "error", "-i", picture.path, "-i", file.path, "-map", "0:v", "-map", "1:a?"] + source + [
-                                  "-c:v", "copy", "-c:a", "copy", "-shortest", "-tag:v", "hvc1", "-movflags", "+faststart", output.path],
+                try await ffmpeg(FrameRewriter.combining(picture, with: file) + source + [
+                                  "-c:v", "copy", "-c:a", "copy", "-tag:v", "hvc1", "-movflags", "+faststart", output.path],
                                  failure: FrameRewriter.Failure.noVideo)
                 finishJob(item)
                 notify(title: String(localized: "“\(item.title)” is blurred"),

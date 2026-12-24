@@ -1,5 +1,36 @@
 import CryptoKit
 import Foundation
+import Observation
+
+/// The model being downloaded (3–20 GB), one at a time; goes on when Settings is closed.
+@MainActor @Observable
+final class VisionDownload {
+    static let shared = VisionDownload()
+    /// 0…1 while downloading.
+    private(set) var progress: Double?
+    var error: String?
+    /// Counts up when one ends, so the rows show what's on disk.
+    private(set) var ended = 0
+    @ObservationIgnored private var task: Task<Void, Never>?
+
+    func start(_ model: VisionModel.Choice) {
+        guard progress == nil else { return }
+        error = nil
+        progress = 0
+        task = Task {
+            do {
+                try await VisionModel.install(model) { value in Task { @MainActor in if self.progress != nil { self.progress = value } } }
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+            progress = nil
+            ended += 1
+        }
+    }
+
+    /// What's there already is kept for the next time.
+    func stop() { task?.cancel() }
+}
 
 /// An open vision-language model (Qwen) for describing shots with an editor's eye, sharper than
 /// Apple's on-device model. It runs on this Mac's GPU in a small helper (pluck-vision, built with
@@ -90,11 +121,12 @@ enum VisionModel {
     }
 
     enum Failure: LocalizedError {
-        case download, checksum, helper(String)
+        case download, checksum, helper(String), space(Int64)
         var errorDescription: String? {
             switch self {
             case .download: String(localized: "The model couldn’t be downloaded. Check your internet connection and try again.")
             case .checksum: String(localized: "A downloaded model file didn’t match its published checksum, so it was discarded.")
+            case .space(let needed): String(localized: "There isn’t enough room on this Mac: the model needs \(Format.bytes(needed)) more.")
             case .helper(let detail): String(localized: "The vision model couldn’t run: \(detail)")
             }
         }
@@ -120,6 +152,10 @@ enum VisionModel {
         let staging = models.appendingPathComponent(".download-" + choice.folder.lastPathComponent, isDirectory: true)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         let total = Double(files.compactMap(\.size).reduce(0, +))
+        let missing = files.filter { file in
+            (try? FileManager.default.attributesOfItem(atPath: staging.appendingPathComponent(file.path).path)[.size] as? Int64) != file.size
+        }.compactMap(\.size).reduce(0, +)
+        if let free = OffloadCenter.freeSpace(staging), free < missing { throw Failure.space(missing) }
         var done = 0.0
         for file in files {
             let target = staging.appendingPathComponent(file.path)

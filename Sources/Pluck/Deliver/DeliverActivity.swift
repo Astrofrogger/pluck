@@ -20,24 +20,33 @@ extension DeliverStore {
 
     /// Appends one entry (a host's come with their own ids: added once). Trims to the limits now and then.
     @discardableResult
-    func log(_ entry: Deliver.Activity) -> Bool {
-        let file = activityFile(entry.link)
-        guard let data = try? Deliver.encoder.encode(entry) else { return false }
+    func log(_ entry: Deliver.Activity) -> Bool { log([entry], link: entry.link) }
+
+    /// One link's entries, in one write.
+    private func log(_ entries: [Deliver.Activity], link: UUID) -> Bool {
+        let file = activityFile(link), lines = entries.compactMap { try? Deliver.encoder.encode($0) }
+        guard !lines.isEmpty else { return false }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: file.path) { FileManager.default.createFile(atPath: file.path, contents: nil) }
         guard let handle = try? FileHandle(forWritingTo: file) else { return false }
         _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: data + Data([0x0A]))
+        try? handle.write(contentsOf: lines.reduce(into: Data()) { $0 += $1 + Data([0x0A]) })
         try? handle.close()
-        if let json = try? JSONSerialization.jsonObject(with: data) { note(.entries([["activity": json]])) }
-        activityChanged += 1
-        if activityChanged % 200 == 0 { trimActivity(entry.link) }
-        // "<name> downloaded <file>" (wf-deliver): here or on a host; a host's backlog from long ago stays quiet.
+        note(.entries(lines.compactMap { line in (try? JSONSerialization.jsonObject(with: line)).map { ["activity": $0] } }))
+        viewCounts[link] = nil
+        let before = activityChanged
+        activityChanged += entries.count
+        if activityChanged / 200 != before / 200 { trimActivity(link) }
+        entries.forEach(downloaded)
+        return true
+    }
+
+    /// "<name> downloaded <file>" (wf-deliver): here or on a host; a host's backlog from long ago stays quiet.
+    private func downloaded(_ entry: Deliver.Activity) {
         if entry.kind == "downloaded", entry.detail?.what != "proxy", Date.now.timeIntervalSince(entry.at) < 3600,
            let link = self.link(entry.link), !link.isTeam, link.muted != true, Self.firstToday(entry) {
             DeliverNotify.downloaded(link, by: entry.name ?? "", file: entry.asset.flatMap { find($0)?.asset.name } ?? "")
         }
-        return true
     }
 
     /// One "downloaded" notification a day per link, file, version and person (a master fetched again isn't news).
@@ -49,9 +58,14 @@ extension DeliverStore {
         return downloadsHeard.updateValue(day, forKey: key) == nil
     }
 
-    /// A host's entry, once by id.
-    func logOnce(_ entry: Deliver.Activity) -> Bool {
-        activity(entry.link).contains { $0.id == entry.id } ? false : log(entry)
+    /// A host's entries, each once by id: a link's log is read and written once, however many came.
+    @discardableResult
+    func logOnce(_ entries: [Deliver.Activity]) -> Int {
+        Dictionary(grouping: entries, by: \.link).reduce(0) { added, item in
+            var known = Set(activity(item.key).map(\.id))
+            let new = item.value.filter { known.insert($0.id).inserted }
+            return added + (log(new, link: item.key) ? new.count : 0)
+        }
     }
 
     func trimActivity(_ link: UUID) {
@@ -60,6 +74,7 @@ extension DeliverStore {
         let kept = activity(link).filter { $0.at > cutoff }.suffix(Self.activityLimit)
         let lines = kept.compactMap { (try? Deliver.encoder.encode($0)).map { String(decoding: $0, as: UTF8.self) } }
         try? (lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")).write(to: activityFile(link), atomically: true, encoding: .utf8)
+        viewCounts[link] = nil
         activityChanged += 1
     }
 
@@ -71,9 +86,12 @@ extension DeliverStore {
         }
     }
 
-    /// Times opened, and the people seen, for the links list.
+    /// Times opened, and the people seen, for the links list (counted once until the log changes).
     func views(_ link: UUID) -> (opened: Int, people: Int) {
+        if let known = viewCounts[link] { return known }
         let all = activity(link)
-        return (all.filter { $0.kind == "opened" }.count, Set(all.compactMap { $0.name?.isEmpty == false ? $0.name : nil }).count)
+        let counts = (opened: all.filter { $0.kind == "opened" }.count, people: Set(all.compactMap { $0.name?.isEmpty == false ? $0.name : nil }).count)
+        viewCounts[link] = counts
+        return counts
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import DiskArbitration
 
 /// Offload, as OffShoot and Silverstack do it: a card (or any folder) copied to one or more
 /// drives at once, every copy read back and checked against the card with xxHash64. The job is
@@ -58,6 +59,8 @@ struct OffloadJob: Codable, Identifiable, Hashable {
     var skipped: Int?
     /// Only some of the card went (its video files): it isn't safe to format.
     var partial: Bool?
+    /// The card had files this offload doesn't know when it was read to the end (pulled out, shot on and put back): `partial` too.
+    var grew: Bool?
     /// A card offloaded into a project (see OffloadProject), for this operator, as this card ("A004").
     var project: UUID?
     var operatorID: UUID?
@@ -77,14 +80,53 @@ struct OffloadJob: Codable, Identifiable, Hashable {
     /// isn't taken for them (old jobs have none).
     var sourceUUID: String?
     var rootUUIDs: [String?]?
+    /// The server each folder is on, one name per server (nil: a disk), kept when it finished (see `servers`).
+    var rootServers: [String?]?
     /// Files whose hash came from the MHL in the source folder (a shuttle drive's): checked against it as they're read.
     var checkedAgainstMHL: Int?
 
     var displayName: String { title ?? name }
-    /// How many drives hold it: two folders on one drive are one copy (by volume UUID, else by name).
+    /// How many drives hold it: two folders on one drive are one copy, and so are two shares of one NAS. By server, else by
+    /// volume UUID, else by its place in /Volumes. One that can't be told apart from the others isn't counted as another drive.
     var drivesHolding: Int {
-        if let ids = rootUUIDs, ids.count == roots.count, !ids.contains(nil) { return Set(ids).count }
-        return Set(rootVolumes).count
+        let servers = roots.indices.map { index in rootServers.flatMap { index < $0.count ? $0[index] : nil } }
+        let ids = roots.indices.map { index in servers[index].map { "server " + $0 } ?? rootUUIDs.flatMap { index < $0.count ? $0[index] : nil } }
+        func place(_ index: Int) -> String? {
+            let parts = roots[index].split(separator: "/")
+            return parts.count > 1 && parts[0] == "Volumes" ? String(parts[1]) : nil
+        }
+        let known = Set(ids.compactMap { $0 }), knownPlaces = Set(roots.indices.filter { ids[$0] != nil }.compactMap(place))
+        // (Jobs from before the UUIDs were kept: by the name they kept.)
+        let others = Set(roots.indices.filter { ids[$0] == nil }.compactMap { place($0) ?? (rootUUIDs == nil ? rootVolumes[$0] : nil) }).subtracting(knownPlaces)
+        return max(known.count + others.count, 1)
+    }
+    /// Its folders are shares of one NAS: one copy, however many shares.
+    var onOneServer: Bool { drivesHolding == 1 && (rootServers ?? []).compactMap { $0 }.count > 1 }
+
+    /// Which server each folder is on, as one name per server (nil: a disk), also when one share was mounted by the NAS's
+    /// address and another by its name. A server that can't be looked up counts as the one before it: never a false "Safe to format".
+    /// (Looks names up on the network: never on the main thread.)
+    /// shortcut: a NAS mounted at two addresses (two network ports) counts as two; telling needs the server's own identity.
+    static func servers(_ roots: [String], mounts: [String: ShareVolumes.Share] = ShareVolumes.mountTable(),
+                        lookup: (String) -> Set<String> = ShareVolumes.lookup) -> [String?] {
+        let names = roots.map { root in
+            mounts.filter { root == $0.key || root.hasPrefix($0.key + "/") }.max { $0.key.count < $1.key.count }
+                .map { ShareVolumes.hostName($0.value.server).lowercased() }
+        }
+        var known: [(name: String, addresses: Set<String>?)] = []
+        return names.map { name in
+            guard let name else { return nil }
+            if let hit = known.first(where: { ShareVolumes.same($0.name, name) }) { return hit.name }
+            guard !known.isEmpty else { known.append((name, nil)); return name }
+            let mine = lookup(name)
+            for index in known.indices {
+                let other = known[index].addresses ?? lookup(known[index].name)
+                known[index].addresses = other
+                if mine.isEmpty || other.isEmpty || !mine.isDisjoint(with: other) { return known[index].name }
+            }
+            known.append((name, mine))
+            return name
+        }
     }
     /// Where a file of the card is in each copy: its own path, or its new name in the same folder.
     func destination(of path: String) -> String {
@@ -137,6 +179,10 @@ final class OffloadRunner: @unchecked Sendable {
         case waiting(String)
         /// Everything is off the card: it can go back in the camera.
         case cardDone
+        /// There are files on the card that aren't part of this offload.
+        case grew
+        /// Which server each folder is on (see OffloadJob.servers), as it finishes.
+        case servers([String?])
         case stopped(String?)
         case finished
         /// How fast the drives and the card are going (about four times a second, and once more at the end).
@@ -192,6 +238,7 @@ final class OffloadRunner: @unchecked Sendable {
             if job.cascades {
                 if job.cardDone == nil {
                     try pass(from: job.source, to: [0], buffer: buffer)
+                    lookAgain()
                     // (A file that failed, or only part of the card: it isn't free, and isn't ejected.)
                     if job.cardIsFree {
                         job.cardDone = .now
@@ -201,9 +248,11 @@ final class OffloadRunner: @unchecked Sendable {
                 try pass(from: job.targets[0], to: Array(1..<job.roots.count), buffer: buffer)
             } else {
                 try pass(from: job.source, to: Array(job.roots.indices), buffer: buffer)
+                lookAgain()
             }
             if job.quick != true { for target in job.targets.indices { try writeReport(target) } }
             send(.speeds(meter.snapshot(final: true)))
+            if job.roots.count > 1 { send(.servers(OffloadJob.servers(job.roots))) }
             send(.finished)
         } catch Halt.waiting(let drive) {
             send(.speeds(meter.snapshot(final: true)))
@@ -215,6 +264,14 @@ final class OffloadRunner: @unchecked Sendable {
             send(.speeds(meter.snapshot(final: true)))
             send(.stopped(nil))
         }
+    }
+
+    /// The card once more, now it's read: it may have been shot on since its files were listed. Then it isn't safe to format.
+    private func lookAgain() {
+        guard job.quick != true, job.backup == nil,
+              OffloadCenter.grew(job, now: OffloadCenter.listing(URL(fileURLWithPath: job.source), onlyVideo: job.partial == true).files) else { return }
+        job.partial = true
+        send(.grew)
     }
 
     /// Every file still to do, from one place to some of the drives.
@@ -785,6 +842,9 @@ final class OffloadCenter {
 
     func state(_ job: OffloadJob) -> State { states[job.id] ?? .paused }
 
+    /// Something is copying now (one waiting for a drive isn't).
+    var isCopying: Bool { !runners.isEmpty }
+
     // MARK: - By itself
 
     /// Offloads start by themselves when a camera card goes in (with Offload's last settings).
@@ -815,9 +875,26 @@ final class OffloadCenter {
         }
     }
 
+    /// This very card (by its volume UUID) already has an offload that isn't done: pulled out and put back, that one goes on.
+    nonisolated static func unfinished(_ jobs: [OffloadJob], card: URL, uuid: String?) -> Bool {
+        uuid != nil && jobs.contains { $0.finished == nil && $0.backup == nil && $0.source == card.path && $0.sourceUUID == uuid }
+    }
+
+    /// Files on the card this offload doesn't know (new, or another size). In a project the ones an earlier card brought are only counted.
+    nonisolated static func grew(_ job: OffloadJob, now: [(path: String, size: Int64, modified: Date)]) -> Bool {
+        let known = Set(job.files.map { "\($0.size) \($0.path)" })
+        return now.filter { !known.contains("\($0.size) \($0.path)") }.count > (job.alreadyThere ?? 0)
+    }
+
     private func cardInserted(_ volume: URL) {
         let defaults = UserDefaults.standard
         guard defaults.bool(forKey: Self.autoKey), !Self.isBackupDrive(volume) else { return }
+        let uuid = Self.volumeUUID(volume)
+        if Self.unfinished(jobs, card: volume, uuid: uuid) {
+            // (Paused or stopped too. What was shot on it since is found, and copied, when it's done.)
+            for job in jobs where Self.unfinished([job], card: volume, uuid: uuid) { resume(job.id) }
+            return
+        }
         // Into the project being shot, when there is one.
         if let project = OffloadProjects.shared.current {
             let roots = project.drives.map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -1213,6 +1290,8 @@ final class OffloadCenter {
         let preselected: UUID?
         let eject: Bool
         let onlyVideo: Bool
+        /// Answered: the card is being read (a second answer would offload it twice).
+        var answering = false
     }
 
     /// Cards asking "Whose camera is this?" (shown on Offload's page).
@@ -1238,11 +1317,14 @@ final class OffloadCenter {
 
     /// The answer to "Whose camera is this?": remembered for the camera, and the card offloaded.
     func answer(_ question: UUID, operator person: UUID) async -> String? {
-        guard let asked = questions.first(where: { $0.id == question }) else { return nil }
+        guard let index = questions.firstIndex(where: { $0.id == question }), !questions[index].answering else { return nil }
+        questions[index].answering = true
+        let asked = questions[index]
         let problem = await add(card: asked.volume, project: asked.project, operator: person, camera: asked.camera, eject: asked.eject,
                                 onlyVideo: asked.onlyVideo)
         // (Still asked when it couldn't start, with why.)
         if problem == nil { questions.removeAll { $0.id == question } }
+        else if let index = questions.firstIndex(where: { $0.id == question }) { questions[index].answering = false }
         return problem
     }
 
@@ -1416,8 +1498,14 @@ final class OffloadCenter {
     }
 
     func resume(_ id: UUID) {
-        guard runners[id] == nil, let job = jobs.first(where: { $0.id == id }), job.finished == nil else { return }
+        guard runners[id] == nil, let index = jobs.firstIndex(where: { $0.id == id }), jobs[index].finished == nil else { return }
         states[id] = .queued
+        // (Meant to happen from here on: one still waiting its turn when Pluck stops carries on too.)
+        if jobs[index].running != true {
+            jobs[index].running = true
+            save(jobs[index])
+        }
+        let job = jobs[index]
         // A card doesn't wait for a backup: the backup stops (where it is) and carries on after.
         if job.backup == nil {
             for (other, runner) in runners where jobs.first(where: { $0.id == other })?.backup != nil {
@@ -1473,15 +1561,24 @@ final class OffloadCenter {
 
     private func discard(_ id: UUID) {
         guard let job = jobs.first(where: { $0.id == id }) else { return }
+        // (A card's offload off the main thread: it can be taken off the list because its drive is gone, and a server that's gone answers slowly.)
+        if job.quick == true { Self.dropParts(job) } else { Task.detached(priority: .utility) { Self.dropParts(job) } }
+        FileUndo.shared.copyCancelled(job)
+        remove(id)
+    }
+
+    nonisolated private static func dropParts(_ job: OffloadJob) {
         for file in job.files {
             for (slot, done) in file.done.enumerated() where !done && job.targets.indices.contains(slot) {
                 let target = (job.targets[slot] as NSString).appendingPathComponent(job.destination(of: file.path)) as NSString
-                // (Pluck's own part file, never the user's.)
-                try? FileManager.default.removeItem(atPath: (target.deletingLastPathComponent as NSString).appendingPathComponent("." + target.lastPathComponent + ".pluckpart"))
+                // (Pluck's own part file, never the user's; not one the same card, offloaded again at once, is writing now.)
+                let part = (target.deletingLastPathComponent as NSString).appendingPathComponent("." + target.lastPathComponent + ".pluckpart")
+                let fd = open(part, O_RDONLY | O_EXLOCK | O_NONBLOCK)
+                if fd < 0, errno == EWOULDBLOCK || errno == EAGAIN { continue }
+                try? FileManager.default.removeItem(atPath: part)
+                if fd >= 0 { close(fd) }
             }
         }
-        FileUndo.shared.copyCancelled(job)
-        remove(id)
     }
 
     func remove(_ id: UUID) {
@@ -1564,6 +1661,12 @@ final class OffloadCenter {
             AppDelegate.shared?.manager.notify(title: String(localized: "The card is done"),
                                                body: String(localized: "\(job.sourceVolume) is on \(job.rootVolumes[0]) and checked. The other drives copy from there."))
             if job.ejectSource == true { Self.eject(job.source) }
+        case .servers(let servers):
+            jobs[index].rootServers = servers
+        case .grew:
+            jobs[index].partial = true
+            jobs[index].grew = true
+            save(jobs[index])
         case .speeds(let speeds):
             let job = jobs[index]
             speedLive[id, default: SpeedHistory(drives: job.roots.count)].add(speeds.now.map { $0 / 1e6 })
@@ -1633,15 +1736,17 @@ final class OffloadCenter {
             }
             OffloadReport.write(job)
             workOutDetails(job)
-            if job.ejectSource == true, job.problems.isEmpty, job.cardDone == nil { Self.eject(job.source) }
+            if job.ejectSource == true, job.problems.isEmpty, job.cardDone == nil, job.grew != true { Self.eject(job.source) }
             let problems = job.problems.count
             AppDelegate.shared?.manager.notify(
                 title: problems == 0 ? String(localized: "Offload done") : String(localized: "Offload done, with problems"),
                 // (With the row's verdict: two folders on one drive are one copy.)
                 body: problems == 0 ? String(localized: "\(job.displayName): every file checked on \(job.rootVolumes.formatted(.list(type: .and))).")
-                    + (job.partial == true ? "" : "\n" + (job.drivesHolding >= 2 ? String(localized: "Safe to format") : String(localized: "One copy only")))
+                    + (job.grew == true ? "\n" + String(localized: "The card has new files that aren’t copied yet.") : job.partial == true ? "" : "\n" + (job.drivesHolding >= 2 ? String(localized: "Safe to format") : String(localized: "One copy only")))
                     : String(localized: "\(job.displayName): \(problems) files couldn’t be copied."),
                 files: job.targets.map { URL(fileURLWithPath: $0) })
+            // The rest of it, as if it just went in (what's there already is only checked).
+            if job.grew == true, job.sourceUUID != nil { cardInserted(URL(fileURLWithPath: job.source)) }
         }
     }
 
@@ -1660,8 +1765,39 @@ final class OffloadCenter {
             if case .waiting = state { jobs[index].running = true } else { jobs[index].running = yielded }
             save(jobs[index])
         }
+        if case .waiting = states[id] { lookForDrives() }
         if cancelling.remove(id) != nil { discard(id) }
         next()
+    }
+
+    /// How long between looks for a drive that's waited for: a server's share can come back without macOS saying so.
+    @ObservationIgnored var lookEvery = Duration.seconds(15)
+    @ObservationIgnored private var looking: Task<Void, Never>?
+
+    private func lookForDrives() {
+        guard looking == nil else { return }
+        looking = Task {
+            while true {
+                try? await Task.sleep(for: lookEvery)
+                let waiting = jobs.filter { if case .waiting = states[$0.id] { true } else { false } }
+                guard !waiting.isEmpty else { break }
+                // (Off the main thread: a server that's gone can take long to answer.)
+                let back = await Task.detached(priority: .utility) { waiting.filter(Self.drivesThere).map(\.id) }.value
+                for id in back { if case .waiting = states[id] { resume(id) } }
+            }
+            looking = nil
+        }
+    }
+
+    /// The card (while it's needed) and every drive of a job are there, and still the same ones.
+    nonisolated static func drivesThere(_ job: OffloadJob) -> Bool {
+        func there(_ path: String, _ uuid: String?) -> Bool {
+            guard FileManager.default.fileExists(atPath: path) else { return false }
+            guard let uuid, let now = volumeUUID(URL(fileURLWithPath: path)) else { return true }
+            return now == uuid
+        }
+        return (job.cardDone != nil || there(job.source, job.sourceUUID))
+            && job.roots.indices.allSatisfy { index in there(job.roots[index], job.rootUUIDs.flatMap { index < $0.count ? $0[index] : nil }) }
     }
 
     private func drivesChanged() {
@@ -1697,7 +1833,13 @@ final class OffloadCenter {
                     if let index = center.checks.firstIndex(where: { $0.id == id }) { change(&center.checks[index]) }
                 }
             }
-            guard let items = MHL.items(in: folder), !items.isEmpty else {
+            let list = MHL.read(in: folder)
+            // (A list cut off names only some of the files: never a good copy.)
+            if let damaged = list?.damaged.first {
+                await update { $0.problem = String(localized: "\(damaged) is damaged, so this copy can’t be checked against it."); $0.finished = true }
+                return
+            }
+            guard let items = list?.items, !items.isEmpty else {
                 await update { $0.problem = String(localized: "There’s no MHL file in this folder."); $0.finished = true }
                 return
             }
@@ -1726,7 +1868,9 @@ final class OffloadCenter {
                 let now = done
                 await update { check in
                     check.done = now
-                    if let hash { if hash == item.hash { check.matched += 1 } else { check.changed.append(item.path) } } else { check.unchecked += 1 }
+                    if let hash { if hash == item.hash { check.matched += 1 } else { check.changed.append(item.path) } }
+                    else if MHL.computable.contains(item.kind) { check.unreadable.append(item.path) }
+                    else { check.unchecked += 1 }
                 }
             }
             // On the drive, but not on the list.
@@ -1794,6 +1938,7 @@ final class OffloadCenter {
     private nonisolated static func videoOnly(_ all: [(path: String, size: Int64, modified: Date)]) -> [(path: String, size: Int64, modified: Date)] {
         // (Sound too: a recorder's card is all WAVs, a camera's sound files go with its clips.)
         let videoKinds: Set<String> = ["mov", "mp4", "m4v", "mxf", "avi", "mkv", "mts", "m2ts", "r3d", "braw", "crm", "insv", "lrv", "ari", "arx", "nev",
+                                       "360", "osv", "mpg", "mpeg", "ts", "m2t", "mod", "tod", "vob", "3gp", "3g2", "dv", "wmv", "asf", "webm", "rmf", "cine",
                                        "wav", "bwf", "aif", "aiff", "mp3", "m4a", "flac"]
         func folderOf(_ path: String) -> String { (path as NSString).deletingLastPathComponent.lowercased() }
         func stem(_ path: String) -> String { ((path as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased() }
@@ -1894,8 +2039,15 @@ final class OffloadCenter {
         let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
         return volumes.filter { volume in
             let values = try? volume.resourceValues(forKeys: Set(keys))
-            return values?.volumeIsRemovable == true && values?.volumeIsInternal != true
+            return values?.volumeIsRemovable == true && values?.volumeIsInternal != true && !isDiskImage(volume)
         }
+    }
+
+    /// An opened disk image (an app's installer, say): removable too, but never a card.
+    nonisolated static func isDiskImage(_ volume: URL) -> Bool {
+        guard let session = DASessionCreate(nil), let disk = DADiskCreateFromVolumePath(nil, session, volume as CFURL),
+              let about = DADiskCopyDescription(disk) as? [CFString: Any] else { return false }
+        return about[kDADiskDescriptionDeviceModelKey] as? String == "Disk Image"
     }
 }
 

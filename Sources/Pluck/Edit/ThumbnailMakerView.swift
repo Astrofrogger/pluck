@@ -278,8 +278,11 @@ struct ThumbnailMakerView: View {
 
     private func saveAllSizes() {
         guard let video, let folder = pickFolder() else { return }
+        // (Ones already there, perhaps retouched, stay: the new one gets a number.)
+        let taken = Set(((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).map { $0.lowercased() })
         saved = ThumbnailMaker.Size.allCases.compactMap { option in
-            let url = folder.appendingPathComponent(ThumbnailMaker.fileName(video, option, format))
+            let name = ThumbnailMaker.fileName(video, option, format)
+            let url = folder.appendingPathComponent(taken.contains(name.lowercased()) ? FileClash.freeName(name, taken: taken) : name)
             guard let rendered = render(option), (try? ThumbnailMaker.write(rendered.image, to: url, format: format)) != nil else { return nil }
             return url
         }
@@ -298,6 +301,7 @@ struct ThumbnailMakerView: View {
                 Task { @MainActor in if progress != nil { progress = p } }
             }
             progress = nil
+            if saved.count < videos.count { problem = String(localized: "\(videos.count - saved.count) of \(videos.count) videos had no usable frame, or couldn’t be saved.") }
         }
     }
 

@@ -167,7 +167,7 @@ enum RemoteSendInto {
             var have = (try await client.ask("sendIntoState", file)["have"] as? NSNumber)?.int64Value ?? 0
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
-            var placed: String?
+            var placed: String?, restarted = false
             repeat {
                 try Task.checkCancellation()
                 try handle.seek(toOffset: UInt64(have))
@@ -177,7 +177,15 @@ enum RemoteSendInto {
                 piece["data"] = chunk.base64EncodedString()
                 let last = have + Int64(chunk.count) == size
                 if last { piece["sha256"] = sha }
-                let answer = try await client.ask("sendInto", piece, timeout: last ? lastTimeout(size) : 120)
+                let answer: [String: Any]
+                do {
+                    answer = try await client.ask("sendInto", piece, timeout: last ? lastTimeout(size) : 120)
+                } catch OfficeLink.Failure.office(_) where !restarted {
+                    // The office had another part of it, or it arrived damaged: once more from what's there now.
+                    restarted = true
+                    have = (try await client.ask("sendIntoState", file)["have"] as? NSNumber)?.int64Value ?? 0
+                    continue
+                }
                 have = (answer["have"] as? NSNumber)?.int64Value ?? have
                 placed = answer["name"] as? String
                 progress(url.lastPathComponent, size > 0 ? Double(have) / Double(size) : 1)

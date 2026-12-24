@@ -303,7 +303,7 @@ final class FilmEngine {
         let start = Self.size(of: folder)
         let watcher = Task {
             while !Task.isCancelled {
-                let mb = Double(Self.size(of: folder) - start) / 1_048_576
+                let mb = Double(await Task.detached { Self.size(of: folder) }.value - start) / 1_048_576
                 denoiseProgress = min(0.05 + 0.9 * mb / 350, 0.97)
                 try? await Task.sleep(for: .milliseconds(500))
             }
@@ -391,7 +391,7 @@ final class FilmEngine {
         let start = Self.size(of: folder)
         let watcher = Task {
             while !Task.isCancelled {
-                let mb = Double(Self.size(of: folder) - start) / 1_048_576
+                let mb = Double(await Task.detached { Self.size(of: folder) }.value - start) / 1_048_576
                 denoiserProgress = min(0.9 * mb / Double(expectedMB), 0.9)
                 try? await Task.sleep(for: .milliseconds(500))
             }
@@ -555,7 +555,7 @@ final class FilmWorker {
     }
 
     private func start() throws {
-        guard process == nil else { return }
+        guard process?.isRunning != true else { return }
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -564,9 +564,12 @@ final class FilmWorker {
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { [weak self] _ in
-            Task { @MainActor in self?.process = nil }
+        process.terminationHandler = { [weak self] ended in
+            // (Not a new one started since.)
+            Task { @MainActor in if self?.process === ended { self?.process = nil } }
         }
+        // (A write to a process that died is an error, not the end of Pluck.)
+        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         try process.run()
         self.process = process
         input = stdin.fileHandleForWriting
@@ -594,8 +597,8 @@ final class FilmWorker {
         guard let input, let output else { throw NSError(domain: "Pluck", code: 2) }
         var line = try JSONSerialization.data(withJSONObject: job)
         line.append(0x0A)
-        input.write(line)
-        let answer = await Task.detached { () -> Data in
+        let sent = (try? input.write(contentsOf: line)) != nil
+        let answer = !sent ? Data() : await Task.detached { () -> Data in
             var data = Data()
             while true {
                 let chunk = output.availableData
@@ -605,7 +608,7 @@ final class FilmWorker {
             }
             return data
         }.value
-        guard let object = try JSONSerialization.jsonObject(with: answer) as? [String: Any] else {
+        guard let object = (try? JSONSerialization.jsonObject(with: answer)) as? [String: Any] else {
             stop()
             throw NSError(domain: "Pluck", code: 3, userInfo: [NSLocalizedDescriptionKey: String(localized: "The film engine stopped.")])
         }

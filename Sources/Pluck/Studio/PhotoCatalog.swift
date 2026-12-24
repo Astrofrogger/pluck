@@ -54,6 +54,8 @@ struct PhotoSnapshot: Codable, Identifiable, Hashable {
     var adjust: PhotoAdjustments
     var filmOn: Bool
     var film: FilmSettings
+    /// Denoise then (nil: kept before snapshots had it, so the photo's stays).
+    var denoise: Int?, denoiseAI: Bool?
 }
 
 struct PhotoAlbum: Codable, Identifiable, Hashable {
@@ -141,12 +143,15 @@ final class PhotoCatalog {
     }
 
     private(set) var records: [String: PhotoRecord] = [:]
-    private(set) var albums: [PhotoAlbum] = []
+    private(set) var albums: [PhotoAlbum] = [] { didSet { lists += 1 } }
     private(set) var folders: [AlbumFolder] = []
     private(set) var presets: [PhotoPreset] = []
     private(set) var smartAlbums: [SmartAlbum] = []
-    /// Goes up with every change (smart albums use it to know when to look again).
-    @ObservationIgnored private(set) var revision = 0
+    /// Goes up when the copies or albums change, when a rating, flag, label, keyword or "edited" does, and when an edit's date
+    /// does: what's worked out from them (PhotoLists) is worked out again then, not at every step of a slider.
+    private(set) var lists = 0
+    private(set) var marks = 0
+    private(set) var dates = 0
     /// What Vision sees in each file (PhotoTagger), by file: copies share their original's. Apart from the
     /// records, so it's never in an edit, an undo step or a sidecar.
     private(set) var tags: [String: PhotoTags] = [:]
@@ -163,15 +168,17 @@ final class PhotoCatalog {
         var tags: [String: PhotoTags]?
         /// Left out when there are none, so a catalogue without them saves as before.
         var smartAlbums: [SmartAlbum]?
+        /// The sidecars still to write (a drive not plugged in, a locked card), left out when there are none; an older Pluck skips it.
+        var owedSidecars: [String: Owed]?
         /// How many elements couldn't be read (never saved).
         var dropped = 0
 
-        private enum CodingKeys: String, CodingKey { case records, albums, folders, presets, tags, smartAlbums }
+        private enum CodingKeys: String, CodingKey { case records, albums, folders, presets, tags, smartAlbums, owedSidecars }
 
         init(records: [String: PhotoRecord], albums: [PhotoAlbum], folders: [AlbumFolder]?, presets: [PhotoPreset]?,
-             tags: [String: PhotoTags]?, smartAlbums: [SmartAlbum]?) {
+             tags: [String: PhotoTags]?, smartAlbums: [SmartAlbum]?, owedSidecars: [String: Owed]?) {
             self.records = records; self.albums = albums; self.folders = folders; self.presets = presets
-            self.tags = tags; self.smartAlbums = smartAlbums
+            self.tags = tags; self.smartAlbums = smartAlbums; self.owedSidecars = owedSidecars
         }
 
         // Element by element: one record, album or preset that can't be read is left out, never the whole catalogue.
@@ -197,6 +204,7 @@ final class PhotoCatalog {
             tags = try map(.tags)
             smartAlbums = try list(.smartAlbums)
             self.dropped = dropped
+            owedSidecars = (try? c.decodeIfPresent([String: Lossy<Owed>].self, forKey: .owedSidecars))?.compactMapValues(\.value)
         }
     }
 
@@ -221,9 +229,12 @@ final class PhotoCatalog {
             presets = saved.presets ?? []
             smartAlbums = saved.smartAlbums ?? []
             tags = saved.tags ?? [:]
+            owed = saved.owedSidecars ?? [:]
         }
         saveBlocked = blocked
+        if blocked { saveProblem = String(localized: "The catalogue there can’t be read.") }
         pastHistory = Self.readHistory()
+        retryOwed()
     }
 
     /// A catalogue file read. One that's there but unreadable is kept aside (moved), so the first save doesn't replace it
@@ -243,27 +254,84 @@ final class PhotoCatalog {
         return (saved?.records ?? [:], saved?.albums ?? [], blocked)
     }
 
+    /// Many made-up photos at once (tests): their records, and an album of them (no file of theirs is looked at).
+    func testPut(_ put: [String: PhotoRecord?], album name: String? = nil, order: [String] = []) -> PhotoAlbum {
+        for (path, record) in put { set(path, record) }
+        let album = PhotoAlbum(name: name ?? "", paths: order)
+        if name != nil { albums.append(album) }
+        return album
+    }
+
     func record(_ path: String) -> PhotoRecord { records[path] ?? PhotoRecord() }
+
+    /// The one place a record changes (undo, copies and sidecars too), so what's counted from them is never old. `byUser`: given
+    /// in Pluck now, so a rating or label goes over an older one in the sidecar.
+    private func set(_ path: String, _ new: PhotoRecord?, byUser: Bool = false) {
+        let known = records[path], was = known ?? PhotoRecord(), now = new ?? PhotoRecord()
+        records[path] = new
+        if (known == nil) != (new == nil), Self.isCopy(path) { lists += 1 }
+        let rated = was.rating != now.rating || (was.flag == .reject) != (now.flag == .reject), labelled = was.label != now.label
+        if rated || labelled || was.flag != now.flag || was.meta != now.meta || was.isEdited != now.isEdited { marks += 1 }
+        if was.edited != now.edited { dates += 1 }
+        PhotoLists.shared.changed(path)
+        guard byUser else { return }
+        if rated { given[path, default: .init()].rating = .now }
+        if labelled { given[path, default: .init()].label = .now }
+    }
 
     func update(_ paths: [String], _ change: (inout PhotoRecord) -> Void) {
         var before: [String: PhotoRecord?] = [:]
-        var changedAny = false
+        var changedAny = false, unnoted: [String] = []
         for path in paths {
             before[path] = records[path]
             var record = records[path] ?? PhotoRecord()
             change(&record)
             // A RAW keeps the decoder it was first edited with, so it looks the same after macOS updates.
+            // (Of many at once in the background: asking opens each file.)
             if record.adjust.rawDecoder == nil, !record.adjust.isDefault {
-                record.adjust.rawDecoder = PhotoRender.currentDecoder(path)
+                if paths.count > 20 { unnoted.append(path) } else { record.adjust.rawDecoder = PhotoRender.currentDecoder(path) }
             }
             // (No record and a default one are the same: nothing changed.)
-            if (records[path] ?? PhotoRecord()) != record { changedAny = true; records[path] = record }
+            if (records[path] ?? PhotoRecord()) != record { changedAny = true; set(path, record, byUser: true) }
         }
         // Nothing changed: no undo step (which would also throw the redo steps away).
         guard changedAny else { return }
         lastEdit = .now
         remember(before)
         changed(paths)
+        noteDecoders(unnoted)
+    }
+
+    /// The RAW decoder of each, in its record and its steps to undo (no step of its own: the photo looks the same).
+    private func noteDecoders(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        Task {
+            let found = await Task.detached(priority: .utility) {
+                Dictionary(paths.compactMap { path in PhotoRender.currentDecoder(path).map { (path, $0) } }, uniquingKeysWith: { a, _ in a })
+            }.value
+            guard !found.isEmpty else { return }
+            func noted(_ record: PhotoRecord?, _ decoder: String) -> PhotoRecord? {
+                guard var new = record, new.adjust.rawDecoder == nil, !new.adjust.isDefault else { return record }
+                new.adjust.rawDecoder = decoder
+                return new
+            }
+            for (path, decoder) in found {
+                if let record = records[path] { set(path, noted(record, decoder)) }
+                for index in undoSteps.indices {
+                    if let before = undoSteps[index].before[path] { undoSteps[index].before.updateValue(noted(before, decoder), forKey: path) }
+                    if let after = undoSteps[index].after[path] { undoSteps[index].after.updateValue(noted(after, decoder), forKey: path) }
+                }
+            }
+            changed(Array(found.keys))
+        }
+    }
+
+    /// The photo is shown anew (its clean decode came): no edit, so nothing to undo and Redo stays.
+    func touch(_ path: String) {
+        guard var record = records[path] else { return }
+        record.edited = .now
+        set(path, record)
+        changed([path])
     }
 
     func tags(of key: String) -> PhotoTags? { tags[Self.file(of: key)] }
@@ -361,7 +429,7 @@ final class PhotoCatalog {
             before[path] = records[path]
             var record = records[path] ?? PhotoRecord()
             record.meta = meta.isEmpty ? nil : meta
-            records[path] = record
+            set(path, record)
         }
         endStep()
         remember(before)
@@ -390,6 +458,7 @@ final class PhotoCatalog {
         canUndo = true
         canRedo = false
         historyVersion += 1
+        scheduleHistory()
     }
 
     /// The next change is a step of its own (not merged into the drag before it).
@@ -451,8 +520,9 @@ final class PhotoCatalog {
     }
 
     private func apply(_ state: [String: PhotoRecord?]) {
-        for (path, record) in state { records[path] = record }
+        for (path, record) in state { set(path, record, byUser: true) }
         changed(Array(state.keys))
+        scheduleHistory()
     }
 
     // MARK: - Snapshots
@@ -460,7 +530,8 @@ final class PhotoCatalog {
     func takeSnapshot(of path: String) {
         update([path]) { record in
             let name = Date.now.formatted(date: .abbreviated, time: .shortened)
-            record.snapshots.append(PhotoSnapshot(name: name, adjust: record.adjust, filmOn: record.filmOn, film: record.film))
+            record.snapshots.append(PhotoSnapshot(name: name, adjust: record.adjust, filmOn: record.filmOn, film: record.film,
+                                                  denoise: record.denoise, denoiseAI: record.denoiseAI))
         }
     }
 
@@ -469,6 +540,7 @@ final class PhotoCatalog {
             record.adjust = snapshot.adjust
             record.filmOn = snapshot.filmOn
             record.film = snapshot.film
+            if let denoise = snapshot.denoise { record.denoise = denoise; record.denoiseAI = snapshot.denoiseAI ?? false }
             record.edited = .now
         }
     }
@@ -501,54 +573,112 @@ final class PhotoCatalog {
         Task {
             try? await Task.sleep(for: .seconds(1))
             sidecarsScheduled = false
-            let waiting = sidecarsWaiting.map { ($0, record($0)) }
-            sidecarsWaiting = []
-            let failed = await Task.detached(priority: .utility) {
-                waiting.filter { (try? PhotoXMP.write($0.0, record: $0.1)) == nil }.map(\.0)
-            }.value
-            sidecarsDone(failed: failed, written: waiting.map(\.0).filter { !failed.contains($0) })
+            let waiting = takeWaiting()
+            sidecarsDone(await Task.detached(priority: .utility) { waiting.map(Self.writeSidecar) }.value)
         }
     }
 
-    /// Sidecars that couldn't be written (a locked card, a read-only share): the edit stays in the catalogue, they're
-    /// tried again every `sidecarRetry` until they go in (a photo whose file has gone is let go).
-    @ObservationIgnored private(set) var sidecarsFailed: Set<String> = []
+    /// When a rating and a label were last given here, until the sidecar has them.
+    @ObservationIgnored private var given: [String: PhotoXMP.Given] = [:]
+
+    private struct SidecarJob: Sendable {
+        var path: String, record: PhotoRecord, given: PhotoXMP.Given
+        /// What the photo has now (another app's rating or label may have come from the file); nil when it couldn't be written.
+        var result: PhotoRecord?
+        /// The photo isn't there now (its drive isn't plugged in): no sidecar is made without it.
+        var missing = false
+    }
+
+    private func takeWaiting() -> [SidecarJob] {
+        defer { sidecarsWaiting = [] }
+        return sidecarsWaiting.map { SidecarJob(path: $0, record: record($0), given: given[$0] ?? .init()) }
+    }
+
+    nonisolated private static func writeSidecar(_ job: SidecarJob) -> SidecarJob {
+        var job = job
+        job.missing = !FileManager.default.fileExists(atPath: job.path)
+        if !job.missing { job.result = try? PhotoXMP.write(job.path, record: job.record, given: job.given) }
+        return job
+    }
+
+    /// A sidecar still to write: since when, and what was given in Pluck.
+    private struct Owed: Codable {
+        var since = Date.now
+        var given = PhotoXMP.Given()
+    }
+    /// Sidecars that couldn't be written (a locked card, a read-only share, a drive not plugged in): the edit stays in the
+    /// catalogue, they're tried again every `sidecarRetry`, after a restart too (a photo gone for 30 days is let go).
+    @ObservationIgnored private var owed: [String: Owed] = [:]
+    var sidecarsFailed: Set<String> { Set(owed.keys) }
     @ObservationIgnored private var sidecarRetryScheduled = false
     @ObservationIgnored private var sidecarFoldersTold: Set<String> = []
     static var sidecarRetry = Duration.seconds(60)
     /// A folder sidecars couldn't be written in, said once per folder (the Photo page shows it until closed).
     var sidecarProblem: String?
 
-    private func sidecarsDone(failed: [String], written: [String]) {
-        sidecarsFailed.subtract(written)
-        sidecarsFailed.formUnion(failed)
-        for path in written {
-            let folder = URL(fileURLWithPath: path).deletingLastPathComponent().path
-            sidecarFoldersTold.remove(folder)
-            if sidecarProblem == folder { sidecarProblem = nil }
+    private func sidecarsDone(_ jobs: [SidecarJob]) {
+        let owedBefore = Set(owed.keys)
+        for job in jobs {
+            let folder = URL(fileURLWithPath: job.path).deletingLastPathComponent().path
+            if let result = job.result {
+                owed[job.path] = nil
+                if given[job.path] == job.given { given[job.path] = nil }
+                adopt(result, over: job.record, on: job.path)
+                sidecarFoldersTold.remove(folder)
+                if sidecarProblem == folder { sidecarProblem = nil }
+            } else if job.missing, let since = owed[job.path]?.since, Date.now.timeIntervalSince(since) > 30 * 86400 {
+                owed[job.path] = nil
+            } else {
+                owed[job.path] = Owed(since: owed[job.path]?.since ?? .now, given: given[job.path] ?? job.given)
+                if !job.missing, sidecarFoldersTold.insert(folder).inserted { sidecarProblem = folder }
+            }
         }
-        for path in failed {
-            let folder = URL(fileURLWithPath: path).deletingLastPathComponent().path
-            if sidecarFoldersTold.insert(folder).inserted { sidecarProblem = folder }
-        }
-        guard !sidecarsFailed.isEmpty, !sidecarRetryScheduled else { return }
+        if Set(owed.keys) != owedBefore { scheduleSave() }
+        retryOwed()
+    }
+
+    private func retryOwed() {
+        guard !owed.isEmpty, !sidecarRetryScheduled else { return }
         sidecarRetryScheduled = true
         Task {
             try? await Task.sleep(for: Self.sidecarRetry)
             sidecarRetryScheduled = false
-            let retry = sidecarsFailed.filter { FileManager.default.fileExists(atPath: $0) }
-            sidecarsFailed = []
-            guard Self.writesSidecars, !retry.isEmpty else { return }
-            sidecarsWaiting.formUnion(retry)
+            guard Self.writesSidecars else { owed = [:]; return }
+            for (path, one) in owed where given[path] == nil { given[path] = one.given }
+            sidecarsWaiting.formUnion(owed.keys)
             scheduleSidecars()
         }
     }
 
-    /// The sidecars still waiting for their moment, written now (when Pluck quits).
-    func writeWaitingSidecars() {
-        let waiting = sidecarsWaiting.map { ($0, record($0)) }
-        sidecarsWaiting = []
-        for (path, record) in waiting { try? PhotoXMP.write(path, record: record) }
+    /// Another app's rating or label the sidecar had, on the photo; in its steps to undo too, so taking an edit back
+    /// doesn't put the old rating over it.
+    private func adopt(_ found: PhotoRecord, over sent: PhotoRecord, on path: String) {
+        func same(_ a: PhotoRecord, _ b: PhotoRecord) -> Bool { a.rating == b.rating && a.flag == b.flag && a.label == b.label }
+        guard !same(found, sent) else { return }
+        func taking(_ record: PhotoRecord?) -> PhotoRecord? {
+            guard var new = record ?? (same(PhotoRecord(), sent) ? PhotoRecord() : nil), same(new, sent) else { return record }
+            new.rating = found.rating; new.flag = found.flag; new.label = found.label
+            return new
+        }
+        guard same(record(path), sent) else { return }
+        set(path, taking(record(path)))
+        func patch(_ steps: inout [Step]) {
+            for index in steps.indices {
+                if let before = steps[index].before[path] { steps[index].before.updateValue(taking(before), forKey: path) }
+                if let after = steps[index].after[path] { steps[index].after.updateValue(taking(after), forKey: path) }
+            }
+        }
+        patch(&undoSteps)
+        patch(&redoSteps)
+        scheduleSave()
+    }
+
+    /// The sidecars still waiting for their moment, written now (when Pluck quits). False: there were none.
+    @discardableResult
+    func writeWaitingSidecars() -> Bool {
+        let waiting = takeWaiting()
+        sidecarsDone(waiting.map(Self.writeSidecar))
+        return !waiting.isEmpty
     }
 
     /// Writes the sidecars of every photo with something to say (when writing is turned on).
@@ -557,12 +687,16 @@ final class PhotoCatalog {
     }
 
     /// Ratings, labels and flags other apps wrote (or Pluck's own edit from a sidecar), for
-    /// photos Pluck knows nothing about yet. In the background; once per photo per launch.
+    /// photos Pluck knows nothing about yet. In the background, the first ones first and shown as they come; once per photo per
+    /// launch (one whose drive isn't there: again next time).
     func readSidecars(_ paths: [String]) {
-        let unknown = paths.filter { records[$0] == nil && !sidecarsRead.contains($0) && !Self.isCopy($0) }
+        let unknown = paths.filter { records[$0] == nil && !Self.isCopy($0) && sidecarsRead.insert($0).inserted }
         guard !unknown.isEmpty else { return }
-        sidecarsRead.formUnion(unknown)
-        Task { await adoptSidecars(of: unknown) }
+        Task {
+            for start in stride(from: 0, to: unknown.count, by: 200) {
+                await adoptSidecars(of: Array(unknown[start..<min(start + 200, unknown.count)]))
+            }
+        }
     }
 
     /// Reads these photos' sidecars now (in the background) and takes what they say for photos
@@ -570,13 +704,19 @@ final class PhotoCatalog {
     func adoptSidecars(of paths: [String]) async {
         let useLightroom = UserDefaults.standard.bool(forKey: LightroomPresets.useEditsKey)
         sidecarsRead.formUnion(paths)
-        let found = await Task.detached(priority: .utility) {
-            paths.filter { !Self.isCopy($0) }.compactMap { path -> (String, PhotoXMP.Found, Double)? in
-                guard let metadata = PhotoXMP.read(path) else { return nil }
+        let (found, missing) = await Task.detached(priority: .utility) {
+            var missing: [String] = []
+            let found = paths.filter { !Self.isCopy($0) }.compactMap { path -> (String, PhotoXMP.Found, Double)? in
+                guard let metadata = PhotoXMP.read(path) else {
+                    if !FileManager.default.fileExists(atPath: path) { missing.append(path) }
+                    return nil
+                }
                 let kelvin = metadata.lightroom != nil && useLightroom ? PhotoRender.asShotKelvin(path) : 6500
                 return (path, metadata, kelvin)
             }
+            return (found, missing)
         }.value
+        sidecarsRead.subtract(missing)
         var changed = false
         for (path, metadata, kelvin) in found {
             var record = records[path] ?? PhotoRecord()
@@ -593,35 +733,21 @@ final class PhotoCatalog {
             }
             // Lightroom's edit, when asked for and Pluck has none of its own for the photo.
             if let lightroom { record.adjust = LightroomPresets.adjustments(lightroom, asShotKelvin: kelvin).0 }
-            if let rating = metadata.rating { record.rating = rating }
+            // (Stars another app gave a photo rejected in Pluck: no longer rejected.)
+            if let rating = metadata.rating { record.rating = rating; if !metadata.rejected, record.flag == .reject { record.flag = .none } }
             if metadata.label != nil { record.label = metadata.label }
             if metadata.rejected { record.flag = .reject }
-            records[path] = record
+            set(path, record)
             changed = true
         }
         if changed { scheduleSave() }
     }
 
     /// Every photo in the albums and the watched folders.
-    var allPhotos: [String] {
-        var seen: Set<String> = []
-        return withCopies((albums.flatMap(\.paths) + FootageFolders.shared.allPhotos).filter { seen.insert($0).inserted })
-    }
+    var allPhotos: [String] { PhotoLists.shared.photos(in: .all) }
 
-    func photos(in source: Source) -> [String] {
-        switch source {
-        case .all: allPhotos
-        case .picks: allPhotos.filter { record($0).flag == .pick }
-        case .rejects: allPhotos.filter { record($0).flag == .reject }
-        case .fiveStars: allPhotos.filter { record($0).rating == 5 }
-        case .edited: allPhotos.filter { record($0).isEdited }.sorted { (record($0).edited ?? .distantPast) > (record($1).edited ?? .distantPast) }
-        case .album(let id): withCopies(albums.first { $0.id == id }?.paths ?? [])
-        case .folder(let id): withCopies(FootageFolders.shared.photos[id] ?? [])
-        case .smart(let id): smartAlbums.first { $0.id == id }.map { SmartAlbumCache.shared.photos($0, from: allPhotos) } ?? []
-        case .person(let id): withCopies(PhotoPeople.shared.photos(of: id))
-        case .map: allPhotos.filter { PhotoFacts.shared.fact($0)?.place != nil }
-        }
-    }
+    /// The source's photos, kept until something they come from changes (PhotoLists).
+    func photos(in source: Source) -> [String] { PhotoLists.shared.photos(in: source) }
 
     // MARK: - Virtual copies
 
@@ -658,11 +784,7 @@ final class PhotoCatalog {
     }
 
     /// The copies of a file, in order.
-    func copies(of path: String) -> [String] {
-        let file = Self.file(of: path)
-        return records.keys.filter { Self.isCopy($0) && Self.file(of: $0) == file }
-            .sorted { (Self.copyNumber($0) ?? 0) < (Self.copyNumber($1) ?? 0) }
-    }
+    func copies(of path: String) -> [String] { PhotoLists.shared.copies(of: Self.file(of: path)) }
 
     /// A new copy of the photo, starting from its edit (one step to undo); its key.
     @discardableResult
@@ -692,23 +814,63 @@ final class PhotoCatalog {
         guard !gone.isEmpty else { return }
         endStep()
         let before: [String: PhotoRecord?] = Dictionary(uniqueKeysWithValues: gone.map { ($0, records[$0]) })
-        for key in gone { records[key] = nil }
+        for key in gone { set(key, nil) }
         remember(before)
         endStep()
         scheduleSave()
     }
 
-    /// A list with each photo's copies right after it (a copy only where its original is).
-    func withCopies(_ list: [String]) -> [String] {
-        let copies = records.keys.filter(Self.isCopy)
-        guard !copies.isEmpty else { return list }
-        let byFile = Dictionary(grouping: copies, by: Self.file(of:))
-        var result: [String] = []
-        for path in list where !Self.isCopy(path) {
-            result.append(path)
-            if let mine = byFile[path] { result += mine.sorted { (Self.copyNumber($0) ?? 0) < (Self.copyNumber($1) ?? 0) } }
+
+    func withCopies(_ list: [String]) -> [String] { PhotoLists.shared.listed(list) }
+
+    /// A file (or a folder) moved or renamed through Pluck: its edit, copies, albums, history and what's known of it go with it.
+    func relocate(from old: String, to new: String) {
+        guard old != new else { return }
+        var isFolder: ObjCBool = false
+        FileManager.default.fileExists(atPath: new, isDirectory: &isFolder)
+        guard isFolder.boolValue || Self.isPhoto(URL(fileURLWithPath: new)) || records[old] != nil else { return }
+        /// Where a key goes; nil when it's another file's.
+        func moved(_ key: String) -> String? {
+            if isFolder.boolValue { return key.hasPrefix(old + "/") ? new + key.dropFirst(old.count) : nil }
+            guard key.hasPrefix(old) else { return nil }
+            return key.count == old.count ? new : Self.file(of: key) == old ? new + key.dropFirst(old.count) : nil
         }
-        return result
+        // (One file: its own keys, not a look at every photo there is.)
+        let keys = isFolder.boolValue ? records.keys.filter { moved($0) != nil } : ([old] + copies(of: old)).filter { records[$0] != nil }
+        let files = isFolder.boolValue ? Set(tags.keys).union(pastHistory.keys).union(owed.keys).union(given.keys).union(sidecarsWaiting).filter { moved($0) != nil }
+            : Set([old] + keys)
+        for key in keys {
+            guard let to = moved(key) else { continue }
+            let record = records[key]
+            if let record { PhotoMasks.moveObjects(record, from: key, to: to) }
+            set(key, nil)
+            set(to, record)
+        }
+        for key in files.union(keys) {
+            guard let to = moved(key) else { continue }
+            if let tag = tags.removeValue(forKey: key) { tags[to] = tag }
+            if let past = pastHistory.removeValue(forKey: key) { pastHistory[to] = past }
+            if let one = owed.removeValue(forKey: key) { owed[to] = one }
+            if let one = given.removeValue(forKey: key) { given[to] = one }
+            if sidecarsWaiting.remove(key) != nil { sidecarsWaiting.insert(to) }
+        }
+        var changed = !keys.isEmpty || !files.isEmpty
+        for index in albums.indices where albums[index].paths.contains(where: { moved($0) != nil }) {
+            var seen: Set<String> = []
+            albums[index].paths = albums[index].paths.map { moved($0) ?? $0 }.filter { seen.insert($0).inserted }
+            changed = true
+        }
+        func follow(_ state: inout [String: PhotoRecord?]) {
+            for key in Array(state.keys) { if let to = moved(key), let record = state.removeValue(forKey: key) { state.updateValue(record, forKey: to) } }
+        }
+        for index in undoSteps.indices { follow(&undoSteps[index].before); follow(&undoSteps[index].after) }
+        for index in redoSteps.indices { follow(&redoSteps[index].before); follow(&redoSteps[index].after) }
+        let one = isFolder.boolValue ? nil : old
+        PhotoChecks.shared.relocate(moved, one: one)
+        PhotoFacts.shared.relocate(moved, one: one)
+        PhotoPeople.shared.relocate(moved, one: one)
+        PhotoClientShare.relocate(moved)
+        if changed { scheduleSave(); scheduleHistory() }
     }
 
     // MARK: - Albums
@@ -826,6 +988,11 @@ final class PhotoCatalog {
         scheduleSave()
     }
 
+    /// The same, off the main thread (a big folder, a slow drive).
+    nonisolated static func found(in urls: [URL]) async -> [String] {
+        await Task.detached(priority: .userInitiated) { photos(in: urls) }.value
+    }
+
     /// Photos in these files and folders (folders are looked through, with their folders).
     nonisolated static func photos(in urls: [URL]) -> [String] {
         var found: [String] = []
@@ -851,36 +1018,71 @@ final class PhotoCatalog {
 
     // MARK: - Saving
 
-    private func scheduleSave() {
-        revision += 1
+    /// The catalogue couldn't be saved (a full disk), why; shown until it's saved again, and quitting asks first.
+    private(set) var saveProblem: String? {
+        didSet { AppDelegate.runningWork["photoSave"] = saveProblem.map { String(localized: "Your last photo edits aren’t saved yet: \($0)") } }
+    }
+    @ObservationIgnored private var historyScheduled = false
+
+    private func scheduleSave(after seconds: Double = 1) {
         guard !saveScheduled else { return }
         saveScheduled = true
         Task {
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: .seconds(seconds))
             saveScheduled = false
-            save(wait: false)
+            save()
         }
     }
 
-    /// Writes the catalogue and its history now and waits (tests, and when Pluck quits).
-    func saveNow() { save(wait: true) }
+    /// The history goes to disk apart from the catalogue and less often: it takes far longer to make.
+    private func scheduleHistory() {
+        guard !historyScheduled else { return }
+        historyScheduled = true
+        Task {
+            try? await Task.sleep(for: .seconds(15))
+            historyScheduled = false
+            guard !saveBlocked else { return }
+            PhotoSaving.write(Self.historyFile, historyMaker())
+            // (The first sessions' plain History.json goes.)
+            PhotoSaving.writer.async { try? FileManager.default.removeItem(at: Self.historyFile.deletingLastPathComponent().appendingPathComponent("History.json")) }
+        }
+    }
+
+    private func historyMaker() -> () -> Data? {
+        let past = pastHistory, steps = undoSteps, records = records
+        return { Self.packedHistory(Self.historyToSave(past: past, steps: steps, records: records)) }
+    }
+
+    private func catalogMaker() -> () -> Data? {
+        // (A sidecar waiting its second is owed too, should Pluck stop before it's written.)
+        var owed = owed
+        if Self.writesSidecars { for path in sidecarsWaiting { owed[path] = Owed(since: owed[path]?.since ?? .now, given: given[path] ?? .init()) } }
+        let saved = Saved(records: records, albums: albums, folders: folders, presets: presets, tags: tags.isEmpty ? nil : tags,
+                          smartAlbums: smartAlbums.isEmpty ? nil : smartAlbums, owedSidecars: owed.isEmpty ? nil : owed)
+        return { try? JSONEncoder().encode(saved) }
+    }
+
+    /// Writes the catalogue and its history now and waits (tests, and when Pluck quits). Nil, or why it couldn't.
+    @discardableResult
+    func saveNow() -> String? {
+        guard !saveBlocked else { return saveProblem }
+        saveProblem = PhotoSaving.writeNow(Self.file, catalogMaker())
+        PhotoSaving.writeNow(Self.historyFile, historyMaker())
+        PhotoSaving.writer.async { try? FileManager.default.removeItem(at: Self.historyFile.deletingLastPathComponent().appendingPathComponent("History.json")) }
+        return saveProblem
+    }
 
     /// The catalogue as it is now, handed to the one writer (in order with every save before it), encoded there.
-    private func save(wait: Bool) {
-        guard !saveBlocked else { return }
-        let saved = Saved(records: records, albums: albums, folders: folders, presets: presets, tags: tags.isEmpty ? nil : tags, smartAlbums: smartAlbums.isEmpty ? nil : smartAlbums)
-        let past = pastHistory, steps = undoSteps, records = records
-        let catalog = { try? JSONEncoder().encode(saved) }
-        let history = { Self.packedHistory(Self.historyToSave(past: past, steps: steps, records: records)) }
-        if wait {
-            PhotoSaving.writeNow(Self.file, catalog)
-            PhotoSaving.writeNow(Self.historyFile, history)
-        } else {
-            PhotoSaving.write(Self.file, catalog)
-            PhotoSaving.write(Self.historyFile, history)
-        }
-        // (The first sessions' plain History.json goes.)
-        PhotoSaving.writer.async { try? FileManager.default.removeItem(at: Self.historyFile.deletingLastPathComponent().appendingPathComponent("History.json")) }
+    private func save() {
+        // (Set again: quitting asks once there's an edit that can't be kept; at launch there was none.)
+        guard !saveBlocked else { let problem = saveProblem; saveProblem = problem; return }
+        PhotoSaving.write(Self.file, done: { problem in
+            Task { @MainActor in
+                let catalog = PhotoCatalog.shared
+                if catalog.saveProblem != problem { catalog.saveProblem = problem }
+                if problem != nil { catalog.scheduleSave(after: 60) }
+            }
+        }, catalogMaker())
     }
 
     /// History.json read back as a new session would (tests: History after a restart).

@@ -143,6 +143,13 @@ enum DeliveryCheck {
             }
             issues += picture.issues
             transitions = picture.transitions
+            // Fewer frames than the file says it has: cut off in a copy, or a render that stopped.
+            if picture.frames == 0 || (probe.frames.map { picture.frames < $0 } ?? true && picture.end < (probe.videoDuration ?? 0) - 1) {
+                let length = probe.videoDuration ?? probe.duration
+                issues.append(Issue(severity: .problem, time: picture.frames == 0 ? nil : picture.end, title: String(localized: "File isn’t complete"),
+                                    detail: String(localized: "The picture stops at \(timecode(picture.end, fps: probe.fps)) of \(timecode(length, fps: probe.fps)): a copy or a render that didn’t finish."),
+                                    kind: .file))
+            }
         }
         try Task.checkCancellation()
 
@@ -178,10 +185,14 @@ enum DeliveryCheck {
         var width = 0, height = 0
         var fps = 25.0
         var variableRate = false
+        /// How long the picture says it is, and how many frames (some containers don't say).
+        var videoDuration: Double?
+        var frames: Int?
         var videoCodec = ""
         /// Mb/s (the video stream's, else the whole file's).
         var bitrate: Double?
         var primaries = "", transfer = "", matrix = ""
+        var soundTracks = 0
         var channels = 0
         var layout = ""
         var sampleRate = 0
@@ -196,7 +207,8 @@ enum DeliveryCheck {
             }
             if channels > 0 {
                 let name = channels == 1 ? String(localized: "mono") : channels == 2 ? String(localized: "stereo") : String(localized: "\(channels) channels")
-                result.append((String(localized: "Sound"), "\(name)\(layout.isEmpty || ["mono", "stereo"].contains(layout) ? "" : " (\(layout))"), \(sampleRate / 1000) kHz, \(audioCodec)"))
+                result.append((String(localized: "Sound"), "\(name)\(layout.isEmpty || ["mono", "stereo"].contains(layout) ? "" : " (\(layout))"), \(sampleRate / 1000) kHz, \(audioCodec)"
+                               + (soundTracks > 1 ? ", " + String(localized: "track 1 of \(soundTracks), the others aren’t checked") : "")))
             }
             result.append((String(localized: "Length"), DeliveryCheck.timecode(duration, fps: fps)))
             return result
@@ -212,7 +224,7 @@ enum DeliveryCheck {
 
     private static func probe(_ file: URL, ffprobe: String) async -> Probe? {
         let output = await Self.output(ffprobe, ["-v", "error", "-show_entries",
-            "format=duration,bit_rate:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,channels,channel_layout,sample_rate,bit_rate,color_primaries,color_transfer,color_space:stream_disposition=attached_pic",
+            "format=duration,bit_rate:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,duration,nb_frames,channels,channel_layout,sample_rate,bit_rate,color_primaries,color_transfer,color_space:stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=rotation",
             "-of", "json", file.path])
         guard let json = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] else { return nil }
         var probe = Probe()
@@ -230,6 +242,12 @@ enum DeliveryCheck {
                 probe.hasVideo = true
                 probe.width = stream["width"] as? Int ?? 0
                 probe.height = stream["height"] as? Int ?? 0
+                // As it's shown: a phone video is stored on its side, with a rotation.
+                let side = (stream["side_data_list"] as? [[String: Any]])?.compactMap { $0["rotation"] as? Int }.first
+                let rotation = ((stream["tags"] as? [String: Any])?["rotate"] as? String).flatMap(Int.init) ?? side ?? 0
+                if abs(rotation) % 180 == 90 { swap(&probe.width, &probe.height) }
+                probe.videoDuration = (stream["duration"] as? String).flatMap(Double.init)
+                probe.frames = (stream["nb_frames"] as? String).flatMap(Int.init)
                 probe.videoCodec = stream["codec_name"] as? String ?? ""
                 let average = rate(stream["avg_frame_rate"]), nominal = rate(stream["r_frame_rate"])
                 probe.fps = average ?? nominal ?? 25
@@ -239,7 +257,10 @@ enum DeliveryCheck {
                 probe.primaries = tag(stream["color_primaries"])
                 probe.transfer = tag(stream["color_transfer"])
                 probe.matrix = tag(stream["color_space"])
-            case "audio" where probe.channels == 0:
+            case "audio" where probe.channels > 0:
+                probe.soundTracks += 1
+            case "audio":
+                probe.soundTracks += 1
                 probe.channels = stream["channels"] as? Int ?? 0
                 probe.layout = stream["channel_layout"] as? String ?? ""
                 probe.sampleRate = Int(stream["sample_rate"] as? String ?? "") ?? 0
@@ -552,9 +573,10 @@ enum DeliveryCheck {
 
     // MARK: - Helpers
 
+    /// Frames counted at the real rate, numbered in whole ones, as editing programs do (non-drop).
     static func timecode(_ seconds: Double, fps: Double) -> String {
         let rate = max(Int(fps.rounded()), 1)
-        let frames = Int((seconds * Double(rate)).rounded())
+        let frames = Int((seconds * (fps > 0 ? fps : 1)).rounded())
         return String(format: "%02d:%02d:%02d:%02d", frames / (rate * 3600), frames / (rate * 60) % 60, frames / rate % 60, frames % rate)
     }
 
@@ -579,8 +601,9 @@ enum DeliveryCheck {
     }
 
     /// A tool's output (stdout, or stderr for ffmpeg's summaries), with each stdout line handed
-    /// to `line` as it arrives. Cancelling the calling task stops the tool.
-    static func output(_ tool: String, _ arguments: [String], stderr: Bool = false,
+    /// to `line` as it arrives (and then not kept). `both`: stdout and stderr together.
+    /// Cancelling the calling task stops the tool.
+    static func output(_ tool: String, _ arguments: [String], stderr: Bool = false, both: Bool = false,
                                line: (@Sendable (Substring) -> Void)? = nil) async -> String {
         let running = Running()
         return await withTaskCancellationHandler {
@@ -589,7 +612,10 @@ enum DeliveryCheck {
             process.executableURL = URL(fileURLWithPath: tool)
             process.arguments = arguments
             let pipe = Pipe()
-            if stderr {
+            if both {
+                process.standardOutput = pipe
+                process.standardError = pipe
+            } else if stderr {
                 process.standardError = pipe
                 process.standardOutput = FileHandle.nullDevice
             } else {
@@ -603,7 +629,7 @@ enum DeliveryCheck {
             while true {
                 let chunk = pipe.fileHandleForReading.availableData
                 if chunk.isEmpty { break }
-                data.append(chunk)
+                if line == nil { data.append(chunk) }
                 if let line {
                     pending.append(chunk)
                     while let newline = pending.firstIndex(of: 0x0A) {

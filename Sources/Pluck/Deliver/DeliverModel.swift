@@ -101,6 +101,7 @@ enum Deliver {
         var customFields: [String: String]?   // FieldDef id → value (workflow plan 6)
         var group: String?               // a deliverable group: a master and its variants share one card (wf-deliver)
         var rev: Int?, at: Date?, by: String?
+        var removedVersions: [UUID]?     // sync only: versions taken out, so a merge doesn't bring them back (nil: changed by a Pluck before 4.1.8)
 
         var current: Version { versions[versions.count - 1] }
     }
@@ -193,6 +194,11 @@ enum Deliver {
         var mentions: [String]?          // ids from the link's `mentionable` (4.1.0); the text is never parsed for them
         var rev: Int?, at: Date?, by: String?
         var deletedReplies: [UUID]?      // sync only (§13.0 MC), never sent to browsers
+        var fieldAt: FieldAt?            // sync only too
+
+        /// When each part last changed, so two people's changes both stay. Only good for the revision it names: older
+        /// software changes the comment without it.
+        struct FieldAt: Codable, Hashable { var rev: Int?; var text: Date?, completed: Date?, reactions: Date? }
 
         var isInternal: Bool { `internal` == true }
         /// The sort key: general comments first, then by frame (pages by page).

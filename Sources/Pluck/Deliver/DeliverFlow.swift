@@ -129,6 +129,7 @@ extension DeliverStore {
             values[def.id] = clean
             asset.customFields = values.isEmpty ? nil : values
         }
+        noteField(field, of: asset, by: author)
         tell(.field(asset, field, author))
     }
 
@@ -346,6 +347,28 @@ struct DeliverViewEditor: View {
     }
 }
 
+/// Text typed freely, saved on Return, when the field loses focus and when the sheet closes.
+private struct DeliverSavedField: View {
+    let title: LocalizedStringKey
+    let saved: String
+    let width: CGFloat
+    let save: (String) -> Void
+    @State private var text = ""
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        TextField(title, text: $text).settingField(width: width)
+            .focused($typing)
+            .onAppear { text = saved }
+            .onChange(of: saved) { if !typing { text = saved } }
+            .onSubmit(keep)
+            .onChange(of: typing) { if !typing { keep() } }
+            .onDisappear(perform: keep)
+    }
+
+    private func keep() { if text != saved { save(text) } }
+}
+
 /// Settings › Review › Statuses and Fields: the custom statuses (name, colour) and fields (name, kind, choices).
 struct DeliverLibraryEditor: View {
     @Environment(\.dismiss) private var dismiss
@@ -359,7 +382,7 @@ struct DeliverLibraryEditor: View {
             }
             ForEach(store.library.statuses ?? []) { def in
                 HStack(spacing: 8) {
-                    TextField("Name", text: Binding(get: { def.name }, set: { name in editStatus(def.id) { $0.name = Deliver.clean(name, limit: 40) } })).settingField(width: 180)
+                    DeliverSavedField(title: "Name", saved: def.name, width: 180) { name in editStatus(def.id) { $0.name = Deliver.clean(name, limit: 40) } }
                     Picker(selection: Binding(get: { def.colour }, set: { colour in editStatus(def.id) { $0.colour = colour } })) {
                         ForEach(Deliver.StatusDef.colours, id: \.self) { token in
                             Label { Text(verbatim: token) } icon: { Image(systemName: "circle.fill").foregroundStyle(DeliverStatusPill.colour(token: token)) }.tag(token)
@@ -379,7 +402,7 @@ struct DeliverLibraryEditor: View {
             Text("Fields").font(Design.Studio.sectionTitle).foregroundStyle(Design.Studio.text)
             ForEach(store.fieldDefs) { def in
                 HStack(spacing: 8) {
-                    TextField("Name", text: Binding(get: { def.name }, set: { name in editField(def.id) { $0.name = Deliver.clean(name, limit: 40) } })).settingField(width: 140)
+                    DeliverSavedField(title: "Name", saved: def.name, width: 140) { name in editField(def.id) { $0.name = Deliver.clean(name, limit: 40) } }
                     Picker(selection: Binding(get: { def.kind }, set: { kind in editField(def.id) { $0.kind = kind } })) {
                         Text("Text").tag("text")
                         Text("Number").tag("number")
@@ -389,9 +412,9 @@ struct DeliverLibraryEditor: View {
                         Text("Checkbox").tag("checkbox")
                     } label: { EmptyView() }.fixedSize()
                     if def.kind == "select" {
-                        TextField("A, B, C", text: Binding(get: { (def.options ?? []).joined(separator: ", ") }, set: { text in
+                        DeliverSavedField(title: "A, B, C", saved: (def.options ?? []).joined(separator: ", "), width: 140) { text in
                             editField(def.id) { $0.options = text.split(separator: ",").map { Deliver.clean(String($0), limit: 40) }.filter { !$0.isEmpty } }
-                        })).settingField(width: 140)
+                        }
                     }
                     Spacer()
                     Button { store.editLibrary { $0.fields?.removeAll { $0.id == def.id } } } label: { Image(systemName: "minus.circle") }

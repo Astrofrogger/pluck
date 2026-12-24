@@ -172,10 +172,21 @@ enum VisualIndex {
     }
 
     /// Whether the file has an up-to-date index.
-    static func isIndexed(_ file: URL) -> Bool {
-        guard let index = load(file.path),
-              let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return false }
-        return abs(index.modified.timeIntervalSince(modified)) < 1 && index.describer == describer
+    static func isIndexed(_ file: URL) -> Bool { load(file.path).map { isCurrent($0, for: file, describer: describer) } ?? false }
+
+    /// Whether an index is still right for its file, and made by a describer at least as good as `describer`.
+    static func isCurrent(_ index: FileIndex, for file: URL, describer: String) -> Bool {
+        guard let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return false }
+        return abs(index.modified.timeIntervalSince(modified)) < 1 && rank(index.describer) >= rank(describer)
+    }
+
+    /// Labels, Apple's model, then the open models (the list has the sharpest first).
+    private static func rank(_ describer: String) -> Int {
+        switch describer {
+        case "labels": 0
+        case "model": 1
+        default: 2 + (VisionModel.choices.firstIndex { $0.repository == describer }.map { VisionModel.choices.count - $0 } ?? 0)
+        }
     }
 
     /// Who describes the pictures here: the open model (Qwen) when it's installed, else Apple's

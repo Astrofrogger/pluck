@@ -123,6 +123,7 @@ struct ArchiveView: View {
         if !model.query.trimmingCharacters(in: .whitespaces).isEmpty {
             searchResults
         } else if model.survey != nil || model.archivingNow != nil {
+            problemLines
             let free = model.freeable
             VStack(alignment: .leading, spacing: 6) {
                 if free.saving == 0, free.footage == 0 {
@@ -280,7 +281,7 @@ struct ArchiveView: View {
                 InfoMark(text: String(localized: "Pauses only for editing on this Mac: another Mac using a file over the network can’t be seen"))
                 Text(verbatim: now.title).font(Design.Studio.body).foregroundStyle(Design.Studio.textQuiet).lineLimit(1)
                 Spacer()
-                if center.running {
+                if center.running || model.officeRun != nil {
                     Button("Pause") { model.pause() }.buttonStyle(.link).font(Design.Studio.hint)
                 } else if let run = center.runs.first(where: center.unfinished) {
                     Button("Resume") { model.resume(run) }.buttonStyle(.link).font(Design.Studio.hint)
@@ -294,7 +295,7 @@ struct ArchiveView: View {
                     Button("Pause") { model.stopCopies() }.buttonStyle(.link).font(Design.Studio.hint)
                 }
             }
-            if !center.running, let why = center.runs.first(where: center.unfinished)?.paused {
+            if !center.running, model.officeRun == nil, let why = center.runs.first(where: center.unfinished)?.paused {
                 Text(verbatim: why).font(Design.Studio.hint).foregroundStyle(Design.Studio.warn)
             }
             HStack(spacing: 8) {
@@ -419,7 +420,6 @@ struct ArchiveView: View {
 
     private func projectRow(_ row: ArchiveModel.ProjectRow, grouped: Bool = false) -> some View {
         let project = row.project
-        let below = Set(model.files.filter { $0.project == project.folder }.map { ($0.path as NSString).deletingLastPathComponent }).filter { $0 != project.folder }.sorted()
         return HStack(spacing: 10) {
             Toggle(isOn: Binding(get: { row.selected && row.dim == nil }, set: { model.select([project], $0) })) { EmptyView() }
                 .toggleStyle(.checkbox).labelsHidden().disabled(row.dim != nil)
@@ -450,9 +450,9 @@ struct ArchiveView: View {
         .contextMenu {
             Button("Rename…") { newName = project.name; renaming = project }
             Button("Part of the Folder Above") { model.partOfParent(project) }
-            if !below.isEmpty {
+            if !row.below.isEmpty {
                 Menu("This Folder Is a Project") {
-                    ForEach(below, id: \.self) { folder in
+                    ForEach(row.below, id: \.self) { folder in
                         Button(String(folder.dropFirst(project.folder.count + 1))) { model.isProject(folder, share: project.share) }
                     }
                 }
@@ -585,9 +585,13 @@ struct ArchiveView: View {
         try? model.untouchedCSV().write(to: url, atomically: true, encoding: .utf8)
     }
 
+    private var problemLines: some View {
+        ForEach(model.problems, id: \.self) { problem in Text(verbatim: problem).font(Design.Studio.hint).foregroundStyle(Design.Studio.warn) }
+    }
+
     @ViewBuilder private var history: some View {
         Text("History").font(Design.Studio.sectionTitle).foregroundStyle(Design.Studio.text)
-        ForEach(model.problems, id: \.self) { problem in Text(verbatim: problem).font(Design.Studio.hint).foregroundStyle(Design.Studio.warn) }
+        problemLines
         ForEach(center.runs.prefix(30)) { run in historyRow(run) }
     }
 
@@ -760,13 +764,17 @@ private struct RelinkSheet: View {
     @State private var results: [ShrinkRelink.Result]?
     @State private var problem: String?
     @State private var busy = false
+    /// The masters (or originals) that are there, counted off the main thread.
+    @State private var count: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             (back ? Text("Relink to Originals") : Text("Relink in Resolve")).font(Design.Studio.sectionTitle).foregroundStyle(Design.Studio.text)
-            (back ? Text("\(ShrinkRelink.map([run], back: true).count) originals. Their clips in the projects you choose point at them again; each project is saved.")
-             : Text("\(ShrinkRelink.map([run]).count) masters. Their clips in the projects you choose are replaced; each project is saved."))
+            (back ? Text("\(count ?? 0) originals. Their clips in the projects you choose point at them again; each project is saved.")
+             : Text("\(count ?? 0) masters. Their clips in the projects you choose are replaced; each project is saved."))
                 .font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
+                .opacity(count == nil ? 0 : 1)
+                .task { count = await Task.detached { [run, back] in ShrinkRelink.map([run], back: back).count }.value }
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(projects, id: \.self) { name in

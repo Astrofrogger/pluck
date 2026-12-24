@@ -125,11 +125,12 @@ enum LibraryRelink {
 }
 
 extension TranscriptStore {
-    /// The file moved: its transcript (if any) follows, by the path it's matched with.
+    /// The file moved: its transcripts (if any) follow, by the path they're matched with (the current one last, so it stays that).
     static func move(from old: String, to new: String) {
-        guard var transcript = find(forFile: old) else { return }
-        transcript.filePath = new
-        save(transcript)
+        for var transcript in versions(forFile: old).reversed() {
+            transcript.filePath = new
+            save(transcript)
+        }
     }
 }
 

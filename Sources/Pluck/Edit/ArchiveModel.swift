@@ -43,6 +43,8 @@ final class ArchiveModel {
         var waiting: Int
         /// Why nothing in it would be shrunk ("recent", "small"; nil: something would).
         var dim: String?
+        /// The folders in it with files found.
+        var below: [String] = []
     }
     struct Client: Identifiable { var id: String { name }; var name: String; var projects: [ProjectRow] }
     struct Untouched: Identifiable { var id: String { path }; var path: String; var size: Int64; var project: String; var reason: String }
@@ -132,7 +134,8 @@ final class ArchiveModel {
     private(set) var results: [ArchiveCatalog.Clip] = []
     @ObservationIgnored private var searching: Task<Void, Never>?
     @ObservationIgnored private var scan: Task<Void, Never>?
-    @ObservationIgnored private var following: Set<UUID> = []
+    /// The runs the always-on Mac works on, each with the task that brings its results in.
+    private var following: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private let defaults = UserDefaults.standard
     @ObservationIgnored private var loading = true
     let center: ShrinkCenter
@@ -269,7 +272,7 @@ final class ArchiveModel {
                               newest: project.newest, selected: !off.contains(project.folder),
                               done: doneFiles.filter { $0.project == project.folder }.count,
                               waiting: active?.files.filter { $0.project == project.folder && ($0.state == .pending || $0.state == .working) }.count ?? 0,
-                              dim: dim)
+                              dim: dim, below: Set(mine.map { ($0.path as NSString).deletingLastPathComponent }).filter { $0 != project.folder }.sorted())
         }
         let sorted: [ProjectRow] = switch order {
         case .saving: rows.sorted { ($0.saving, $0.project.total) > ($1.saving, $1.project.total) }
@@ -311,20 +314,29 @@ final class ArchiveModel {
 
     /// The run going: this Mac's part and the always-on Mac's.
     var progress: [Progress] {
-        guard let id = center.active, let run = center.run(id) else { return [] }
+        guard let id = center.active else {
+            // The always-on Mac by itself: all of the run is its.
+            guard let run = officeRun else { return [] }
+            let done = run.files.filter { ![.pending, .working, .elsewhere].contains($0.state) }.count
+            return [Progress(machine: String(localized: "Always-on Mac"), done: done, total: run.files.count, current: nil, left: nil, waitingForEdit: false)]
+        }
+        guard let run = center.run(id) else { return [] }
         let here = run.files.filter { $0.state != .elsewhere }
         var list = [Progress(machine: String(localized: "This Mac"), done: here.filter { $0.state != .pending && $0.state != .working }.count, total: here.count,
                              current: center.current, left: center.timeLeft, waitingForEdit: center.waitingForEdit)]
         let there = run.files.filter { $0.state == .elsewhere }.count
-        if there > 0 || following.contains(id) {
+        if there > 0 || following[id] != nil {
             list.append(Progress(machine: String(localized: "Always-on Mac"), done: 0, total: there, current: nil, left: nil, waitingForEdit: false))
         }
         return list
     }
 
+    /// The run the always-on Mac is working on.
+    var officeRun: ShrinkFolders.Run? { center.runs.first { following[$0.id] != nil && center.unfinished($0) } }
+
     /// The run going (or paused): its projects, bytes freed of what it should free, per machine.
     var archivingNow: (title: String, freed: Int64, total: Int64, parts: [Progress])? {
-        guard let id = center.active ?? center.runs.first(where: center.unfinished)?.id ?? center.copying, let run = center.run(id) else { return nil }
+        guard let id = center.active ?? officeRun?.id ?? center.runs.first(where: center.unfinished)?.id ?? center.copying, let run = center.run(id) else { return nil }
         let titles = Array(Set(run.files.map { ShrinkFolders.title(client: $0.client, project: $0.projectName) })).sorted()
         let freed = run.files.filter { $0.state == .done }.reduce(Int64(0)) { $0 + $1.size - ($1.masterSize ?? $1.size) }
         let total = run.files.filter { $0.state != .skipped && $0.state != .failed }.reduce(Int64(0)) { $0 + $1.size - $1.estimate(run.settings) }
@@ -336,7 +348,7 @@ final class ArchiveModel {
 
     func appeared() async {
         center.keepAwake = overnight
-        for run in center.runs where run.files.contains(where: { $0.state == .elsewhere }) { follow(run.id) }
+        for run in center.runs where run.onOffice == true || run.files.contains(where: { $0.state == .elsewhere }) { follow(run.id) }
         officeProblem = await ShrinkRemote.unavailable()
         await refreshProjects()
         await refreshSpace()
@@ -517,7 +529,7 @@ final class ArchiveModel {
     func close(_ project: Project, _ on: Bool) {
         let months = keep[project.client]
         Task {
-            _ = await Task.detached { ArchiveProject.setClosed(project.folder, on, months: months) }.value
+            if !(await Task.detached { ArchiveProject.setClosed(project.folder, on, months: months) }.value) { notSaved(project.folder) }
             await refreshProjects()
         }
     }
@@ -525,9 +537,14 @@ final class ArchiveModel {
     /// On hold: never touched.
     func hold(_ project: Project, _ on: Bool) {
         Task {
-            _ = await Task.detached { ArchiveProject.setHold(project.folder, on) }.value
+            if !(await Task.detached { ArchiveProject.setHold(project.folder, on) }.value) { notSaved(project.folder) }
             await refreshProjects()
         }
+    }
+
+    private func notSaved(_ folder: String) {
+        let line = String(localized: "Couldn’t save this in \((folder as NSString).lastPathComponent): it isn’t changed")
+        if !problems.contains(line) { problems.append(line) }
     }
 
     /// A client's months its originals are kept after a project closes (nil: none, the age filter decides).
@@ -540,7 +557,7 @@ final class ArchiveModel {
         refreshChoices()
         let folders = (survey?.projects.values ?? [:].values).filter { $0.client == client }.map(\.folder)
         Task {
-            await Task.detached { ArchiveProject.retain(folders, months: months) }.value
+            (await Task.detached { ArchiveProject.retain(folders, months: months) }.value).forEach(notSaved)
             await refreshProjects()
         }
     }
@@ -742,7 +759,10 @@ final class ArchiveModel {
                     if machine == .office {
                         for file in run.files where sent.contains(file.path) { var file = file; file.state = .elsewhere; center.set(file, in: id) }
                     }
-                    if !sent.isEmpty { follow(id) }
+                    if !sent.isEmpty {
+                        center.update(id) { $0.onOffice = true }
+                        follow(id)
+                    }
                 } catch { problems.append(ShrinkRemote.reason(error)) }
             }
             await center.resume(id, ffmpeg: ffmpeg, ffprobe: ffprobe)
@@ -751,16 +771,36 @@ final class ArchiveModel {
         }
     }
 
-    private func follow(_ id: UUID) {
-        guard following.insert(id).inserted else { return }
-        Task { await ShrinkRemote.follow(id); following.remove(id) }
+    func follow(_ id: UUID) {
+        guard following[id] == nil else { return }
+        following[id] = Task {
+            await ShrinkRemote.follow(id, center: center)
+            if !Task.isCancelled { following[id] = nil }
+        }
     }
 
+    /// Both Macs: this one now, the always-on Mac once it says so.
     func pause() {
-        guard let id = center.active else { return }
-        center.pause()
-        if center.run(id)?.files.contains(where: { $0.state == .elsewhere }) == true {
-            Task { _ = try? await OfficeRenderClient.shared.ask("shrinkStop", ["id": id.uuidString], timeout: 20) }
+        guard let id = center.active ?? officeRun?.id else { return }
+        if center.active != nil { center.pause() }
+        if onOffice(id) { Task { await stopOffice(id) } }
+    }
+
+    private func onOffice(_ id: UUID) -> Bool {
+        guard let run = center.run(id) else { return false }
+        return following[id] != nil || run.onOffice == true || run.files.contains { $0.state == .elsewhere }
+    }
+
+    /// The always-on Mac told to stop a run: what it hasn't done is this Mac's again. One that can't be reached may still be
+    /// working (said so): not followed any more, so Resume can take the run over (claims stop double work).
+    func stopOffice(_ id: UUID, ask: (String, [String: Any]) async throws -> [String: Any] = { try await OfficeRenderClient.shared.ask($0, $1, timeout: 20) }) async {
+        do {
+            _ = try await ask("shrinkStop", ["id": id.uuidString])
+            center.reclaim(id)
+            center.update(id) { $0.onOffice = nil }
+        } catch {
+            problems.append(ShrinkRemote.reason(error))
+            following.removeValue(forKey: id)?.cancel()
         }
     }
 
@@ -770,8 +810,11 @@ final class ArchiveModel {
     func resume(_ run: ShrinkFolders.Run) {
         guard let ffmpeg = AppDelegate.shared?.manager.tool("ffmpeg"), let ffprobe = AppDelegate.shared?.manager.tool("ffprobe") else { return }
         Task {
-            if run.files.contains(where: { $0.state == .elsewhere }) { _ = await ShrinkRemote.poll(run.id, center: center) }
+            let there = onOffice(run.id) ? await ShrinkRemote.poll(run.id, center: center) : nil
             center.reclaim(run.id)
+            if there == false { center.update(run.id) { $0.onOffice = nil } }
+            // (Pause may have stopped following it while it couldn't be reached.)
+            if there == true { follow(run.id) }
             await center.resume(run.id, ffmpeg: ffmpeg, ffprobe: ffprobe)
             await refreshSpace()
         }
@@ -780,17 +823,19 @@ final class ArchiveModel {
     /// (The always-on Mac stopped first when it works on the run: it would archive again what's put back here.)
     func putBack(_ run: ShrinkFolders.Run) {
         Task {
-            if following.contains(run.id) || run.files.contains(where: { $0.state == .elsewhere }) {
+            if onOffice(run.id) {
                 do {
                     _ = try await OfficeRenderClient.shared.ask("shrinkStop", ["id": run.id.uuidString], timeout: 20)
                     var tries = 0
-                    while await ShrinkRemote.poll(run.id, center: center) {
+                    // (No answer isn't "done": it may still be moving originals.)
+                    while await ShrinkRemote.poll(run.id, center: center) != false {
                         tries += 1
                         guard tries < 30 else { problems = [String(localized: "The always-on Mac is still working on this run: try again in a minute")]; return }
                         try await Task.sleep(for: .seconds(2))
                     }
                 } catch { problems = [ShrinkRemote.reason(error)]; return }
                 center.reclaim(run.id)
+                center.update(run.id) { $0.onOffice = nil }
             }
             await center.putBack(run.id)
             forgetMeasures(run)

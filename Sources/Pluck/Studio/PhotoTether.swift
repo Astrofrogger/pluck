@@ -28,6 +28,10 @@ final class PhotoTether: NSObject {
     @ObservationIgnored private var browser: ICDeviceBrowser?
     @ObservationIgnored private var watcher: DispatchSourceFileSystemObject?
     @ObservationIgnored private var seen: Set<String> = []
+    /// What's on the camera's card already or came in from it (`cardKey`), for the camera connected now.
+    @ObservationIgnored private var onCard: Set<String> = []
+    /// The card's own list is complete: what's added after is a new shot.
+    @ObservationIgnored private var catalogued = false
     /// Files being waited on until they're written (each once, however many changes the folder reports).
     @ObservationIgnored private var pending: Set<String> = []
 
@@ -53,6 +57,16 @@ final class PhotoTether: NSObject {
         camera = nil; cameras = []; ready = false; canFire = false; watched = nil
         // A new session gets its own folder and album (a watched folder is never where a camera's photos go).
         folder = nil; album = nil
+        seen = []; onCard = []; catalogued = false
+    }
+
+    /// One photo on a card: a name alone comes back (another camera, a formatted card, past IMG_9999), and was then skipped.
+    nonisolated static func cardKey(_ name: String?, _ date: Date?, _ size: Int64) -> String {
+        "\(name ?? "")|\(date?.timeIntervalSinceReferenceDate ?? 0)|\(size)"
+    }
+
+    private static func cardKey(_ item: ICCameraItem) -> String {
+        cardKey(item.name, item.creationDate, Int64((item as? ICCameraFile)?.fileSize ?? 0))
     }
 
     /// The session's folder and album (made the first time a photo comes in).
@@ -85,6 +99,7 @@ final class PhotoTether: NSObject {
     func use(_ device: ICCameraDevice) {
         camera?.requestCloseSession()
         camera = device
+        onCard = []; catalogued = false
         ready = false
         canFire = false
         note = nil
@@ -173,15 +188,16 @@ extension PhotoTether: ICDeviceBrowserDelegate, ICCameraDeviceDelegate, ICCamera
                 note = String(localized: "This camera can’t be fired from a Mac. Use its maker’s remote app and watch the folder it saves to.")
             }
             // What's already on the card isn't brought in: only what's shot from now on.
-            for item in device.mediaFiles ?? [] { seen.insert(item.name ?? "") }
+            for item in device.mediaFiles ?? [] { onCard.insert(Self.cardKey(item)) }
+            catalogued = true
         }
     }
 
     nonisolated func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {
         Task { @MainActor in
-            guard ready, let folder = destination() else { return }
-            for case let file as ICCameraFile in items where !seen.contains(file.name ?? "") {
-                seen.insert(file.name ?? "")
+            let new = items.filter { onCard.insert(Self.cardKey($0)).inserted }
+            guard ready, catalogued, !new.isEmpty, let folder = destination() else { return }
+            for case let file as ICCameraFile in new {
                 camera.requestDownloadFile(file, options: [.downloadsDirectoryURL: folder], downloadDelegate: self,
                                            didDownloadSelector: #selector(didDownloadFile(_:error:options:contextInfo:)), contextInfo: nil)
             }

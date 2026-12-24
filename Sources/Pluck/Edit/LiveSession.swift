@@ -25,6 +25,8 @@ final class LiveSession {
     private(set) var bytes: Int64 = 0
     private(set) var startedAt: Date?
     var transcriptionProblem: String?
+    /// Why the recording ended before it was stopped (what came in until then is kept).
+    private(set) var recordingProblem: String?
 
     @ObservationIgnored private var tagger = SoundTagger()
     @ObservationIgnored private var recorder: Process?
@@ -32,6 +34,8 @@ final class LiveSession {
     @ObservationIgnored private var language: Locale?
     @ObservationIgnored private var isLive = false
     @ObservationIgnored private var stopping = false
+    /// Keeps the Mac awake while it records.
+    @ObservationIgnored private var activity: NSObjectProtocol?
     @ObservationIgnored weak var manager: DownloadManager?
 
     var isRunning: Bool { state == .recording || state == .analysing }
@@ -58,8 +62,10 @@ final class LiveSession {
         // ffmpeg follows an HLS live playlist until the stream really ends (yt-dlp's own
         // downloader stops at the end of the playlist as it is now, when a site doesn't say it's live).
         var args = ["--no-part", "--no-playlist", "--hls-use-mpegts", "--downloader", "m3u8:ffmpeg",
-                    "-f", "b/best", "-o", output.path, "--newline"]
-        if fromStart { args.append("--live-from-start") }
+                    "-o", output.path, "--newline"]
+        // From its start YouTube gives the picture and the sound apart: joined into an .mp4 when the recording ends
+        // (H.264 and AAC when there is, which everything plays; see `joined`).
+        args += fromStart ? ["--live-from-start", "-f", "b/bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba", "--merge-output-format", "mp4"] : ["-f", "b/best"]
         args += manager.cookieArguments()
         args += ["--", link]
         start(ytdlp, args, writing: output)
@@ -95,6 +101,8 @@ final class LiveSession {
             return
         }
         recorder = process
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Live recording")
+        AppDelegate.runningWork["live"] = String(localized: "A live recording is running. It’s stopped and kept as it is now.")
         startedAt = .now
         state = .recording
         startLoop()
@@ -123,25 +131,64 @@ final class LiveSession {
         else if !isLive { loop?.cancel() }
     }
 
+    /// Before Pluck quits: the recording closed, and the markers so far saved beside it.
+    func finishNow() async {
+        guard recorder != nil else { return }
+        stop()
+        for _ in 0..<300 where recorder != nil { try? await Task.sleep(for: .milliseconds(100)) }
+        loop?.cancel()
+        saveSidecar()
+    }
+
     private func reset(language: Locale?) {
         tagger = SoundTagger()
         events = []; words = []; highlights = []
         analysed = 0; transcribed = 0; bytes = 0
         transcriptionProblem = nil
+        recordingProblem = nil
         stopping = false
         self.language = language
     }
 
     private func recorderEnded(status: Int32, log: String) {
         recorder = nil
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
+        AppDelegate.runningWork["live"] = nil
+        if let file { self.file = Self.joined(file) }
+        let line = log.split(separator: "\n").last { $0.contains("ERROR") }.map(String.init)
         // Stopped by us, or the stream ended: either way analyse what's left.
         if !stopping, status != 0, (file.map { !FileManager.default.fileExists(atPath: $0.path) } ?? true) {
-            let line = log.split(separator: "\n").last { $0.contains("ERROR") }.map(String.init) ?? log.suffix(300).description
-            state = .failed(line.isEmpty ? String(localized: "The stream couldn’t be recorded.") : line)
+            let line = line ?? log.suffix(300).description
+            let problem = line.isEmpty ? String(localized: "The stream couldn’t be recorded.") : line
+            state = .failed(problem)
+            manager?.notify(title: String(localized: "Live recording stopped"), body: problem)
             loop?.cancel()
             return
         }
+        if !stopping {
+            if status != 0 { recordingProblem = line ?? String(localized: "The stream broke off. What came in is kept.") }
+            manager?.notify(title: status == 0 ? String(localized: "Live recording ended") : String(localized: "Live recording stopped"),
+                            body: recordingProblem ?? title, files: file.map { [$0] } ?? [])
+        }
         state = .analysing
+    }
+
+    /// The recording's file: as asked, or (picture and sound joined at the end) the .mp4 yt-dlp made of it, "Name.ts.mp4", as "Name.mp4".
+    static func joined(_ file: URL) -> URL {
+        let made = file.appendingPathExtension("mp4")
+        guard !FileManager.default.fileExists(atPath: file.path), FileManager.default.fileExists(atPath: made.path) else { return file }
+        let named = Converting.outputURL(folder: file.deletingLastPathComponent().path, name: file.deletingPathExtension().lastPathComponent, fileExtension: "mp4")
+        return (try? FileManager.default.moveItem(at: made, to: named)) == nil ? made : named
+    }
+
+    /// How much has come in: the file, or the parts beside it that are joined into it at the end ("Name.ts.f137.mp4").
+    private static func size(of file: URL) -> Int64 {
+        func bytes(_ url: URL) -> Int64? { (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value }
+        if let whole = bytes(file) { return whole }
+        let folder = file.deletingLastPathComponent()
+        return ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix(file.lastPathComponent + ".") }
+            .compactMap { bytes(folder.appendingPathComponent($0)) }.reduce(0, +)
     }
 
     // MARK: - Analysing as it comes in
@@ -153,7 +200,9 @@ final class LiveSession {
             var grew = Date.now
             while !Task.isCancelled {
                 let recording = recorder?.isRunning ?? false
-                let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? 0
+                // (It can have another name once the recording has ended.)
+                let file = self.file ?? file
+                let size = Self.size(of: file)
                 if size != bytes { grew = .now }
                 bytes = size
                 // Recording, but nothing new has come in for a while: say so (it carries on if the stream comes back).
@@ -162,7 +211,7 @@ final class LiveSession {
                 else if transcriptionProblem == String(localized: "Nothing new from the stream for a minute.") { transcriptionProblem = nil }
                 var progressed = false
                 // Sound: a whole piece while recording; whatever is left once it has stopped.
-                if bytes > 0, let samples = try? await AudioFeatures.samples(of: file, ffmpeg: ffmpeg, from: tagger.analysed, duration: Self.piece) {
+                if bytes > 0, FileManager.default.fileExists(atPath: file.path), let samples = try? await AudioFeatures.samples(of: file, ffmpeg: ffmpeg, from: tagger.analysed, duration: Self.piece) {
                     let seconds = Double(samples.count) / AudioFeatures.sampleRate
                     if seconds >= Self.piece * 0.97 || (!recording && seconds > 0.5) {
                         tagger.add(AudioFeatures(samples: samples))
@@ -187,6 +236,8 @@ final class LiveSession {
                 if !progressed { try? await Task.sleep(for: recording ? .seconds(3) : .milliseconds(200)) }
                 if stopping, !isLive { break }
             }
+            // Footage stopped halfway isn't kept as if it were whole.
+            if stopping, !isLive { state = .finished; return }
             tagger.finish()
             events = tagger.events
             highlights = tagger.highlights()
@@ -243,6 +294,7 @@ final class LiveSession {
         defer { try? FileManager.default.removeItem(at: audio) }
         _ = await ToolOutput.run(ffmpeg, ["-nostdin", "-y", "-v", "error", "-ss", String(start), "-t", String(fullLength), "-i", file.path,
                                           "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", audio.path])
+        guard !Task.isCancelled else { return }     // (its sound is cut off)
         do {
             let piece = try await OnDeviceSpeech.transcribe(audio, locale: language, duration: fullLength) { _, _ in }
             // Words in the overlap come from this piece (the last one heard them without what follows),
@@ -321,6 +373,8 @@ final class LiveSession {
         var events: [SoundTagger.Event]
         var highlights: [SoundTagger.Highlight]
         var words: [Transcript.Word]
+        /// Whether speech was looked for (nil: saved before this was kept).
+        var transcribed: Bool?
     }
 
     /// Where footage's results are kept: in Pluck's data, not next to it (footage is often on a
@@ -334,21 +388,24 @@ final class LiveSession {
         return folder.appendingPathComponent(file.deletingPathExtension().lastPathComponent + "-" + String(hash, radix: 16) + ".json")
     }
 
-    /// The results saved for a clip by an earlier derush, if there are any.
+    /// The results saved for a clip by an earlier derush, if there are any and the clip hasn't changed since.
     static func saved(forFootage file: URL) -> Sidecar? {
-        guard let data = try? Data(contentsOf: sidecarURL(forFootage: file)) else { return nil }
+        let sidecar = sidecarURL(forFootage: file)
+        func changed(_ url: URL) -> Date? { try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+        guard let data = try? Data(contentsOf: sidecar), (changed(sidecar) ?? .now) >= (changed(file) ?? .distantPast) else { return nil }
         return try? JSONDecoder().decode(Sidecar.self, from: data)
     }
 
     /// Markers, highlights and transcript, as JSON (for later and for other tools): next to a
     /// live recording (Pluck's own file), in Pluck's data for footage.
     private func saveSidecar() {
-        guard let file else { return }
+        // (Nothing recorded: nothing to go beside.)
+        guard let file, !isLive || FileManager.default.fileExists(atPath: file.path) else { return }
         let sidecar = isLive ? file.deletingPathExtension().appendingPathExtension("pluck-markers.json") : Self.sidecarURL(forFootage: file)
         try? FileManager.default.createDirectory(at: sidecar.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? encoder.encode(Sidecar(events: events, highlights: highlights, words: words)).write(to: sidecar, options: .atomic)
+        try? encoder.encode(Sidecar(events: events, highlights: highlights, words: words, transcribed: language != nil)).write(to: sidecar, options: .atomic)
     }
 
     /// The recording as a Resolve timeline with every marker, and a second timeline of the highlights.
@@ -406,7 +463,7 @@ enum MarkedTimeline {
             // (50 fps footage on a 25 fps timeline) leaves one-frame gaps and overlaps.
             let frames = Int(((cut.end - cut.start) * rate).rounded())
             let sourceIn = Int((cut.start * clipRate).rounded())
-            let sourceOut = sourceIn + Int((Double(frames) * clipRate / rate).rounded())
+            let sourceOut = sourceIn + sourceLength(frames, rate: rate, clipRate: clipRate)
             guard frames > 0, sourceOut > sourceIn else { continue }
             for mediaType in [1, 2] {
                 var item: [String: Any] = ["path": cut.file.path, "track": 1, "recordIn": record, "sourceIn": sourceIn,
@@ -427,6 +484,9 @@ enum MarkedTimeline {
         return name
     }
 
+    /// The clip's frames that fill `frames` of the timeline exactly.
+    static func sourceLength(_ frames: Int, rate: Double, clipRate: Double) -> Int { Int((Double(frames) * clipRate / rate).rounded()) }
+
     /// Builds the timelines; returns the name the main one has in Resolve.
     @discardableResult
     static func build(name: String, bin: String, clips: [Clip]) async throws -> String {
@@ -442,10 +502,10 @@ enum MarkedTimeline {
         var items: [[String: Any]] = [], markers: [[String: Any]] = []
         var record = 0
         for clip in clips {
-            let clipRate = rates[clip.file] ?? 25
-            let frames = Int((clip.length * clipRate).rounded())
+            // (Whole timeline frames first, the source length from those: see buildCuts.)
+            let frames = Int((clip.length * rate).rounded()), sourceOut = sourceLength(frames, rate: rate, clipRate: rates[clip.file] ?? 25)
             for mediaType in [1, 2] {
-                items.append(["path": clip.file.path, "track": 1, "recordIn": record, "sourceIn": 0, "sourceOut": frames, "mediaType": mediaType])
+                items.append(["path": clip.file.path, "track": 1, "recordIn": record, "sourceIn": 0, "sourceOut": sourceOut, "mediaType": mediaType])
             }
             func at(_ time: Double) -> Int { record + Int((time * rate).rounded()) }
             markers += clip.events.map { event in
@@ -457,7 +517,7 @@ enum MarkedTimeline {
                                               "duration": Int((($0.end - $0.start) * rate).rounded()), "note": $0.reason] }
             markers += clip.lines.map { ["frame": at($0.time), "color": "Sky", "name": String($0.text.prefix(40)), "note": $0.text] }
             markers += clip.shots.map { ["frame": at($0.time), "color": "Cream", "name": String($0.text.prefix(40)), "note": $0.text] }
-            record += Int((clip.length * rate).rounded())
+            record += frames
         }
         _ = try await ResolveBridge.run(["action": "buildTimeline", "name": name, "videoTracks": 1, "items": items, "markers": markers])
 
@@ -469,13 +529,14 @@ enum MarkedTimeline {
         record = 0
         for (file, highlight) in highlights {
             let clipRate = rates[file] ?? 25
-            let sourceIn = Int((highlight.start * clipRate).rounded()), sourceOut = Int((highlight.end * clipRate).rounded())
+            let frames = Int(((highlight.end - highlight.start) * selectsRate).rounded())
+            let sourceIn = Int((highlight.start * clipRate).rounded()), sourceOut = sourceIn + sourceLength(frames, rate: selectsRate, clipRate: clipRate)
             for mediaType in [1, 2] {
                 pieces.append(["path": file.path, "track": 1, "recordIn": record, "sourceIn": sourceIn, "sourceOut": sourceOut, "mediaType": mediaType])
             }
             notes.append(["frame": record, "color": "Red", "name": highlight.reason,
                           "note": file.lastPathComponent + " " + Duration.seconds(highlight.start).formatted(.time(pattern: .hourMinuteSecond))])
-            record += Int(((highlight.end - highlight.start) * selectsRate).rounded())
+            record += frames
         }
         _ = try await ResolveBridge.run(["action": "buildTimeline", "name": selectsName, "videoTracks": 1, "items": pieces, "markers": notes])
         return name

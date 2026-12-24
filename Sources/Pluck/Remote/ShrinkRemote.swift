@@ -60,7 +60,8 @@ enum ShrinkRemote {
     /// Where a place is on this Mac (nil: its share isn't mounted here, or it isn't there).
     nonisolated static func local(_ place: String) -> String? {
         let parts = place.split(separator: "\n", maxSplits: 1).map(String.init)
-        guard parts.count == 2 else { return nil }
+        // (`..` would lead out of the share it names.)
+        guard parts.count == 2, !parts[1].split(separator: "/").contains("..") else { return nil }
         return OfficeGroup.localURL(OfficeGroup.Place(remount: parts[0], path: parts[1], changed: .now))?.path
     }
 
@@ -90,11 +91,34 @@ enum ShrinkRemote {
     nonisolated static func mayShrink(admin: Bool, fullTrust: Bool, editorHere: Bool) -> Bool { admin || fullTrust || editorHere }
 
     static func may(_ device: OfficeRenderServer.Device, at path: String) -> Bool {
-        let url = URL(fileURLWithPath: path)
-        let editor = OfficeArchive.shared.folders.first { path.hasPrefix($0.path + "/") }.map { root in
-            OfficeActions.allowed(\.render, device, share: (root, OfficeProxies.id(root)), file: url)
+        // (The real path: a link in a share may lead out of it. One that isn't there yet: where its nearest folder really is.)
+        var there = path, rest: [String] = []
+        while RemoteEditHost.realPath(there) == nil, there != "/", !there.isEmpty {
+            rest.insert((there as NSString).lastPathComponent, at: 0)
+            there = (there as NSString).deletingLastPathComponent
+        }
+        guard !rest.contains(".."), let found = RemoteEditHost.realPath(there) else { return false }
+        let real = rest.isEmpty ? found : ([found] + rest).joined(separator: "/")
+        let editor = OfficeArchive.shared.folders.first { root in
+            let base = RemoteEditHost.realPath(root.path) ?? root.path
+            return real == base || real.hasPrefix(base + "/")
+        }.map { root in
+            OfficeActions.allowed(\.render, device, share: (root, OfficeProxies.id(root)), file: URL(fileURLWithPath: real))
         } ?? false
         return mayShrink(admin: OfficeAccess.shared.isAdmin(device), fullTrust: device.allowed.fullTrust, editorHere: editor)
+    }
+
+    /// A file from a paired Mac as this Mac takes it (nil: refused). Every path in it must be the Mac's to shrink, and what only
+    /// the Mac that does the work fills in is cleared: a run deletes `temp` and moves `parts`.
+    static func checked(_ file: ShrinkFolders.File, _ device: OfficeRenderServer.Device) -> ShrinkFolders.File? {
+        func holds(_ folder: String) -> Bool { file.path.hasPrefix(folder.hasSuffix("/") ? folder : folder + "/") }
+        guard ([file.path] + file.parts + (file.sidecars ?? [])).allSatisfy({ may(device, at: $0) }), holds(file.folder) else { return nil }
+        var file = file
+        // (A half-made master from an earlier go is still cleared away: only ever one under its hidden name.)
+        if let temp = file.temp, !((temp as NSString).lastPathComponent.hasPrefix(".shrinking-") && may(device, at: temp)) { file.temp = nil }
+        (file.master, file.masterSize, file.masterHash, file.moved, file.copied) = (nil, nil, nil, nil, nil)
+        if !file.project.isEmpty, !holds(file.project) { file.project = "" }
+        return file
     }
 
     static func state(_ arguments: [String: Any], _ device: OfficeRenderServer.Device, center given: ShrinkCenter? = nil, run go: Bool = true) -> [String: Any] {
@@ -131,14 +155,20 @@ enum ShrinkRemote {
         var here: [ShrinkFolders.File] = [], missing: [String] = [], refused = 0
         for file in files {
             guard let mine = translated(file, local) else { missing.append(file.path); continue }
-            if may(device, at: mine.path) { here.append(mine) } else { refused += 1; missing.append(file.path) }
+            if let mine = checked(mine, device) { here.append(mine) } else { refused += 1; missing.append(file.path) }
         }
         if here.isEmpty, refused > 0 {
             throw OfficeLink.Failure.office(String(localized: "Shrinking folders on the always-on Mac needs Admin or Full Trust there."))
         }
         let destination = (arguments["destination"] as? String).map { local($0) }
         if case .some(nil) = destination { throw OfficeLink.Failure.office(String(localized: "The always-on Mac can’t reach the destination folder.")) }
-        let roots = (arguments["roots"] as? [String] ?? []).compactMap(local)
+        if case .some(let folder?) = destination, !may(device, at: folder) {
+            throw OfficeLink.Failure.office(String(localized: "This Mac isn’t an Editor in the destination folder on the always-on Mac."))
+        }
+        // (A chosen folder may lie above the shares: kept when it holds one of the files.)
+        let roots = (arguments["roots"] as? [String] ?? []).compactMap(local).filter { root in
+            here.contains { $0.path.hasPrefix(root + "/") } || may(device, at: root)
+        }
         if !here.isEmpty {
             center.stoppedRemotely.remove(id)
             center.add(here, settings: settings, destination: destination?.map { URL(fileURLWithPath: $0) }, roots: roots, id: id,
@@ -146,7 +176,7 @@ enum ShrinkRemote {
             // Where the asking Mac wants each project's second copies (a target this Mac can't reach: that Mac makes them).
             let copies = (arguments["copies"] as? [String: String] ?? [:]).reduce(into: [String: String]()) { found, pair in
                 // (One this Mac can't reach is kept as such: its originals aren't safe until that Mac made the copy.)
-                if let project = local(pair.key) { found[project] = local(pair.value) ?? ShrinkFolders.otherMacsDisk + "/" + (pair.value as NSString).lastPathComponent }
+                if let project = local(pair.key) { found[project] = local(pair.value).flatMap { may(device, at: $0) ? $0 : nil } ?? ShrinkFolders.otherMacsDisk + "/" + (pair.value as NSString).lastPathComponent }
             }
             if !copies.isEmpty { center.update(id) { $0.copyTargets = copies } }
             if run, let ffmpeg = AppDelegate.shared?.manager.tool("ffmpeg"), let ffprobe = AppDelegate.shared?.manager.tool("ffprobe") {
@@ -201,14 +231,19 @@ enum ShrinkRemote {
         return Set(placed.filter { !missing.contains($0.1.path) }.map(\.0))
     }
 
-    /// The always-on Mac's results for a run, into this Mac's copy of it. Gives whether it's still working.
-    static func poll(_ id: UUID, center given: ShrinkCenter? = nil) async -> Bool {
-        let center = given ?? .shared
-        guard let answer = try? await OfficeRenderClient.shared.ask("shrinkState", ["id": id.uuidString], timeout: 20),
-              let sent = answer["files"], let files = ShrinkFolders.decodeFiles(sent)
-        else { return false }
+    /// The always-on Mac's results for a run, into this Mac's copy of it. Gives whether it's still working (nil: it can't be known, no answer).
+    static func poll(_ id: UUID, center given: ShrinkCenter? = nil) async -> Bool? {
+        took(try? await OfficeRenderClient.shared.ask("shrinkState", ["id": id.uuidString], timeout: 20), id, center: given ?? .shared)
+    }
+
+    static func took(_ answer: [String: Any]?, _ id: UUID, center: ShrinkCenter) -> Bool? {
+        guard let answer else { return nil }
+        // (It doesn't know the run.)
+        guard let sent = answer["files"] else { return false }
+        guard let files = ShrinkFolders.decodeFiles(sent) else { return nil }
         merge(files.compactMap(translatedLoose), into: id, center: center)
-        return answer["working"] as? Bool == true
+        // (`resumed`: it carries the run on from this very look.)
+        return answer["working"] as? Bool == true || answer["resumed"] as? Bool == true
     }
 
     /// A file from the always-on Mac, every path mapped as text against its share's place here (a path that
@@ -274,10 +309,13 @@ enum ShrinkRemote {
             // (A hold runs out there after a minute: renewed each look while editing goes on.)
             if editing != held || editing, (try? await OfficeRenderClient.shared.ask("shrinkHold", ["hold": editing], timeout: 20)) != nil { held = editing }
             let working = await poll(id, center: center)
-            if !working, center.run(id)?.files.contains(where: { $0.state == .elsewhere }) != true { break }
+            if working == false, center.run(id)?.files.contains(where: { $0.state == .elsewhere }) != true { break }
             try? await Task.sleep(for: .seconds(15))
         }
         if held == true { _ = try? await OfficeRenderClient.shared.ask("shrinkHold", ["hold": false], timeout: 20) }
+        // (Given up on, not done: see ArchiveModel.pause.)
+        guard !Task.isCancelled else { return }
+        center.update(id) { $0.onOffice = nil }
         // (Its proxies wait until the office Mac is done with the project too.)
         await center.wrapUp(id)
     }

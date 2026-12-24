@@ -32,6 +32,7 @@ struct RemoteLibraryView: View {
             } else if let library {
                 VStack(spacing: 0) {
                     if library.canDownload == true { sendBar }
+                    if let problem { ProblemLabel(text: problem).padding(.horizontal, Design.Spacing.window).padding(.top, 12) }
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 16)], spacing: 18) {
                             ForEach(shown) { item in card(item) }
@@ -166,9 +167,9 @@ struct RemoteLibraryView: View {
         guard let base, let valid = Links.validated(link) else { return }
         Task {
             do {
-                try await libraries.send(link: valid, to: base)
+                let waits = try await libraries.send(link: valid, to: base)
                 link = ""
-                sent = String(localized: "Downloading on \(peer.name)")
+                sent = waits ? String(localized: "Choose the videos on \(peer.name)") : String(localized: "Downloading on \(peer.name)")
             } catch {
                 sent = error.localizedDescription
             }
@@ -178,6 +179,7 @@ struct RemoteLibraryView: View {
     private func copy(_ item: NetworkLibraries.Item) {
         guard let base else { return }
         copying.insert(item.id)
+        problem = nil
         Task {
             defer { copying.remove(item.id) }
             do {

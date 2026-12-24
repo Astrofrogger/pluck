@@ -59,7 +59,7 @@ final class TranscriptSearch {
         let built = await Task.detached(priority: .userInitiated) { () -> ([Transcript], [Passage]) in
             // Also transcripts of files that aren't there right now (a drive that's unplugged):
             // they're found, and marked.
-            let all = TranscriptStore.all()
+            let all = TranscriptStore.current()
             var passages: [Passage] = []
             for (index, transcript) in all.enumerated() {
                 let language = NLLanguage(Locale(identifier: transcript.language).language.languageCode?.identifier ?? "en")
@@ -134,7 +134,7 @@ final class TranscriptSearch {
             .sorted { $0.1 > $1.1 }
         var order = ranked.prefix(30).map(\.0)
 
-        if #available(macOS 26, *), LocalAI.canSummarize, !order.isEmpty {
+        if #available(macOS 26, *), LocalAI.canSummarize, !quick, !order.isEmpty {
             let candidates = Array(order.prefix(10))
             if let picks = try? await Self.choose(question, among: candidates.map { passages[$0].text }) {
                 let chosen = picks.compactMap { $0 >= 1 && $0 <= candidates.count ? candidates[$0 - 1] : nil }

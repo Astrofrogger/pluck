@@ -353,7 +353,7 @@ final class VoiceOverRecorder {
         // Not past the timeline's end: there's nothing to play.
         if model.time < model.duration - 0.05 {
             let host = CMClockMakeHostTimeFromSystemUnits(AVAudioTime.hostTime(forSeconds: begin))
-            model.player.setRate(1, time: CMTime(seconds: start, preferredTimescale: 600), atHostTime: host)
+            model.player.setRate(1, time: ProjectModel.cmTime(start), atHostTime: host)
         }
     }
 

@@ -531,6 +531,7 @@ struct ContentView: View {
         guard link != chaptersLink else { return }
         chaptersLink = link
         chapters = []
+        chaptersLoading = false
         guard !link.isEmpty else { return }
         if clipStart.isEmpty, let start = ClipRange.startTime(in: link) { clipStart = Format.duration(start) }
         guard clipping else { chaptersLink = ""; return }

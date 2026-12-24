@@ -157,7 +157,9 @@ extension PhotoSelfTest {
         _ = copyAll([ar], to: mixed, byDate: false)
         let aSide = try? Data(contentsOf: mixed.appendingPathComponent("IMG_0001.xmp"))
         check("import JPEG-only photo beside another camera's RAW is -2", bPath.hasSuffix("/IMG_0001-2.JPG")
-              && files(mixed) == ["IMG_0001-2.JPG", "IMG_0001-2.xmp", "IMG_0001.CR3", "IMG_0001.xmp"] && aSide == Data("<a/>".utf8)
+              // (B's sidecar isn't one that can be read: its copy is kept aside, a new one has the date.)
+              && files(mixed).filter { !$0.contains("unreadable") } == ["IMG_0001-2.JPG", "IMG_0001-2.xmp", "IMG_0001.CR3", "IMG_0001.xmp"] && aSide == Data("<a/>".utf8)
+              && files(mixed).count == 5
               && PhotoImporter.captureDate(URL(fileURLWithPath: bPath)) == at("2026-06-14 15:01:00"),
               "B as -2 with its own sidecar and date, A's sidecar unchanged; got \(bPath) \(files(mixed)) B \(PhotoImporter.captureDate(URL(fileURLWithPath: bPath)))")
         // A leftover sidecar alone (no photo) isn't taken as this photo's either.
@@ -209,6 +211,29 @@ extension PhotoSelfTest {
         try? fm.removeItem(at: hybrid.appendingPathComponent("PRIVATE"))
         check("import a photo-only card has nothing left", PhotoImporter.leftOnCards([hybrid], items: hybridItems).isEmpty,
               "nothing; got \(PhotoImporter.leftOnCards([hybrid], items: hybridItems))")
+
+        // A copy that stops: told what's left, and only that is copied the second time. A disk that's full, a card taken out: no use going on.
+        let six = PhotoImporter.plan(PhotoImporter.items(a + b), offsets: [:]), half = dir("out-half")
+        var came: [String] = []
+        func bring(_ list: [PhotoImporter.Planned], stop: @escaping () -> Bool) async -> [PhotoImporter.Planned] {
+            await PhotoImporter.copyAll(list, to: half, backup: nil, byDate: false, rename: false, stop: stop) { photo, result in
+                if case .success = result { came.append(photo.item.primary.lastPathComponent) }
+            }
+        }
+        let rest = await bring(six) { came.count == 2 }
+        let stoppedAt = came.count
+        let none = await bring(rest) { false }
+        check("import: stopped, then only the rest", stoppedAt == 2 && rest.count == 4 && none.isEmpty && came.count == 6 && Set(came).count == 6 && files(half).count == 6,
+              "\(stoppedAt) in, \(rest.count) left, then \(none.count); \(files(half))")
+        let pulled = dir("pulled")
+        let cardShots = (0..<4).map { jpeg(pulled, "P\($0).JPG", taken: "2026-06-14 12:0\($0):00", model: "A1", serial: "111", shade: 80 + $0) }
+        let planned = PhotoImporter.plan(PhotoImporter.items(cardShots), offsets: [:])
+        try? fm.removeItem(at: pulled)
+        var tried = 0
+        let lost = await PhotoImporter.copyAll(planned, to: dir("out-pulled"), backup: nil, byDate: false, rename: false, stop: { false }) { _, _ in tried += 1 }
+        check("import: a card taken out ends it at once, all of it left to copy", tried == 1 && lost.count == 4, "\(tried) tried, \(lost.count) left")
+        let full = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError, userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))])
+        check("import: a full disk is known", PhotoImporter.isFull(full) && !PhotoImporter.isFull(NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))))
 
         // Set the Real Time: the picked minute with the camera's seconds (no minute's jump forward).
         var utc = Calendar(identifier: .gregorian)

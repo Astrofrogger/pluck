@@ -34,6 +34,14 @@ enum EditSelfTest {
             NSApp.terminate(nil)
             return
         }
+        // -PluckScreenshotOnly frames: only frame accuracy and see-through overlays (the viewer against real exports).
+        if defaults.string(forKey: "PluckScreenshotOnly") == "frames" {
+            await frames(manager)
+            lines.append("done")
+            write()
+            NSApp.terminate(nil)
+            return
+        }
         // -PluckScreenshotOnly offload: only Offload (projects, safety, several cards, camera folders, clips, backup, phone).
         if defaults.string(forKey: "PluckScreenshotOnly") == "offload" {
             await offloadProjects()
@@ -78,6 +86,8 @@ enum EditSelfTest {
         await projectManager()
         await reviewFixes()
         await keyframes(manager)
+        await auditFixes(manager)
+        await frames(manager)
         // The throwaway projects aren't kept.
         for made in ProjectStore.all() where made.name == "Self Test" { try? FileManager.default.removeItem(at: ProjectStore.url(for: made.id)) }
         lines.append("done")

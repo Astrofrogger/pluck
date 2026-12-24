@@ -6,7 +6,10 @@ import SwiftUI
 /// own colour and light from around it). Places are shares of the photo as decoded (uncropped, unstraightened), from the
 /// top left, so a preview, a thumbnail and the export put it in the same place.
 struct PhotoSpot: Codable, Hashable, Identifiable {
-    enum Kind: String, Codable { case heal, clone, remove, redEye, petEye }
+    enum Kind: String, Codable { case heal, clone, remove, redEye, petEye
+        /// Copied from another place: only these turn into each other.
+        var copies: Bool { self == .heal || self == .clone }
+    }
     var id = UUID()
     var kind = Kind.heal
     var centre: CGPoint
@@ -257,8 +260,8 @@ struct PhotoHealPanel: View {
                 get: { kind },
                 set: { kind in
                     editing.healKind = kind
-                    // (A Remove spot stays one: it has no source to copy from, and Heal and Clone no painted area.)
-                    if let selected, (selected.kind == .remove) != (kind == .remove) { editing.selectedSpot = nil } else { update { $0.kind = kind } }
+                    // (A Remove spot stays one: it has no source to copy from, and Heal and Clone no painted area. An eye's fix too.)
+                    if let selected, selected.kind != kind, !(selected.kind.copies && kind.copies) { editing.selectedSpot = nil } else { update { $0.kind = kind } }
                 }))
                 .padding(.horizontal, 8)
             if kind == .remove { removeModel }

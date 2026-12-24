@@ -47,7 +47,9 @@ struct MusicFitView: View {
                 }
                 if let envelope { waveforms(envelope) }
                 if let status, let song {
-                    row(tile: AnyView(PlumSpinner()), title: Text(song.lastPathComponent), detail: Text(status)) { EmptyView() }
+                    row(tile: AnyView(PlumSpinner()), title: Text(song.lastPathComponent), detail: Text(status)) {
+                        if let task { Button("Stop") { task.cancel() }.buttonStyle(StudioFlatButtonStyle()) }
+                    }
                 }
                 if let problem {
                     row(tile: AnyView(StudioTile(symbol: "exclamationmark.triangle", colour: Design.Studio.bad)),
@@ -360,8 +362,11 @@ struct MusicFitView: View {
         problem = nil
         player?.stop(); playing = false
         let request = MusicFit.Request(target: target, start: start, end: end, keep: keep)
+        status = String(localized: "Fitting the song…")
         task = Task {
-            let found = await Task.detached { MusicFit.plans(for: analysed, request) }.value
+            let found = (try? await AIStudio.offMain { MusicFit.plans(for: analysed, request) }) ?? []
+            status = nil
+            if Task.isCancelled { task = nil; return }
             if found.isEmpty {
                 problem = MusicFit.problem(song: analysed).localizedDescription
                 task = nil
@@ -381,7 +386,7 @@ struct MusicFitView: View {
         let index = (index + plans.count) % plans.count
         task = Task {
             await write(plans[index], ffmpeg: ffmpeg)
-            choice = index
+            if !Task.isCancelled { choice = index }
             task = nil
         }
     }
@@ -405,6 +410,7 @@ struct MusicFitView: View {
         do {
             try await MusicFit.render(plan, song: analysed, input: song, output: file, ffmpeg: ffmpeg)
             output = file
+        } catch is CancellationError {
         } catch {
             problem = error.localizedDescription
         }

@@ -212,6 +212,20 @@ final class DownloadItem: Identifiable {
     var fromOtherDevice = false
     /// Failed because the site wants a login (the row offers choosing a cookie browser).
     var needsLogin = false
+    /// Failed because of the connection, not the video: tried again by itself.
+    @ObservationIgnored var networkProblem = false
+
+    /// Its file name is this download's own: the first progress came in, so nothing else had it. Until then yt-dlp is
+    /// told to stop when a file with that name is there (another video with the same title).
+    @ObservationIgnored var ownsName = false
+    /// 0: the plain name. 1: with the video's id, because the plain one was taken; 2 and up: and a number.
+    @ObservationIgnored var nameNumber = 0
+    /// The file in the way when yt-dlp stopped for that.
+    @ObservationIgnored var takenName: String?
+    /// The file was there before (the same video, downloaded earlier): never removed after a chapter split.
+    @ObservationIgnored var usesEarlierFile = false
+    /// Download Again: a new file even when the same video's is there.
+    @ObservationIgnored var wantsNewFile = false
 
     var state: State = .queued
     var progress: Double = 0
@@ -257,6 +271,9 @@ final class DownloadItem: Identifiable {
     var retryAt: Date?
 
     @ObservationIgnored var process: Process?
+    /// Goes up with every start: what an earlier run's process still says or does then no longer counts.
+    @ObservationIgnored var run = 0
+    @ObservationIgnored var launched = Date.distantPast
     /// The files yt-dlp is writing for this item (from its progress), so a cancelled download's
     /// leftovers (".part", ".ytdl", fragments) can be cleared.
     @ObservationIgnored var downloadTargets: Set<String> = []
@@ -265,8 +282,13 @@ final class DownloadItem: Identifiable {
         self.url = url
         self.options = options
         self.folder = folder
+        self.title = Self.placeholderTitle(url)
+    }
+
+    /// What an item is called until its title is known: the site.
+    nonisolated static func placeholderTitle(_ url: String) -> String {
         let host = URL(string: url)?.host(percentEncoded: false) ?? url
-        self.title = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 
     convenience init(spotify track: SpotifyTrack, options: DownloadOptions, folder: String) {
@@ -326,6 +348,7 @@ final class DownloadItem: Identifiable {
         fileSize = nil
         errorMessage = nil
         needsLogin = false
+        networkProblem = false
         chapterCount = nil
         hasArtwork = false
         addedToMusic = false

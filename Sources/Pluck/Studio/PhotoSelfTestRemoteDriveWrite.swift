@@ -216,6 +216,58 @@ extension PhotoSelfTest {
     // the first one in .pluck-versions; the render there whole once Resolve finishes; no CacheClip, .gallery or *.lck at
     // the office; "0 waiting to upload" afterwards. Then edit Test.drp at the office and export again: "Test (<Mac>).drp".
 
+    /// The writes over the wire, with no drive mounted: what goes wrong on the way, asked again, and folders with access rights.
+    static func driveWritesUnmounted(root: URL, id: String) async {
+        let after = RemoteDriveOverlay(office: "test-\(UUID().uuidString)", share: id)
+        after.hostWrites = true
+        defer { try? FileManager.default.removeItem(at: after.folder) }
+        // A part at the office that isn't this file's: sent again from the start in the same pass.
+        _ = try? after.create("Day 1/part.txt", folder: false)
+        _ = try? await after.write("Day 1/part.txt", offset: 0, data: Data("whole file".utf8))
+        after.commit("Day 1/part.txt")
+        if let item = after.snapshot.items["Day 1/part.txt"] {
+            let part = RemoteSendInto.partial(root.appendingPathComponent("Day 1"), name: "part.txt", size: item.size, modified: item.modified.timeIntervalSince1970.rounded())
+            FileManager.default.createFile(atPath: part.path, contents: Data("XXXX".utf8))
+        }
+        let resent = await RemoteDriveWrites.pass(after)
+        check("drive write: a wrong part at the office is sent again", resent
+              && (try? String(contentsOf: root.appendingPathComponent("Day 1/part.txt"), encoding: .utf8)) == "whole file", "\(String(describing: after.snapshot.items["Day 1/part.txt"]))")
+
+        // A copy here that can't be read: said, and the next file still goes.
+        for name in ["Day 1/lost.txt", "Day 1/next.txt"] {
+            _ = try? after.create(name, folder: false)
+            _ = try? await after.write(name, offset: 0, data: Data("text".utf8))
+            after.commit(name)
+        }
+        if let spool = after.snapshot.items["Day 1/lost.txt"]?.spool { try? FileManager.default.removeItem(at: after.spool.appendingPathComponent(spool)) }
+        let went = await RemoteDriveWrites.pass(after)
+        check("drive write: a file that can't be read here doesn't stop the others", went && after.snapshot.items["Day 1/lost.txt"]?.state == .refused
+              && after.snapshot.items["Day 1/next.txt"]?.state == .sent)
+
+        // The answer lost on the way and asked again: the same answer, not an error.
+        let client = OfficeRenderClient.shared
+        FileManager.default.createFile(atPath: root.appendingPathComponent("Day 1/twice.txt").path, contents: Data("t".utf8))
+        let rename = ["share": id, "path": "Day 1/twice.txt", "to": "Day 1/moved.txt"], remove = ["share": id, "path": "Day 1/moved.txt"]
+        _ = try? await client.ask("driveRename", rename)
+        let renamed = try? await client.ask("driveRename", rename)
+        _ = try? await client.ask("driveRemove", remove)
+        let removed = try? await client.ask("driveRemove", remove)
+        check("drive write: a rename or delete asked twice is done once and answered twice", renamed?["name"] as? String == "moved.txt" && removed?["trashed"] as? Bool == true,
+              "\(String(describing: renamed)) \(String(describing: removed))")
+
+        // A folder with its own access rights in it keeps its name (they go by path).
+        try? FileManager.default.createDirectory(at: root.appendingPathComponent("Kept/Shut"), withIntermediateDirectories: true)
+        let shut = OfficeAccess.folderKey(root: root, share: id, relative: "Kept/Shut"), move = ["share": id, "path": "Kept", "to": "Open"]
+        OfficeAccess.shared.set(subject: "p-other", folder: shut, role: OfficeAccess.Role.none)
+        let locked = (try? await client.ask("driveRename", move)) == nil && FileManager.default.fileExists(atPath: root.appendingPathComponent("Kept/Shut").path)
+        OfficeAccess.shared.set(subject: "p-other", folder: shut, role: nil)
+        let free = try? await client.ask("driveRename", move)
+        check("drive write: a folder with access rights of its own in it can't be renamed from home", locked && free?["name"] as? String == "Open",
+              "\(locked) \(String(describing: free))")
+        try? FileManager.default.removeItem(at: root.appendingPathComponent("Open"))
+        for name in ["Day 1/next.txt", "Day 1/part.txt", RemoteDriveWriteHost.trashName] { try? FileManager.default.removeItem(at: root.appendingPathComponent(name)) }
+    }
+
     /// Before the writable mount: an overlay with a file written while the office was away, picked up after a "restart"
     /// (a new overlay from the same folder) and sent then.
     static func driveWritesAfterRestart(root: URL, id: String, office: String) async {

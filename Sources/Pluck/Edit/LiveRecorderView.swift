@@ -120,7 +120,7 @@ struct LiveRecorderView: View {
             case .idle:
                 Label("Runs on this Mac. Nothing is uploaded.", systemImage: "lock.shield").foregroundStyle(Design.Studio.textFaint)
             }
-            if let problem = session.transcriptionProblem {
+            if let problem = session.recordingProblem ?? session.transcriptionProblem {
                 Text(verbatim: "·")
                 Text(problem).foregroundStyle(Design.Studio.warn).lineLimit(1)
             }
@@ -201,7 +201,7 @@ struct LiveRecorderView: View {
                 Spacer(minLength: 0)
                 HStack(spacing: 14) {
                     QuietSwitch(title: "From the start", isOn: $fromStart)
-                        .help("YouTube streams can be recorded from where they began, not just from now")
+                        .help("YouTube streams can be recorded from where they began, not just from now. Their markers come when the recording ends.")
                     if LocalAI.canTranscribe {
                         HStack(spacing: 0) {
                             QuietSwitch(title: "Transcribe", isOn: $transcribe)

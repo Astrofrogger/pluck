@@ -93,9 +93,44 @@ final class AIStudio {
                 current = (job.item, task)
                 await task.value
                 current = nil
+                // (Stopped: a step that was just ending may have said something since. A new job's own words stay.)
+                if task.isCancelled, !jobs.contains(where: { $0.item === job.item }) { job.item.aiStatus = nil; job.item.aiProgress = nil }
             }
             jobsRunning = false
+            showProblems()
         }
+    }
+
+    /// What went wrong in the jobs, told once the queue is empty: an alert in between would keep
+    /// the jobs behind it waiting (all night, for a pile of videos).
+    @ObservationIgnored private var problems: [(title: String, text: String)] = []
+
+    func report(_ title: String, _ text: String) {
+        problems.append((title, text))
+        showProblems()
+    }
+
+    private func showProblems() {
+        guard !jobsRunning, let message = Self.message(for: problems) else { return }
+        problems = []
+        // Not from inside a task: everything else on the main thread would wait for the answer.
+        RunLoop.main.perform {
+            MainActor.assumeIsolated {
+                let alert = NSAlert()
+                alert.messageText = message.title
+                alert.informativeText = message.text
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+        }
+    }
+
+    /// One alert for all of them: a single problem as it is, several as a list.
+    nonisolated static func message(for problems: [(title: String, text: String)]) -> (title: String, text: String)? {
+        guard let first = problems.first else { return nil }
+        guard problems.count > 1 else { return first }
+        let shown = problems.prefix(8).map { $0.title + "\n" + $0.text }.joined(separator: "\n\n")
+        return (String(localized: "\(problems.count) things need your attention"), problems.count > 8 ? shown + "\n\n…" : shown)
     }
 
     /// The row's Stop: the item's running job is stopped (its ffmpeg ends, half-made files go),
@@ -154,6 +189,7 @@ final class AIStudio {
                 } catch {
                     // A file without speech just doesn't get a transcript; nothing to tell anyone.
                 }
+                guard !Task.isCancelled else { return }
                 item.aiStatus = nil
                 item.aiProgress = nil
             }
@@ -225,13 +261,9 @@ final class AIStudio {
                     item.aiProgress = 0
                     try await burnIn(finish(chosen.cues), design: request.design, into: file, item: item)
                 }
-                item.aiStatus = nil
-                item.aiProgress = nil
-                manager.saveHistory()
+                finishJob(item)
             } catch {
-                item.aiStatus = nil
-                item.aiProgress = nil
-                presentError(error, for: item)
+                failJob(item, error)
             }
         }
     }
@@ -242,6 +274,7 @@ final class AIStudio {
     func existingOrNewTranscript(for item: DownloadItem, file: URL, language chosen: Locale? = nil) async throws -> Transcript {
         if let chosen { return try await transcript(for: item, file: file, language: chosen) }
         if let id = item.transcriptID, let saved = TranscriptStore.load(id), saved.filePath == file.path { return saved }
+        if let made = Self.earlierTranscript(of: file) { return use(made, for: item) }
         let guess = LocalAI.guessLanguage(title: item.title, metadata: item.spokenLanguage)
         let supported = await OnDeviceSpeech.languages()
         let language = LocalAI.match(guess, in: supported) ?? Locale(identifier: "en-US")
@@ -262,9 +295,7 @@ final class AIStudio {
                 let (summary, points) = try await OnDeviceWriter.summarize(transcript) { progress in
                     Task { @MainActor in item.aiProgress = progress }
                 }
-                transcript.summary = summary
-                transcript.keyPoints = points
-                TranscriptStore.save(transcript)
+                TranscriptStore.update(&transcript) { $0.summary = summary; $0.keyPoints = points }
                 finishJob(item)
                 openMoment(EditorMoment(filePath: file.path, transcriptID: transcript.id, start: nil, tab: "summary"))
             } catch {
@@ -285,8 +316,7 @@ final class AIStudio {
                 let chapters = try await OnDeviceWriter.chapters(transcript) { progress in
                     Task { @MainActor in item.aiProgress = progress }
                 }
-                transcript.chapters = chapters
-                TranscriptStore.save(transcript)
+                TranscriptStore.update(&transcript) { $0.chapters = chapters }
                 if chapters.count > 1, ["mp4", "m4v", "mov", "m4a", "mkv"].contains(file.pathExtension.lowercased()) {
                     item.aiStatus = String(localized: "Adding chapters to the file…")
                     item.aiProgress = nil
@@ -332,25 +362,52 @@ final class AIStudio {
     }
 
     func finishJob(_ item: DownloadItem) {
-        item.aiStatus = nil
-        item.aiProgress = nil
+        // (Stopped at the last moment: the status is no longer this job's, see `failJob`.)
+        if !Task.isCancelled {
+            item.aiStatus = nil
+            item.aiProgress = nil
+        }
         manager.saveHistory()
     }
 
-    func failJob(_ item: DownloadItem, _ error: Error) {
+    func failJob(_ item: DownloadItem, _ error: Error, title: String? = nil) {
+        // Stopped from the row: nothing went wrong, whatever the error says, and Stop cleared the
+        // status (what's there now can be a new job's).
+        guard !Task.isCancelled else { return }
         item.aiStatus = nil
         item.aiProgress = nil
-        presentError(error, for: item)
+        guard !(error is CancellationError) else { return }
+        report(title ?? String(localized: "“\(item.title)” couldn’t be finished"), error.localizedDescription)
     }
 
-    /// The file's transcript: the saved one if it's in the same language, otherwise a new one.
+    /// A transcript made of this file before (in `language`, or the current one), unless the file has changed since.
+    nonisolated static func earlierTranscript(of file: URL, language: Locale? = nil) -> Transcript? {
+        let changed = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        return TranscriptStore.versions(forFile: file.path).first { made in
+            made.created.addingTimeInterval(2) > changed
+                && (language.map { $0.language.languageCode == Locale(identifier: made.language).language.languageCode } ?? true)
+        }
+    }
+
+    private func use(_ transcript: Transcript, for item: DownloadItem) -> Transcript {
+        TranscriptStore.choose(transcript)
+        if item.transcriptID != transcript.id {
+            item.transcriptID = transcript.id
+            manager.saveHistory()
+        }
+        return transcript
+    }
+
+    /// The file's transcript: one made before if it's in the same language, otherwise a new one
+    /// beside it (another language never replaces a transcript that may have been corrected).
     @available(macOS 26, *)
     func transcript(for item: DownloadItem, file: URL, language: Locale) async throws -> Transcript {
         if let id = item.transcriptID, let saved = TranscriptStore.load(id),
            Locale(identifier: saved.language).language.languageCode == language.language.languageCode,
            saved.filePath == file.path {
-            return saved
+            return use(saved, for: item)
         }
+        if let made = Self.earlierTranscript(of: file, language: language) { return use(made, for: item) }
         item.aiStatus = String(localized: "Reading sound…")
         let audio = try await extractAudio(from: file)
         defer { try? FileManager.default.removeItem(at: audio) }
@@ -360,7 +417,7 @@ final class AIStudio {
                 item.aiProgress = progress
             }
         }
-        let transcript = Transcript(id: item.transcriptID ?? UUID().uuidString, title: item.title, filePath: file.path,
+        let transcript = Transcript(id: UUID().uuidString, title: item.title, filePath: file.path,
                                     sourceURL: item.conversion == nil ? item.url : nil, language: language.identifier,
                                     duration: item.duration, created: .now, words: words)
         TranscriptStore.save(transcript)
@@ -405,8 +462,14 @@ final class AIStudio {
         try await copy(file, suffix: String(localized: " (subtitled)"), args)
     }
 
+    /// ffmpeg's -map for the sound tracks it can decode.
+    func soundMaps(_ file: URL) async -> [String] {
+        let ffprobe = manager.tool("ffprobe")
+        return await Task.detached { Converting.soundMaps(file, ffprobe: ffprobe) }.value
+    }
+
     /// How many streams of a kind ("s" subtitles, "d" data) the file has.
-    private func streamCount(_ file: URL, _ kind: String) async -> Int {
+    func streamCount(_ file: URL, _ kind: String) async -> Int {
         guard let ffprobe = manager.tool("ffprobe") else { return 0 }
         return await Task.detached {
             let p = Process()
@@ -434,7 +497,7 @@ final class AIStudio {
                                           name: file.deletingPathExtension().lastPathComponent + String(localized: " (subtitled)"),
                                           fileExtension: "mp4")
         try await ffmpeg(["-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-i", file.path,
-                          "-vf", Captions.filter(ass),
+                          "-map", "0:v:0"] + (await soundMaps(file)) + ["-vf", await inSDR(Captions.filter(ass), from: file),
                           "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
                           "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output.path],
                          failure: LocalAI.Failure.noAudio, duration: item.duration, item: item)
@@ -448,11 +511,12 @@ final class AIStudio {
         manager.notify(title: title, body: body, files: files)
     }
 
+    /// The picture as it's shown: a phone video stored on its side counts upright, as ffmpeg's
+    /// filters get it.
     func videoSize(_ file: URL) async -> (Int, Int)? {
-        guard let ffprobe = manager.tool("ffprobe"),
-              let info = await Converting.probe(file, ffprobe: ffprobe),
-              let w = info.width, let h = info.height else { return nil }
-        return (w, h)
+        guard let ffprobe = manager.tool("ffprobe"), let info = await DeliverCopies.probe(file, ffprobe: ffprobe),
+              info.width > 0, info.height > 0 else { return nil }
+        return (info.width, info.height)
     }
 
     // MARK: - Running ffmpeg
@@ -482,13 +546,16 @@ final class AIStudio {
         }
     }
 
-    private func presentError(_ error: Error, for item: DownloadItem) {
-        // Stopped from the row: nothing went wrong.
-        guard !(error is CancellationError) else { return }
-        let alert = NSAlert()
-        alert.messageText = String(localized: "“\(item.title)” couldn’t be finished")
-        alert.informativeText = error.localizedDescription
-        alert.alertStyle = .warning
-        alert.runModal()
+    /// A filter graph (or chain) for an SDR copy: an HDR source (HLG, PQ) is tone-mapped first, as
+    /// Deliver's copies are; 8-bit H.264 made straight from it looks washed out.
+    func inSDR(_ graph: String, from file: URL) async -> String {
+        await Self.inSDR(graph, from: file, ffmpeg: toolPath("ffmpeg"), ffprobe: toolPath("ffprobe"))
+    }
+
+    nonisolated static func inSDR(_ graph: String, from file: URL, ffmpeg: String?, ffprobe: String?) async -> String {
+        guard let ffmpeg, let ffprobe, let probe = await DeliverCopies.probe(file, ffprobe: ffprobe), probe.isHDR,
+              await DeliverCopies.tools(ffmpeg).tonemap else { return graph }
+        let map = DeliverCopies.toneMap(probe) + ","
+        return graph.contains("[0:v]") ? graph.replacing("[0:v]", with: "[0:v]" + map, maxReplacements: 1) : map + graph
     }
 }

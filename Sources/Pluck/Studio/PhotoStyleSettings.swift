@@ -10,9 +10,9 @@ struct PhotoStyleSettings: View {
     @State private var collections: [LightroomCatalog.Collection] = []
     @State private var loadingCollections = false
     @State private var unreadable = false
-    @State private var progress: Double?
-    @State private var training: Task<Void, Never>?
-    @State private var failure: String?
+    // (Kept with the styles, not this view: training goes on, and says how it went, when another tab or page is opened.)
+    private var progress: Double? { styles.training?.progress }
+    private var failure: String? { styles.failure }
     @State private var lookMessage: String?
     @State private var savingLook = false
 
@@ -40,6 +40,9 @@ struct PhotoStyleSettings: View {
                 catalogRow(style)
                 collectionsList(style)
                 trainRow(style)
+                if let failure, progress == nil {
+                    SettingNote(text: Text(verbatim: failure))
+                }
                 if style.trained != nil, progress == nil { result(style) }
             }
         }
@@ -47,7 +50,6 @@ struct PhotoStyleSettings: View {
             if selection == nil { selection = styles.chosen ?? styles.styles.first?.id }
         }
         .task(id: style?.catalog) { await loadCollections() }
-        .onDisappear { training?.cancel() }
     }
 
     // MARK: Rows
@@ -115,7 +117,7 @@ struct PhotoStyleSettings: View {
         HStack(spacing: 8) {
             if let progress {
                 StudioProgress(share: progress).frame(maxWidth: 220)
-                Button("Cancel") { training?.cancel() }.settingButton()
+                Button("Cancel") { styles.training?.task?.cancel() }.settingButton()
             } else {
                 Button("Train") { train(style) }
                     .buttonStyle(StudioFlatButtonStyle(prominent: true, height: 26))
@@ -137,7 +139,6 @@ struct PhotoStyleSettings: View {
             Text(summary(style))
             if style.skipped > 0 { Text("Skipped \(style.skipped) without a preview") }
             if let lookMessage { Text(lookMessage) }
-            if let failure { Text(failure) }
         }
         .font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
         .padding(.horizontal, 14)
@@ -164,14 +165,14 @@ struct PhotoStyleSettings: View {
         let new = PhotoStyle(name: String(localized: "New Style"), catalog: catalog, collections: [])
         styles.update(new)
         selection = new.id
-        failure = nil
+        styles.failure = nil
         lookMessage = nil
     }
 
     private func delete(_ style: PhotoStyle) {
         styles.remove(style)
         selection = styles.styles.first?.id
-        failure = nil
+        styles.failure = nil
         lookMessage = nil
     }
 
@@ -216,35 +217,8 @@ struct PhotoStyleSettings: View {
     }
 
     private func train(_ style: PhotoStyle) {
-        failure = nil
         lookMessage = nil
-        progress = 0
-        let id = style.id
-        training = Task {
-            do {
-                let trained = try await PhotoStyleTrainer.train(style) { value in
-                    Task { @MainActor in if progress != nil { progress = value } }
-                }
-                // The style may have been deleted or edited meanwhile; keep the user's latest choices.
-                if var latest = styles.styles.first(where: { $0.id == id }) {
-                    latest.trained = trained.trained
-                    latest.photos = trained.photos
-                    latest.skipped = trained.skipped
-                    latest.covered = trained.covered
-                    latest.shown = trained.shown
-                    styles.update(latest)
-                }
-            } catch is CancellationError {
-            } catch PhotoStyleTrainer.Failure.catalogUnreadable {
-                failure = String(localized: "Pluck can’t open this catalog. Is it still where it was?")
-            } catch PhotoStyleTrainer.Failure.needsKeepersAndDrops {
-                failure = String(localized: "Pick shoots with both photos you kept and photos you didn’t.")
-            } catch {
-                failure = error.localizedDescription
-            }
-            progress = nil
-            training = nil
-        }
+        styles.train(style)
     }
 
     private func useLook(_ style: PhotoStyle) {

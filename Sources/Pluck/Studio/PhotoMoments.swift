@@ -172,6 +172,18 @@ final class MomentsCache {
     private var splits: [[String]: (top: [String], rest: [String])] = [:]
     private var expanded: Set<String> = []
     private var listing: PhotoMoments.Listing?
+    /// Goes up each time the list is made again.
+    private var made = 0
+    private var cull: (made: Int, moments: [CullMoment])?
+
+    /// The moments to cull, every one closed.
+    func moments(_ list: [String], checks: [String: PhotoCheck], style: PhotoStyle?) -> [CullMoment] {
+        let listing = listing(list, checks: checks, style: style, expanded: [])
+        if let cull, cull.made == made { return cull.moments }
+        let moments = CullMoment.all(list, listing: listing)
+        cull = (made, moments)
+        return moments
+    }
 
     /// `open` holds photos of the moments opened (their first photo when opened): a moment stays open when
     /// new checks regroup it and its first photo changes.
@@ -199,8 +211,9 @@ final class MomentsCache {
         }
         splits = kept
         let opened = open.isEmpty ? [] : Set(groups.compactMap { moment in moment.count > 1 && moment.contains(where: open.contains) ? moment.first : nil })
-        let made = PhotoMoments.listing(groups, expanded: opened) { kept[$0] ?? (top: $0, rest: []) }
-        listing = made
-        return made
+        let result = PhotoMoments.listing(groups, expanded: opened) { kept[$0] ?? (top: $0, rest: []) }
+        listing = result
+        made += 1
+        return result
     }
 }

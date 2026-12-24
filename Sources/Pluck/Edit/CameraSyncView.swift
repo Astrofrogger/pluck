@@ -32,12 +32,12 @@ final class CameraSyncModel {
     struct EditLink: Equatable { var project: UUID; var first: Double }
     /// The Send to DaVinci Resolve panel, its remembered choices, and what Resolve said when it opened.
     var sendOpen = false
+    /// A send to Resolve is under way: stopped, it ends by itself (see `stop`).
+    var sending = false
     var resolveOptions = ResolveSendOptions.load()
     var resolveInfo: ResolveInfo?
     /// Sound before timecode, for a shoot whose timecode can't be trusted.
     var audioFirst = false
-    /// Sent to Resolve with a sound recorder's sound as the main sound, the cameras' sound on tracks below, turned off.
-    var recorderFirst = true
     var hasRecorder: Bool { cameras.contains { $0.isSoundRecorder && $0.clips.contains { $0.start != nil } } }
     /// Timecode shown on camera (a slate, a phone's timecode app, burned-in): looked for through each clip's first and last 10 s.
     var shownTimecode = false {
@@ -288,11 +288,14 @@ final class CameraSyncModel {
     func stop() {
         pending = []
         task?.cancel()
+        // (A send's script is being ended: nothing else starts until it has, or two would work in Resolve at once.)
+        if sending { status = String(localized: "Stopping"); return }
         finish()
     }
 
     func finish() {
         task = nil
+        sending = false
         currentBuffer = nil
         status = nil
         share = 0
@@ -719,10 +722,6 @@ struct CameraSyncView: View {
                     Group {
                         Button("FCPXML File…", systemImage: "doc", action: model.saveFCPXML)
                         Button("Pluck Edit", systemImage: "rectangle.stack", action: model.openInEdit)
-                        if model.hasRecorder {
-                            Toggle("Recorder as Main Sound", isOn: $model.recorderFirst)
-                                .help("DaVinci Resolve: the recorder’s sound on top, the cameras’ sound on tracks below, turned off")
-                        }
                     }
                     .disabled(!model.synced || model.running)
                     Divider()

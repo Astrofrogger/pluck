@@ -114,7 +114,7 @@ final class VideoEnhancer: @unchecked Sendable {
     func run(input: URL, output: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
         let asset = AVURLAsset(url: input)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Enhance.Failure.noVideo }
-        let (natural, transform, rate, duration) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate, .timeRange)
+        let (natural, transform, rate, duration, timescale) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate, .timeRange, .naturalTimeScale)
         let source = CGSize(width: abs(natural.width), height: abs(natural.height))
         // Sizes are worked out on the picture as it's stored; the rotation is kept as metadata.
         let upright = natural.applying(transform)
@@ -125,7 +125,12 @@ final class VideoEnhancer: @unchecked Sendable {
         guard upscaling || options.motion != .off else { throw Enhance.Failure.nothingToDo }
 
         let reader = try AVAssetReader(asset: asset)
-        let readerOutput = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        let color: [String: Any] = [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                                    AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                                    AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]
+        // Frames in Rec.709 (an HDR video tone-mapped by the Mac), as they're written.
+        let readerOutput = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                                                                                   AVVideoColorPropertiesKey: color])
         reader.add(readerOutput)
 
         let frameRate = Double(rate > 0 ? rate : 30)
@@ -137,12 +142,12 @@ final class VideoEnhancer: @unchecked Sendable {
         let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: Int(outSize.width), AVVideoHeightKey: Int(outSize.height),
             AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitrate, AVVideoExpectedSourceFrameRateKey: Int(outputRate.rounded())],
-            AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                                        AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-                                        AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2],
+            AVVideoColorPropertiesKey: color,
         ])
         writerInput.transform = transform
         writerInput.expectsMediaDataInRealTime = false
+        // Fine enough for the source's own frame times and the ones in between.
+        writerInput.mediaTimeScale = FrameRewriter.timescale(timescale, times: options.motion.inBetween + 1)
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: writerInput, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: Int(outSize.width), kCVPixelBufferHeightKey as String: Int(outSize.height),
@@ -185,13 +190,13 @@ final class VideoEnhancer: @unchecked Sendable {
         writer.startSession(atSourceTime: .zero)
 
         let total = max(duration.duration.seconds, 0.1)
-        let stretch = options.motion.stretch
+        let stretch = Int32(options.motion.stretch)
         var previousSource: VTFrameProcessorFrame?, previousScaled: VTFrameProcessorFrame?
-        var pending: (frame: VTFrameProcessorFrame, time: Double)?
+        var pending: (frame: VTFrameProcessorFrame, time: CMTime)?
         var written = 0
 
         // One picture onward: upscale if asked, then into the file at its new time.
-        func emit(_ frame: VTFrameProcessorFrame, at seconds: Double) async throws {
+        func emit(_ frame: VTFrameProcessorFrame, at time: CMTime) async throws {
             var picture = CIImage(cvPixelBuffer: frame.buffer)
             if let scaler {
                 let big = try makeBuffer(width * 4, height * 4, kCVPixelFormatType_64RGBAHalf)
@@ -212,8 +217,12 @@ final class VideoEnhancer: @unchecked Sendable {
             }
             let out = try makeBuffer(Int(outSize.width), Int(outSize.height), kCVPixelFormatType_32BGRA)
             context.render(picture, to: out)
-            while !writerInput.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
-            guard adaptor.append(out, withPresentationTime: CMTime(seconds: seconds, preferredTimescale: 600)) else {
+            while !writerInput.isReadyForMoreMediaData {
+                // (A writer that failed, on a full disk, never gets ready again.)
+                guard writer.status == .writing else { throw Enhance.Failure.writing(writer.error?.localizedDescription ?? "") }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            guard adaptor.append(out, withPresentationTime: time) else {
                 throw Enhance.Failure.writing(writer.error?.localizedDescription ?? "")
             }
             written += 1
@@ -222,7 +231,7 @@ final class VideoEnhancer: @unchecked Sendable {
         while let sample = readerOutput.copyNextSampleBuffer(), let pixels = CMSampleBufferGetImageBuffer(sample) {
             try Task.checkCancellation()
             let time = CMSampleBufferGetPresentationTimeStamp(sample)
-            let seconds = (time.seconds - duration.start.seconds) * stretch
+            let place = CMTimeMultiply(CMTimeSubtract(time, duration.start), multiplier: stretch)
             let half = try makeBuffer(width, height, kCVPixelFormatType_64RGBAHalf)
             context.render(CIImage(cvPixelBuffer: pixels), to: half)
             let frame = VTFrameProcessorFrame(buffer: half, presentationTimeStamp: time)!
@@ -238,15 +247,16 @@ final class VideoEnhancer: @unchecked Sendable {
                                                                     interpolationPhase: phases, submissionMode: .sequential,
                                                                     destinationFrames: destinations) {
                     _ = try await interpolator.process(parameters: parameters)
-                    for (phase, destination) in zip(phases, destinations) {
+                    for (index, destination) in destinations.enumerated() {
                         makeOpaque(destination.buffer)
-                        try await emit(destination, at: previousTime + (seconds - previousTime) * Double(phase))
+                        let step = CMTimeMultiplyByRatio(CMTimeSubtract(place, previousTime), multiplier: Int32(index + 1), divisor: Int32(count + 1))
+                        try await emit(destination, at: CMTimeAdd(previousTime, step))
                     }
                 }
             } else if interpolator == nil {
-                try await emit(frame, at: seconds)
+                try await emit(frame, at: place)
             }
-            if interpolator != nil { pending = (frame, seconds) }
+            if interpolator != nil { pending = (frame, place) }
             progress(min(time.seconds - duration.start.seconds, total) / total)
         }
         if let (last, lastTime) = pending { try await emit(last, at: lastTime) }
@@ -322,9 +332,7 @@ extension AIStudio {
                                                   name: file.deletingPathExtension().lastPathComponent + String(localized: " (enhanced)"),
                                                   fileExtension: file.pathExtension.lowercased() == "mov" ? "mov" : "mp4")
                 // The original sound with the new picture; slow motion has no sound.
-                var args = ["-y", "-v", "error", "-i", picture.path]
-                if options.motion.stretch == 1 { args += ["-i", file.path, "-map", "0:v", "-map", "1:a?", "-c:a", "copy", "-shortest"] }
-                else { args += ["-map", "0:v", "-an"] }
+                var args = FrameRewriter.combining(picture, with: file, sound: options.motion.stretch == 1) + ["-c:a", "copy"]
                 args += await FrameRewriter.keepingSource(file, input: 1, ffprobe: toolPath("ffprobe"))
                 args += ["-c:v", "copy", "-tag:v", "hvc1", "-movflags", "+faststart", output.path]
                 try await ffmpeg(args, failure: Enhance.Failure.noVideo)

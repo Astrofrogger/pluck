@@ -147,7 +147,7 @@ enum Shorts {
             words += count
         }
         var found: [(Moment, Int)] = []
-        for part in parts {
+        try await OnDeviceWriter.each(parts) { _, part in
             let session = LanguageModelSession(instructions: """
                 You are a video editor cutting short vertical clips (Shorts, Reels, TikTok) from a \
                 longer video. Pick moments that make sense on their own and grab attention in the \
@@ -210,21 +210,11 @@ enum Shorts {
 
     /// Cuts in the clip, in seconds from its start, found by ffmpeg's scene detection.
     static func cuts(in file: URL, from start: Double, to end: Double, ffmpeg: String) async -> [Double] {
-        await Task.detached {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: ffmpeg)
-            p.arguments = ["-v", "error", "-ss", String(start), "-t", String(end - start), "-i", file.path, "-an",
-                           "-vf", "scale=320:-2,scdet=threshold=6,metadata=print:key=lavfi.scd.time:file=-", "-f", "null", "-"]
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else { return [] }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            return String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { line in
+        await DeliveryCheck.output(ffmpeg, ["-nostdin", "-v", "error", "-ss", String(start), "-t", String(end - start), "-i", file.path, "-an",
+                                            "-vf", "scale=320:-2,scdet=threshold=6,metadata=print:key=lavfi.scd.time:file=-", "-f", "null", "-"])
+            .split(separator: "\n").compactMap { line in
                 line.hasPrefix("lavfi.scd.time=") ? Double(line.dropFirst("lavfi.scd.time=".count)) : nil
             }
-        }.value
     }
 
     /// One framing per shot, held still for the whole shot like an editor would: on the face or
@@ -245,7 +235,7 @@ enum Shorts {
         let step = 0.5
         var samples: [(time: Double, look: Look, thumb: [Float])] = []
         var t = step / 2
-        while t < duration {
+        while t < duration, !Task.isCancelled {
             if let image = try? await generator.image(at: CMTime(seconds: start + t, preferredTimescale: 600)).image {
                 samples.append((t, look(at: image), thumbnail(image)))
             }

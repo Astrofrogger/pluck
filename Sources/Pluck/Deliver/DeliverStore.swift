@@ -24,6 +24,7 @@ final class DeliverStore {
     private(set) var commentsChanged = 0
     /// Goes up whenever a link's activity log grows.
     var activityChanged = 0
+    @ObservationIgnored var viewCounts: [UUID: (opened: Int, people: Int)] = [:]
     /// When each project last had a comment.
     private(set) var lastComment: [UUID: Date] = [:]
     @ObservationIgnored private var comments: [UUID: [Deliver.Comment]] = [:]
@@ -78,6 +79,10 @@ final class DeliverStore {
         let oldFolders = Dictionary(before.folders.map { ($0.id, $0) }) { a, _ in a }
         var assets: [UUID] = [], folders: [UUID] = []
         for index in content.assets.indices where oldAssets[content.assets[index].id] != Self.synced(content.assets[index]) {
+            // Versions that went are remembered, so a merge with another Mac's copy doesn't bring them back (DeliverMerge.versions).
+            let now = Set(content.assets[index].versions.map(\.id)), old = oldAssets[content.assets[index].id]
+            content.assets[index].removedVersions = Set((old?.removedVersions ?? []) + (old?.versions.map(\.id) ?? [])).subtracting(now)
+                .sorted { $0.uuidString < $1.uuidString }
             DeliverMerge.bump(&content.assets[index])
             assets.append(content.assets[index].id)
         }
@@ -125,12 +130,28 @@ final class DeliverStore {
     var copiesFolder: URL { root.appendingPathComponent("Copies", isDirectory: true) }
 
     private func read<T: Decodable>(_ type: T.Type, _ url: URL) -> T? {
-        (try? Data(contentsOf: url)).flatMap { try? Deliver.decoder.decode(type, from: $0) }
+        if let value = (try? Data(contentsOf: url)).flatMap({ try? Deliver.decoder.decode(type, from: $0) }) { return value }
+        // There but not readable (damaged, or from a newer Pluck): set aside, so the next save doesn't write over it.
+        if FileManager.default.fileExists(atPath: url.path) {
+            let aside = url.lastPathComponent + ".unreadable-" + Date.now.formatted(.iso8601.timeZoneSeparator(.omitted).timeSeparator(.omitted))
+            try? FileManager.default.moveItem(at: url, to: url.deletingLastPathComponent().appendingPathComponent(aside))
+            trouble(String(localized: "A review file can’t be read"), String(localized: "\(url.lastPathComponent) was kept as \(aside) in the Review folder."))
+        }
+        return nil
+    }
+
+    /// Said once per run each, over the page.
+    private static var said: Set<String> = []
+    private func trouble(_ title: String, _ detail: String) {
+        guard Self.said.insert(title).inserted else { return }
+        Task { DeliverNASAlert.shared.report(.init(title: title, detail: detail)) }
     }
 
     private func write<T: Encodable>(_ value: T, _ url: URL) {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? Deliver.encoder.encode(value).write(to: url, options: .atomic)
+        do { try Deliver.encoder.encode(value).write(to: url, options: .atomic) } catch {
+            trouble(String(localized: "Review changes can’t be saved"), error.localizedDescription)
+        }
     }
 
     func load() {
@@ -330,14 +351,19 @@ final class DeliverStore {
     /// Files and folders dropped on a project (a folder becomes a folder of its videos, sounds and pictures).
     @discardableResult
     func add(_ urls: [URL], to project: UUID, folder: UUID?) throws -> [Deliver.Asset] {
+        // (One save and one change for the host, however many files.)
         var added: [Deliver.Asset] = []
+        let room = Self.assetLimit - content(project).assets.count
+        defer {
+            if !added.isEmpty { edit(project) { $0.assets += added } }
+            // The newest first: the queue takes them in the order asked.
+            for asset in added.reversed() { copyMaker?(asset.id, asset.current.id) }
+        }
         func walk(_ url: URL, parent: UUID?, depth: Int, dropped: Bool) throws {
             // A folder of numbered pictures is one video (an image sequence).
             if DeliverCopies.sequence(url) != nil {
-                guard content(project).assets.count < Self.assetLimit else { throw Deliver.Failure("limit") }
-                let asset = Deliver.Asset(name: url.lastPathComponent, folder: parent, kind: .video, versions: [version(url, number: 1)])
-                edit(project) { $0.assets.append(asset) }
-                added.append(asset)
+                guard added.count < room else { throw Deliver.Failure("limit") }
+                added.append(Deliver.Asset(name: url.lastPathComponent, folder: parent, kind: .video, versions: [version(url, number: 1)]))
                 return
             }
             if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
@@ -351,22 +377,18 @@ final class DeliverStore {
             }
             let kind = Self.kind(url)
             guard dropped || kind != .other else { return }
-            guard content(project).assets.count < Self.assetLimit else { throw Deliver.Failure("limit") }
-            let asset = Deliver.Asset(name: url.deletingPathExtension().lastPathComponent, folder: parent, kind: kind, versions: [version(url, number: 1)])
-            edit(project) { $0.assets.append(asset) }
-            added.append(asset)
+            guard added.count < room else { throw Deliver.Failure("limit") }
+            added.append(Deliver.Asset(name: url.deletingPathExtension().lastPathComponent, folder: parent, kind: kind, versions: [version(url, number: 1)]))
         }
         for url in urls { try walk(url, parent: folder, depth: folderPath(folder, in: project).count, dropped: true) }
-        // The newest first: the queue takes them in the order asked.
-        for asset in added.reversed() { copyMaker?(asset.id, asset.current.id) }
         return added
     }
 
     /// Files chosen on a NAS host (Browse <NAS>): assets whose originals stay there; the NAS makes their copies.
     @discardableResult
-    func addReferences(_ items: [(name: String, kind: Deliver.Kind, path: String, size: Int64)], to project: UUID) -> [Deliver.Asset] {
+    func addReferences(_ items: [(name: String, kind: Deliver.Kind, path: String, size: Int64)], to project: UUID, folder: UUID? = nil) -> [Deliver.Asset] {
         let made = items.prefix(max(0, Self.assetLimit - content(project).assets.count)).map { item in
-            Deliver.Asset(name: Deliver.clean(item.name, limit: Self.nameLimit), kind: item.kind, versions: [Deliver.Version(number: 1, path: item.path, size: item.size)])
+            Deliver.Asset(name: Deliver.clean(item.name, limit: Self.nameLimit), folder: folder, kind: item.kind, versions: [Deliver.Version(number: 1, path: item.path, size: item.size)])
         }
         edit(project) { $0.assets += made }
         return made
@@ -427,7 +449,14 @@ final class DeliverStore {
         tell(.assetChanged(id))
     }
 
-    func move(asset id: UUID, to folder: UUID?) { update(asset: id) { $0.folder = folder } }
+    func move(asset id: UUID, to folder: UUID?) { move(assets: [id], to: folder) }
+
+    /// Several of one project at once: one save.
+    func move(assets ids: [UUID], to folder: UUID?) {
+        let ids = Set(ids)
+        guard let project = ids.lazy.compactMap({ self.find($0)?.project }).first else { return }
+        edit(project) { content in for index in content.assets.indices where ids.contains(content.assets[index].id) { content.assets[index].folder = folder } }
+    }
 
     /// One metadata field (§6.1): rating 0…5, keywords (≤ 20 of ≤ 40 chars), assignee, due (yyyy-MM-dd), notes (≤ 2,000).
     func setField(_ field: String, _ value: Any?, of asset: UUID, by author: String) throws {
@@ -455,12 +484,42 @@ final class DeliverStore {
         default: throw Deliver.Failure("invalid")
         }
         update(asset: asset) { $0.fields = fields.isEmpty ? nil : fields }
+        noteField(field, of: asset, by: author)
         tell(.field(asset, field, author))
     }
 
     func setStatus(_ status: Deliver.Status, of asset: UUID, by author: String) {
-        update(asset: asset) { $0.status = status }
-        tell(.status(asset, status, author))
+        setStatus(status, of: [asset], by: author)
+    }
+
+    /// Several of one project at once: one save, and one line for the host.
+    func setStatus(_ status: Deliver.Status, of assets: [UUID], by author: String) {
+        let ids = Set(assets)
+        guard let project = ids.lazy.compactMap({ self.find($0)?.project }).first else { return }
+        edit(project) { content in for index in content.assets.indices where ids.contains(content.assets[index].id) { content.assets[index].status = status } }
+        let here = assets.filter { find($0)?.project == project }
+        if !applying { note(.entries(here.compactMap { fieldEntry("status", of: $0, by: author) })) }
+        for asset in here { tell(.status(asset, status, author)) }
+    }
+
+    /// A field as a line of the host's log too: what a client set there (or approved) counts until the log says otherwise,
+    /// whatever the asset itself says.
+    func noteField(_ field: String, of asset: UUID, by author: String) {
+        if !applying, let entry = fieldEntry(field, of: asset, by: author) { note(.entries([entry])) }
+    }
+
+    func fieldEntry(_ field: String, of id: UUID, by author: String) -> [String: Any]? {
+        guard let asset = find(id)?.asset else { return nil }
+        let value: Any? = switch field {
+        case "status": asset.status.rawValue
+        case "rating": asset.fields?.rating
+        case "keywords": asset.fields?.keywords
+        case "assignee": asset.fields?.assignee
+        case "due": asset.fields?.due
+        case "notes": asset.fields?.notes
+        default: asset.customFields?[String(field.dropFirst(3))]
+        }
+        return ["field": ["id": UUID().uuidString, "asset": id.uuidString, "field": field, "value": value ?? NSNull(), "by": author, "at": DeliverServer.date(.now)]]
     }
 
     /// Takes a version out of its stack (never the last one); its review copies go.
@@ -497,6 +556,13 @@ final class DeliverStore {
         var stale = false
         return version.bookmark.flatMap { try? URL(resolvingBookmarkData: $0, bookmarkDataIsStale: &stale) }
             .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+    }
+
+    /// The original here, or on the NAS's share when that's connected.
+    func reachable(_ version: Deliver.Version) -> URL? {
+        original(version) ?? ReviewPublish.browsed(version.path).flatMap { found in
+            ReviewPublish.shared.host(found.host).flatMap { ReviewPublish.local(found.path, on: $0) }.map { URL(fileURLWithPath: $0) }
+        }
     }
 
     // MARK: - Comments
@@ -594,7 +660,10 @@ final class DeliverStore {
             // A reply that went is remembered, so a merge doesn't bring it back (§13.0 MC).
             let dropped = Set(before.replies.map(\.id)).subtracting(list[index].replies.map(\.id))
             if !dropped.isEmpty { list[index].deletedReplies = Array(Set(list[index].deletedReplies ?? []).union(dropped)) }
-            if list[index] != before, !applying { DeliverMerge.bump(&list[index]) }
+            if list[index] != before, !applying {
+                DeliverMerge.bump(&list[index])
+                DeliverMerge.stamp(&list[index], before: before)
+            }
             let changed = list[index]
             saveComments(list, found.asset)
             if let entry = ReviewPublish.entry(changed) { note(.entries([entry])) }
@@ -619,8 +688,11 @@ final class DeliverStore {
             let merged = DeliverMerge.comment(stored: list[index], incoming: comment)
             // (Compared as written: dates keep whole seconds on disk.)
             guard (try? Deliver.encoder.encode(list[index])) != (try? Deliver.encoder.encode(merged)) else { return .same }
+            let mixed = !DeliverMerge.sameFields(merged, comment) && !DeliverMerge.sameFields(merged, list[index])
             list[index] = merged
             saveComments(list, comment.asset)
+            // Parts of both: a host before 4.1.8 took one copy whole, so the joined one goes back (also while `applying`).
+            if mixed, let entry = ReviewPublish.entry(merged) { journal?(.entries([entry])) }
             tell(.comment("edit", merged))
             return .changed
         }
@@ -699,15 +771,17 @@ final class DeliverStore {
         write(list, approvalsFile(project))
     }
 
-    /// An approval written on a host: kept once (by id), and the asset's status follows it.
+    /// An approval written on a host: kept once (by id), and the asset's status follows it (`status`: unless it was set again since).
     @discardableResult
-    func record(_ approval: Deliver.Approval) -> Bool {
+    func record(_ approval: Deliver.Approval, status: Bool = true) -> Bool {
         guard let (project, found) = find(approval.asset), found.versions.contains(where: { $0.id == approval.version }) else { return false }
         let known = approvals(project)
         guard !known.contains(where: { $0.id == approval.id }) else { return false }
         write(known + [approval], approvalsFile(project))
-        setStatus(approval.decision == .approve ? .approved : .needsChanges, of: approval.asset, by: approval.author)
-        if approval.decision == .approve { DeliverProjectFile.approvedIfAll(project, store: self) } else { notFinal(project) }
+        if status {
+            setStatus(approval.decision == .approve ? .approved : .needsChanges, of: approval.asset, by: approval.author)
+            if approval.decision == .approve { DeliverProjectFile.approvedIfAll(project, store: self) } else { notFinal(project) }
+        }
         commentsChanged += 1
         return true
     }
@@ -868,6 +942,7 @@ final class DeliverStore {
         links.removeAll { $0.id == id }
         saveLinks()
         try? FileManager.default.removeItem(at: activityFile(id))
+        viewCounts[id] = nil
         activityChanged += 1
     }
 
@@ -953,13 +1028,17 @@ final class DeliverStore {
         var merged = incoming
         let local = find(incoming.id)
         if let local {
-            guard wins(local.asset, incoming) else { return false }
+            let won = wins(local.asset, incoming)
+            if let joined = DeliverMerge.versions(stored: local.asset, incoming: incoming, incomingWins: won) { merged = joined } else if !won { return false }
             for index in merged.versions.indices {
                 guard let mine = local.asset.versions.first(where: { $0.id == merged.versions[index].id }) else { continue }
                 merged.versions[index].path = mine.path
                 merged.versions[index].bookmark = mine.bookmark
                 if case .ready = mine.copy { merged.versions[index].copy = mine.copy }
                 merged.versions[index].probe = merged.versions[index].probe ?? mine.probe
+                // (Only this Mac knows it made the transcript; a host may not have the hash.)
+                merged.versions[index].transcribed = merged.versions[index].transcribed ?? mine.transcribed
+                merged.versions[index].sha256 = merged.versions[index].sha256 ?? mine.sha256
             }
             guard merged != local.asset else { return false }
             // (Moved to another project there: out of the old one here.)
@@ -968,6 +1047,8 @@ final class DeliverStore {
         edit(project) { content in
             if let index = content.assets.firstIndex(where: { $0.id == incoming.id }) { content.assets[index] = merged } else { content.assets.append(merged) }
         }
+        // Versions of both Macs: the joined asset goes to the host (one before 4.1.8 doesn't join them itself).
+        if local != nil, merged.rev != incoming.rev { journal?(.objects(project: project, meta: false, folders: [], assets: [incoming.id], links: [])) }
         tell(.assetChanged(incoming.id))
         return true
     }

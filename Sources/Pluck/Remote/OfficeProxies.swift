@@ -639,7 +639,7 @@ final class OfficeProxies {
             let look = OfficeLook.look(for: source, setting: setting, ffprobe: ffprobe)
             let cube = look?.file()
             var common = ["-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-f", demuxer, "-i", source.path,
-                          "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0",
+                          "-map", "0:v:0"] + Converting.soundMaps(source, ffprobe: ffprobe) + ["-map_metadata", "0",
                           "-vf", (cube.map { "lut3d=file='\($0.path)'," } ?? "") + "scale=-2:'min(\(format.height),ih)'"]
             if let look, cube != nil { common += ["-metadata", "comment=" + OfficeLook.tagPrefix + look.name] }
             if let timecode { common += ["-timecode", timecode] }
@@ -779,24 +779,9 @@ final class OfficeProxies {
         }
         let sound = info.audioChannels > 0 ? (try? raw.audio()) ?? nil : nil
         if info.audioChannels > 0 && sound == nil { return false }
-        var arguments = ["-nostdin", "-y", "-loglevel", "error", "-i", picture.path]
-        if let sound {
-            // AAC up to stereo in the small formats; more channels (a camera's 4 to 16) as PCM, which keeps every one.
-            let pcm = format == .prores || info.audioChannels > 2
-            arguments += ["-i", sound.path, "-map", "0:v:0", "-map", "1:a:0", "-c:a"] + (pcm ? ["pcm_s16le"] : ["aac", "-b:a", format == .stream ? "128k" : "192k"])
-        }
-        arguments += ["-c:v", "copy"]
-        if let timecode = info.timecode { arguments += ["-timecode", timecode] }
-        let reel = ["reel_name", "reel_id_full", "reel_id"].lazy.compactMap { info.meta[$0] }.first { !$0.isEmpty }
-        arguments += ["-metadata:s:v:0", "reel_name=" + (reel ?? source.deletingPathExtension().lastPathComponent), "-f", "mov", partial.path]
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: ffmpeg)
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return false }
-        process.waitUntilExit()
-        if process.terminationStatus != 0 {
+        // AAC up to stereo in the small formats; more channels (a camera's 4 to 16) as PCM, which keeps every one.
+        let soundCodec = format == .prores || info.audioChannels > 2 ? ["pcm_s16le"] : ["aac", "-b:a", format == .stream ? "128k" : "192k"]
+        if !RawExport.combine(picture, sound: sound, soundCodec: soundCodec, timecode: info.timecode, reel: RawExport.reel(info, clip: source), to: partial, ffmpeg: ffmpeg) {
             try? FileManager.default.removeItem(at: partial)
             return false
         }

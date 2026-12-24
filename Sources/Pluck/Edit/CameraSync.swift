@@ -2406,7 +2406,8 @@ enum CameraSync {
         if let x = a.timecode, let y = b.timecode {
             // (Record-run timecode carries on across a pause too: the files' own dates must also follow on.)
             if let p = a.created, let q = b.created, abs(q.timeIntervalSince(p) - a.duration) > 10 { return false }
-            return abs(y - (x + a.duration)) < 0.05
+            // (Past midnight timecode starts over.)
+            return abs((y - (x + a.duration)).remainder(dividingBy: 86400)) < 0.05
         }
         guard let x = a.created, let y = b.created, !a.clockFromFile, !b.clockFromFile else { return false }
         return abs(y.timeIntervalSince(x) - a.duration) < 2 && a.name.prefix(4).uppercased() == b.name.prefix(4).uppercased()

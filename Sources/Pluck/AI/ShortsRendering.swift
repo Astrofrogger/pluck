@@ -26,23 +26,17 @@ extension AIStudio {
                 let folder = Converting.outputFolder(in: file.deletingLastPathComponent(),
                                                      name: file.deletingPathExtension().lastPathComponent + String(localized: " (shorts)"))
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                defer { rmdir(folder.path) }     // (only goes when it's empty: nothing was made)
                 for (index, moment) in moments.enumerated() {
                     item.aiStatus = String(localized: "Making short \(index + 1) of \(moments.count)…")
                     item.aiProgress = 0
                     try await renderShort(moment, number: index + 1, from: file, size: size, transcript: transcript,
                                           options: options, into: folder, item: item)
                 }
-                item.aiStatus = nil
-                item.aiProgress = nil
+                finishJob(item)
                 NSWorkspace.shared.activateFileViewerSelecting([folder])
-            } catch is CancellationError {
             } catch {
-                item.aiStatus = nil
-                item.aiProgress = nil
-                let alert = NSAlert()
-                alert.messageText = String(localized: "Shorts couldn’t be made from “\(item.title)”")
-                alert.informativeText = error.localizedDescription
-                alert.runModal()
+                failJob(item, error, title: String(localized: "Shorts couldn’t be made from “\(item.title)”"))
             }
         }
     }
@@ -81,11 +75,19 @@ extension AIStudio {
 
         let name = "\(number) - \(Folders.sanitize(moment.title))"
         let output = Converting.outputURL(folder: folder.path, name: name, fileExtension: "mp4")
-        try await ffmpeg(["-y", "-v", "error", "-progress", "pipe:1", "-nostats",
-                          "-ss", String(moment.start), "-t", String(duration), "-i", file.path,
-                          "-filter_complex", graph, "-map", "[out]", "-map", "0:a?",
-                          "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-r", "30",
-                          "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output.path],
+        try await ffmpeg(Shorts.arguments(moment, of: file, graph: await inSDR(graph, from: file), sound: await soundMaps(file)) + [output.path],
                          failure: Converting.Failure.noVideo, duration: duration, item: item)
+    }
+}
+
+extension Shorts {
+    /// ffmpeg's arguments for one short (the output comes after them), at the video's own frame rate: the apps
+    /// take up to 60, and 25 or 50 made into 30 stutters.
+    static func arguments(_ moment: Moment, of file: URL, graph: String, sound: [String] = ["-map", "0:a?"]) -> [String] {
+        ["-y", "-v", "error", "-progress", "pipe:1", "-nostats",
+         "-ss", String(moment.start), "-t", String(moment.end - moment.start), "-i", file.path,
+         "-filter_complex", graph, "-map", "[out]"] + sound + [
+         "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-fpsmax", "60",
+         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
     }
 }

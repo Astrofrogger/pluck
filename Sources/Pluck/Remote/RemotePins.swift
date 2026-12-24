@@ -85,11 +85,16 @@ final class RemotePins {
         guard ProxySync.isSafe(path) || path.isEmpty else { throw OfficeLink.Failure.garbled }
         let folder = Self.defaultFolder.appendingPathComponent(Folders.sanitize(share.name.isEmpty ? share.id : share.name), isDirectory: true)
             .appendingPathComponent(originals ? String(localized: "Originals") : String(localized: "Proxies"), isDirectory: true)
-        let pin = Pin(share: share.id, shareName: share.name, path: path, originals: originals, limit: limit, destination: folder.path,
+        var pin = Pin(share: share.id, shareName: share.name, path: path, originals: originals, limit: limit, destination: folder.path,
                       office: client.office?.officeKey)
         let entries = try await wanted(pin)
         if originals, let first = entries.first {
             _ = try await client.fileData(share: share.id, path: first.path, kind: .original, offset: 0, length: 1)
+        }
+        // (What other pins, or this one before, keep here already isn't fetched again.)
+        var known = Set<String>()
+        pin.here = pins.filter { $0.share == pin.share && $0.destination == pin.destination }.flatMap(\.here).filter {
+            (path.isEmpty || $0.path == path || $0.path.hasPrefix(path + "/")) && known.insert($0.proxy).inserted
         }
         pins.removeAll { $0.share == share.id && $0.path == path && $0.originals == originals }
         pins.append(pin)

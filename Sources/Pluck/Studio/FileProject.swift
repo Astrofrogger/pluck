@@ -26,8 +26,16 @@ extension ProjectModel {
     /// Editor kept of it before (its saved edit, look and subtitles, when it's still the same
     /// file). Not undoable: it's where the edit starts.
     func prepareFile() async {
-        guard let path = project.origin, project.clips.isEmpty else { return }
+        guard let path = project.origin else { return }
         let file = URL(fileURLWithPath: path)
+        // Made again under the same name since, and nothing done to it here: the whole file as it is now.
+        if project.clips.count == 1, let clip = project.clips.first, !canUndo, clip.start == 0, clip.look == nil, clip.freeze == nil,
+           project.modified.timeIntervalSince(project.created) < 3,
+           let changed = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date, changed > project.modified {
+            let length = await self.length(of: file)
+            if length > 0, abs(length - clip.end) > 0.02, project.clips == [clip] { setUp { $0.clips[0].end = length; $0.created = .now } }
+        }
+        guard project.clips.isEmpty else { return }
         let length = await self.length(of: file)
         guard length > 0, project.clips.isEmpty else { return }
         let old = OldEdit(file: file)

@@ -14,7 +14,20 @@ enum RawTools {
         guard let manager = AppDelegate.shared?.manager else { return }
         ffmpeg = manager.tool("ffmpeg")
         ffprobe = manager.tool("ffprobe")
+        _ = leftovers
     }
+
+    /// Once a run: frame and sound files a Pluck that crashed left behind (a day old, so not one of a Pluck running now).
+    private static let leftovers: Void = {
+        Task.detached(priority: .background) {
+            let folder = FileManager.default.temporaryDirectory
+            for file in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            where file.lastPathComponent.hasPrefix("pluck-raw-") {
+                let changed = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .now
+                if changed < .now.addingTimeInterval(-86400) { try? FileManager.default.removeItem(at: file) }
+            }
+        }
+    }()
 
     nonisolated(unsafe) static var ffmpeg: String?
     nonisolated(unsafe) static var ffprobe: String?
@@ -89,9 +102,17 @@ final class MovieSource: RawSource, @unchecked Sendable {
         }
         info.meta["Container"] = url.pathExtension.uppercased()
         info.timecode = Self.startTimecode(asset)
-        info.audioChannels = asset.tracks(withMediaType: .audio).isEmpty ? 0 : 2
+        info.audioChannels = Self.channels(asset)
         RawPictures.exposureInfo(&info)
         self.info = info
+    }
+
+    /// The channels in its sound (the widest track's; 0 without sound).
+    static func channels(_ asset: AVURLAsset) -> Int {
+        asset.tracks(withMediaType: .audio).map { track in
+            track.formatDescriptions.first.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0 as! CMAudioFormatDescription) }
+                .map { Int($0.pointee.mChannelsPerFrame) } ?? 2
+        }.max() ?? 0
     }
 
     private static func fourCC(_ code: FourCharCode) -> String {
@@ -100,7 +121,7 @@ final class MovieSource: RawSource, @unchecked Sendable {
     }
 
     /// The movie's own timecode (its timecode track's first frame), as "HH:MM:SS:FF".
-    private static func startTimecode(_ asset: AVURLAsset) -> String? {
+    static func startTimecode(_ asset: AVURLAsset) -> String? {
         startFrame(asset).map { RawPlayer.timecode($0.frame, rate: $0.rate, dropFrame: $0.dropFrame) }
     }
 

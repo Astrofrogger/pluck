@@ -247,13 +247,48 @@ final class RemoteResolve {
     // MARK: - Starting
 
     /// A new project the host builds from a shared folder's originals, opened here with the local proxies.
-    func build(share: String, path: String) async throws {
+    @discardableResult
+    func build(share: String, path: String) async throws -> String {
         step = String(localized: "The host Mac is building the project…")
         defer { step = nil }
         let answer = try await client.ask("resolveBuild", ["share": share, "path": path], timeout: 1800)
         guard let project = (answer["project"] as? [String: Any]).flatMap(HostProject.init) else { throw OfficeLink.Failure.garbled }
         try await open(project, version: project.latest)
         try await refresh()
+        return project.id
+    }
+
+    // MARK: - Which host project the open one is
+
+    private static let openedKey = "editAnywhereResolveOpened"
+    /// Host project id → its names in DaVinci Resolve here (opened from the office, or sent from here).
+    private var opened: [String: [String]] { UserDefaults.standard.dictionary(forKey: Self.openedKey) as? [String: [String]] ?? [:] }
+
+    private func remember(_ name: String, as id: String) {
+        UserDefaults.standard.set(Self.remembered(opened, name, as: id), forKey: Self.openedKey)
+    }
+
+    nonisolated static func remembered(_ opened: [String: [String]], _ name: String, as id: String) -> [String: [String]] {
+        var known = opened.mapValues { $0.filter { $0 != name } }.filter { !$0.value.isEmpty }
+        known[id, default: []].append(name)
+        return known
+    }
+
+    /// Whether the project open here is another one than host project `id`, as far as this Mac knows.
+    nonisolated static func isOther(_ open: String, than id: String, opened: [String: [String]]) -> Bool {
+        opened[id].map { !$0.contains(open) } ?? opened.values.contains { $0.contains(open) }
+    }
+
+    /// The open project's name when it isn't `project` (looked up now).
+    func otherOpen(than project: HostProject) async -> String? {
+        await readLocal()
+        return local.flatMap { Self.isOther($0.project, than: project.id, opened: opened) ? $0.project : nil }
+    }
+
+    /// The host project the open one is, when this Mac may send to it.
+    var openProject: HostProject? {
+        guard let local else { return nil }
+        return projects.first { opened[$0.id]?.contains(local.project) == true && ($0.holder == nil || $0.mine) }
     }
 
     /// A version of a host project imported into Resolve here, its proxies linked to this Mac's.
@@ -262,7 +297,8 @@ final class RemoteResolve {
         defer { step = nil }
         let file = try await download(project, version: version)
         defer { try? FileManager.default.removeItem(at: file) }
-        _ = try await RemoteResolveScript.run(["action": "open", "drp": file.path, "name": project.name])
+        let opened = try await RemoteResolveScript.run(["action": "open", "drp": file.path, "name": project.name])
+        if let name = opened["project"] as? String { remember(name, as: project.id) }
         for (_, root) in await roots() { _ = try await link(root) }
         await readLocal()
     }
@@ -302,9 +338,9 @@ final class RemoteResolve {
     }
 
     /// The project open in Resolve here sent as the newest version of `project` (nil: a new project).
-    /// `keep`: stays checked out to this Mac. Returns the project's id and the version made.
+    /// `keep`: stays checked out to this Mac. `share`: a new project's. Returns the project's id and the version made.
     @discardableResult
-    func checkIn(_ project: HostProject?, keep: Bool) async throws -> (id: String, version: Int) {
+    func checkIn(_ project: HostProject?, keep: Bool, share: String? = nil) async throws -> (id: String, version: Int) {
         step = String(localized: "Sending the project…")
         defer { step = nil }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Pluck Resolve", isDirectory: true)
@@ -324,10 +360,13 @@ final class RemoteResolve {
         var arguments: [String: Any] = ["token": token, "size": data.count, "keep": keep,
                                         "name": project?.name ?? exported["project"] as? String ?? "Project"]
         if let project { arguments["id"] = project.id }
-        if project == nil, let share = await roots().first?.manifest.share { arguments["share"] = share }
+        if project == nil {
+            if let share { arguments["share"] = share } else if let first = await roots().first { arguments["share"] = first.manifest.share }
+        }
         let answer = try await client.ask("resolveCheckin", arguments)
         try await refresh()
         guard let id = (answer["project"] as? [String: Any])?["id"] as? String, let version = answer["version"] as? Int else { throw OfficeLink.Failure.garbled }
+        if let name = exported["project"] as? String { remember(name, as: id) }
         return (id, version)
     }
 
@@ -359,7 +398,9 @@ final class RemoteResolve {
     /// Sends the open project as a new version of `project` (kept checked out) and queues a render of
     /// exactly that version, with which local proxy stands for which original. With a pre-flight `plan`: its files
     /// only on this Mac are sent first, and its path map goes with the render; `anyway`: missing fonts and effects don't stop it.
-    func render(_ project: HostProject?, timeline: String, preset: String, plan: RemoteMissing.Plan? = nil, anyway: Bool = false) async throws {
+    /// Returns the host project's id.
+    @discardableResult
+    func render(_ project: HostProject?, timeline: String, preset: String, plan: RemoteMissing.Plan? = nil, anyway: Bool = false) async throws -> String {
         await readLocal()
         guard let local else { throw OfficeLink.Failure.office(String(localized: "No project is open in DaVinci Resolve.")) }
         var proxies = plan?.proxies ?? []
@@ -381,7 +422,8 @@ final class RemoteResolve {
             // (LUTs and comp files at their own paths: nothing in the path map, the grade and comp read them as they are.)
             try await RemoteMissing.send(plan.placed, hashes: plan.hashes, client: client, progress: progress)
         }
-        let made = try await checkIn(project, keep: true)
+        // (A new project goes with the share most of its footage is from.)
+        let made = try await checkIn(project, keep: true, share: RemoteMissing.target(proxies: proxies, share: nil, mac: "")?.share)
         step = String(localized: "Adding to the queue…")
         defer { step = nil }
         var arguments: [String: Any] = ["id": made.id, "version": made.version, "timeline": timeline, "preset": preset,
@@ -397,6 +439,7 @@ final class RemoteResolve {
         _ = try await client.ask("resolveRender", arguments)
         try await refresh()
         follow()
+        return made.id
     }
 
     func cancel(_ item: QueueItem) async throws {

@@ -293,12 +293,16 @@ extension EditSelfTest {
 
     /// The viewer's frame as 8 × 8 cells of RGB (0–255), the file's own numbers.
     static func previewCells(_ model: ProjectModel, at seconds: Double) async -> [Int] {
+        await previewCells(model, at: CMTime(seconds: seconds, preferredTimescale: 600))
+    }
+
+    static func previewCells(_ model: ProjectModel, at time: CMTime) async -> [Int] {
         guard let item = model.player.currentItem else { return [] }
         let generator = AVAssetImageGenerator(asset: item.asset)
         generator.videoComposition = item.videoComposition
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
-        guard let image = try? await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)).image else { return [] }
+        guard let image = try? await generator.image(at: time).image else { return [] }
         let width = image.width, height = image.height
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard let space = image.colorSpace ?? CGColorSpace(name: CGColorSpace.itur_709),

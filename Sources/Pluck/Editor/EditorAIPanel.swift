@@ -213,10 +213,8 @@ struct EditorAIPanel<Model: FileEditing>: View {
                 else if id.hasPrefix("k"), let index = Int(id.dropFirst()), points.indices.contains(index) { points[index] = response.targetText }
             }
             var updated = transcript
-            var all = updated.translations ?? [:]
-            all[target] = Transcript.Translation(lines: lines, summary: summary, keyPoints: transcript.keyPoints == nil ? nil : points)
-            updated.translations = all
-            TranscriptStore.save(updated)
+            let translation = Transcript.Translation(lines: lines, summary: summary, keyPoints: transcript.keyPoints == nil ? nil : points)
+            TranscriptStore.update(&updated) { $0.translations = ($0.translations ?? [:]).merging([target: translation]) { $1 } }
             self.transcript = updated
         } catch {
             jobs.translateProblem = error.localizedDescription

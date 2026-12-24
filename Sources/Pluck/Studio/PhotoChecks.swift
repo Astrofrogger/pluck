@@ -25,7 +25,10 @@ struct PhotoCheck: Codable, Hashable {
 @Observable
 final class PhotoChecks {
     static let shared = PhotoChecks()
+    /// (Shown at most twice a second while many are looked at: `arrived` holds the ones between.)
     private(set) var checks: [String: PhotoCheck] = [:]
+    @ObservationIgnored private var arrived: [String: PhotoCheck] = [:]
+    @ObservationIgnored private var shownAt = Date.distantPast
     @ObservationIgnored private var waiting: [String] = []
     @ObservationIgnored private var running = false
     @ObservationIgnored private var saveScheduled = false
@@ -49,24 +52,60 @@ final class PhotoChecks {
 
     func check(_ path: String) -> PhotoCheck? { checks[path] }
 
-    /// Looks at these photos (the ones not seen yet), one after the other, in the background.
-    func enqueue(_ paths: [String]) {
+    /// Made-up checks (tests); nil: taken away.
+    func testPut(_ put: [String: PhotoCheck?]) { for (path, check) in put { checks[path] = check } }
+
+    /// How many of these are still to be looked at.
+    func left(of paths: [String]) -> Int {
+        _ = round
+        let still = Set(waiting + (now.map { [$0] } ?? []))
+        return still.isEmpty ? 0 : paths.filter(still.contains).count
+    }
+    /// The one being looked at, and a count that goes up as they're done (views showing how many are left follow it).
+    @ObservationIgnored private var now: String?
+    private var round = 0
+
+    /// Looks at these photos (the ones not seen yet), one after the other, in the background; `first`: before any waiting already.
+    func enqueue(_ paths: [String], first: Bool = false) {
+        if first, !waiting.isEmpty {
+            let wanted = Set(paths)
+            waiting = waiting.filter(wanted.contains) + waiting.filter { !wanted.contains($0) }
+        }
         let queued = Set(waiting)
-        let new = paths.filter { checks[$0] == nil && !queued.contains($0) }
+        let new = paths.filter { checks[$0] == nil && arrived[$0] == nil && !queued.contains($0) }
         guard !new.isEmpty else { return }
-        waiting.append(contentsOf: new)
+        waiting.insert(contentsOf: new, at: first ? 0 : waiting.count)
         guard !running else { return }
         running = true
         Task {
             while !waiting.isEmpty {
                 let path = waiting.removeFirst()
-                if let found = await Task.detached(priority: .utility, operation: { Self.look(at: path) }).value {
-                    checks[path] = found
-                    scheduleSave()
-                }
+                now = path
+                if let found = await Task.detached(priority: .utility, operation: { Self.look(at: path) }).value { arrived[path] = found }
+                now = nil
+                if waiting.isEmpty || Date.now.timeIntervalSince(shownAt) > 0.5 { show() }
             }
             running = false
         }
+    }
+
+    private func show() {
+        shownAt = .now
+        round += 1
+        guard !arrived.isEmpty else { return }
+        checks.merge(arrived) { _, new in new }
+        arrived = [:]
+        scheduleSave()
+    }
+
+    /// Files moved through Pluck: what was found in them goes along.
+    func relocate(_ moved: (String) -> String?, one: String?) {
+        let found = (one.map { [$0] } ?? Array(checks.keys)).compactMap { key in checks[key] == nil ? nil : moved(key).map { (key, $0) } }
+        guard !found.isEmpty else { return }
+        var checks = checks
+        for (old, new) in found { checks[new] = checks.removeValue(forKey: old) }
+        self.checks = checks
+        scheduleSave()
     }
 
     private func scheduleSave() {

@@ -33,6 +33,8 @@ final class SearchSession: Identifiable {
     let query: String
     var kind: Kind
     var phase: Phase = .loading
+    /// Why it failed, when it isn't the connection.
+    var problem: String?
     var results: [SearchResult] = []
     /// Results added to the download list from this search.
     var added: Set<SearchResult.ID> = []

@@ -52,6 +52,14 @@ final class ProjectExports {
     private(set) var batchDone = 0
 
     @ObservationIgnored private var task: Task<Void, Never>?
+    /// The file being written.
+    @ObservationIgnored private var writing: URL?
+
+    /// Pluck quits: ffmpeg ends with it, and leaves no half file.
+    private func quit() {
+        stopAll()
+        if let writing { try? FileManager.default.removeItem(at: EditorExport.partial(writing)) }
+    }
 
     /// How many exports wait behind the one running.
     var queued: Int { pending.count }
@@ -125,6 +133,8 @@ final class ProjectExports {
         output = nil
         problem = nil
         let missing = jobs.reduce(into: Set<String>()) { $0.formUnion(ProjectModel.missingFiles(in: $1.project)) }
+            // (The sound alone needs no LUT.)
+            .filter { !audioOnly || !$0.lowercased().hasSuffix(".cube") }
         guard missing.isEmpty else {
             let names = missing.map { ($0 as NSString).lastPathComponent }.sorted()
             problem = String(localized: "Offline: \(names.prefix(3).formatted(.list(type: .and)))\(names.count > 3 ? "…" : "")")
@@ -133,12 +143,19 @@ final class ProjectExports {
         progress = 0
         let folder = UserDefaults.standard.string(forKey: Prefs.downloadPath) ?? NSHomeDirectory() + "/Downloads"
         try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        // (Quitting asks first, by this.)
+        let work = "projectExport-\(ObjectIdentifier(self).hashValue)"
+        AppDelegate.runningWork[work] = String(localized: "A video is being exported. It won’t be finished.")
+        let quitting = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated { self?.quit() }
+        }
         task = Task {
             var made: [URL] = []
             for (number, job) in jobs.enumerated() {
                 guard !Task.isCancelled else { break }
                 let output = EditorExport.reserve(folder: folder, name: job.name,
                                                   fileExtension: audioOnly ? settings.audioFile.rawValue : settings.container.fileExtension)
+                writing = output
                 let done = await render(job.project, to: output, settings: settings, audioOnly: audioOnly, size: size, fps: fps,
                                         lengths: lengths, ffmpeg: ffmpeg, ffprobe: ffprobe) { value in
                     self.progress = (Double(number) + value) / Double(jobs.count)
@@ -152,6 +169,9 @@ final class ProjectExports {
             }
             manager.saveHistory()
             Self.announce(made, total: jobs.count, problem: problem, cancelled: Task.isCancelled, manager: manager)
+            AppDelegate.runningWork[work] = nil
+            NotificationCenter.default.removeObserver(quitting)
+            writing = nil
             progress = nil
             task = nil
             batchDone += 1
@@ -316,10 +336,13 @@ final class ProjectExports {
 
     /// A keyframed clip's frames (drawn by `ProjectKeyframeRender`), untagged like the clips' own (else
     /// ffmpeg converts them from 709 to meet them, shifting their colours).
-    nonisolated static func keyedSteps(rate: String, width: Int, height: Int) -> [String] {
+    nonisolated static func keyedSteps(rate: String, width: Int, height: Int, frames: Int) -> [String] {
         ["setparams=range=unknown:color_primaries=unknown:color_trc=unknown:colorspace=unknown", "fps=\(rate)",
-         "scale=\(width):\(height)", "setsar=1", "setpts=PTS-STARTPTS"]
+         "scale=\(width):\(height)", "setsar=1", "setpts=PTS-STARTPTS", exactly(frames)]
     }
+
+    /// This many frames, the last one again if there's one too few.
+    nonisolated private static func exactly(_ frames: Int) -> String { "tpad=stop=1:stop_mode=clone,trim=end_frame=\(frames)" }
 
     /// Volume keyframes as an envelope on the sound (after its speed change: the stream's time is
     /// the timeline's, `offset` seconds before the clip's start).
@@ -340,10 +363,10 @@ final class ProjectExports {
                                               blended: [Int: URL] = [:], keyed: [UUID: URL] = [:]) -> [String] {
         let width = Int(size.width) / 2 * 2, height = Int(size.height) / 2 * 2
         let rate = EditorRenderSettings.rate(fps), pixelFormat = settings.pixelFormat
-        func number(_ value: Double) -> String { String(format: "%.4f", value) }
+        func number(_ value: Double) -> String { String(format: "%.6f", value) }
         // The files, each opened where it's first needed. A clip earlier in a file than the one
         // before it opens the file again (seeking there), so ffmpeg never holds the frames in between.
-        // (A clip's picture and sound share one.)
+        // (A clip's picture and sound share one. Opened a hair early: a file's own times are rounded, to a millisecond in some.)
         var opened: [(path: String, from: Double, to: Double, last: Double)] = []
         func input(_ path: String, _ start: Double, _ end: Double) -> (index: Int, from: Double) {
             if let i = opened.lastIndex(where: { $0.path == path && ($0.to <= start + 0.001 || $0.last == start) }) {
@@ -351,22 +374,28 @@ final class ProjectExports {
                 opened[i].last = start
                 return (i, opened[i].from)
             }
-            opened.append((path, start, end, start))
-            return (opened.count - 1, start)
+            opened.append((path, max(start - ClipLook.early, 0), end, start))
+            return (opened.count - 1, opened[opened.count - 1].from)
         }
         var graph: [String] = []
         let clips = project.clips
         // Dissolves take frames from either side of the cut (as the preview does).
-        let overlap = ProjectModel.dissolveOverlaps(clips, lengths: lengths)
-        var segments: [(video: String, audio: String, length: Double)] = []
+        let frames = ProjectFrames(clips, lengths: lengths, fps: fps), overlap = frames.overlap
+        // The picture in whole frames, the sound to the sample: each on its own, so neither waits for the other.
+        func sample(_ seconds: Double) -> Int { Int((seconds * 48_000).rounded()) }
+        var segments: [(video: String, audio: String)] = []
+        var clipStart = 0.0
         for (k, clip) in clips.enumerated() {
+            let at = clipStart
+            clipStart += clip.length
             // The frames either side of one cut only: its two clips' pictures.
-            if let taps, k != taps.into - 1, k != taps.into { segments.append(("", "", 0)); continue }
+            if let taps, k != taps.into - 1, k != taps.into { segments.append(("", "")); continue }
             let kinds = streams[clip.path] ?? []
             let before = overlap[k], after = k + 1 < clips.count ? overlap[k + 1] : 0
             let start = clip.start - before * clip.speed, end = clip.end + after * clip.speed
-            let length = clip.length + before + after
-            if !audioOnly {
+            let part = frames.segments[k]
+            // (A clip shorter than a frame can fall between two: no picture.)
+            if !audioOnly, part.count > 0 {
                 if kinds.contains("video") {
                     // Stabilized clips' pictures come from their steadied copies.
                     let copy = clip.look?.stabilize == true ? Stabilizer.copy(for: clip.path)?.path : nil
@@ -374,33 +403,33 @@ final class ProjectExports {
                     var finish: [String] = []
                     if k > 0, let dip = clips[k - 1].dipOut {
                         let half = min(dip.length / 2, clip.length / 2)
-                        finish.append("fade=t=in:st=\(number(before)):d=\(number(half)):color=\(dip.white ? "white" : "black")")
+                        finish.append("fade=t=in:st=\(number(max(part.before, 0))):d=\(number(half)):color=\(dip.white ? "white" : "black")")
                     }
                     if let dip = clip.dipOut {
                         let half = min(dip.length / 2, clip.length / 2)
-                        finish.append("fade=t=out:st=\(number(before + max(clip.length - half, 0))):d=\(number(half)):color=\(dip.white ? "white" : "black")")
+                        finish.append("fade=t=out:st=\(number(max(part.before + clip.length - half, 0))):d=\(number(half)):color=\(dip.white ? "white" : "black")")
                     }
                     if let file = keyed[clip.id] {
                         // Placed frame by frame (keyframes), at the export's size already.
-                        let (v, _) = input(file.path, 0, length)
-                        graph.append("[\(v):v:0]" + (Self.keyedSteps(rate: rate, width: width, height: height) + finish + ["format=\(pixelFormat)"]).joined(separator: ",") + "[v\(k)]")
+                        let (v, _) = input(file.path, 0, Double(part.count) / frames.fps)
+                        graph.append("[\(v):v:0]" + (Self.keyedSteps(rate: rate, width: width, height: height, frames: part.count) + finish + ["format=\(pixelFormat)"]).joined(separator: ",") + "[v\(k)]")
                     } else if let freeze = clip.freeze {
                         // One frame, held for the clip's length.
                         let (v, from) = input(copy ?? clip.path, freeze, freeze + 1)
-                        graph += ClipLook.ffmpegChain(input: "[\(v):v:0]", start: freeze - from, end: freeze - from + 1, length: length,
+                        graph += ClipLook.ffmpegChain(input: "[\(v):v:0]", start: freeze - from, end: freeze - from + 1, length: Double(part.count) / frames.fps, frames: part.count,
                                                       look: clip.look, k: k, width: width, height: height, rate: rate,
-                                                      steadied: copy != nil, finish: finish, hold: length, path: clip.path, pixelFormat: pixelFormat)
+                                                      steadied: copy != nil, finish: finish, hold: Double(part.count) / frames.fps, path: clip.path, pixelFormat: pixelFormat)
                     } else {
                         let (v, from) = input(copy ?? clip.path, max(start, 0), end)
-                        graph += ClipLook.ffmpegChain(input: "[\(v):v:0]", start: start - from, end: end - from,
-                                                      length: length, look: clip.look, k: k, width: width, height: height, rate: rate,
+                        graph += ClipLook.ffmpegChain(input: "[\(v):v:0]", start: clip.start - part.before * clip.speed - from, end: end - from,
+                                                      length: Double(part.count) / frames.fps, frames: part.count, look: clip.look, k: k, width: width, height: height, rate: rate,
                                                       steadied: copy != nil, finish: finish, path: clip.path, pixelFormat: pixelFormat)
                     }
                 } else {
-                    graph.append("color=black:s=\(width)x\(height):r=\(rate):d=\(number(length)),format=\(pixelFormat)[v\(k)]")
+                    graph.append("color=black:s=\(width)x\(height):r=\(rate),trim=end_frame=\(part.count),format=\(pixelFormat)[v\(k)]")
                 }
             }
-            if taps != nil { segments.append(("[v\(k)]", "", 0)); continue }
+            if taps != nil { segments.append(("[v\(k)]", "")); continue }
             var audio: String
             // Its own sound, unless it was taken off to a track of its own or it's a held frame.
             if kinds.contains("audio"), clip.ownAudio != false, clip.freeze == nil {
@@ -410,7 +439,7 @@ final class ProjectExports {
                 if clip.speed != 1 { audio += "," + tempo(clip.speed) }
                 audio += Self.volumeKeys(clip, offset: before)
             } else {
-                audio = "anullsrc=r=48000:cl=stereo,atrim=duration=\(number(length))"
+                audio = "anullsrc=r=48000:cl=stereo"
             }
             let fade = fades(clip.fadeIn, clip.fadeOut, over: clip.length)
             if fade.in > 0 { audio += ",afade=t=in:st=\(number(before)):d=\(number(fade.in))" }
@@ -418,15 +447,16 @@ final class ProjectExports {
             // A transition's sound cut at the cut: silent on the far side of it (the two then added, unfaded).
             if before > 0, clip.transitionIn?.sound == .cut { audio += ",volume=0:enable='lt(t,\(number(before)))'" }
             if after > 0, clips[k + 1].transitionIn?.sound == .cut { audio += ",volume=0:enable='gte(t,\(number(before + clip.length)))'" }
-            graph.append(audio + ",aformat=sample_rates=48000:channel_layouts=stereo[a\(k)]")
-            segments.append(("[v\(k)]", "[a\(k)]", length))
+            let samples = sample(at + clip.length + after) - sample(at - before)
+            graph.append(audio + ",aformat=sample_rates=48000:channel_layouts=stereo,apad,atrim=end_sample=\(samples)[a\(k)]")
+            segments.append((audioOnly || part.count == 0 ? "" : "[v\(k)]", "[a\(k)]"))
         }
         if let taps {
             // The outgoing clip's last frames and the incoming one's first, for `blend`.
-            let blend = overlap[taps.into] * 2, tail = clips[taps.into - 1].length + overlap[taps.into - 1] + overlap[taps.into]
+            let blend = frames.segments[taps.into].blend, tail = frames.segments[taps.into - 1].count
             let tag = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
-            graph.append("[v\(taps.into - 1)]trim=start=\(number(max(tail - blend, 0))),setpts=PTS-STARTPTS,\(tag)[ta]")
-            graph.append("[v\(taps.into)]trim=duration=\(number(blend)),setpts=PTS-STARTPTS,\(tag)[tb]")
+            graph.append("[v\(taps.into - 1)]trim=start_frame=\(max(tail - blend, 0)),setpts=PTS-STARTPTS,\(tag)[ta]")
+            graph.append("[v\(taps.into)]trim=end_frame=\(blend),setpts=PTS-STARTPTS,\(tag)[tb]")
             var inputs: [String] = []
             for file in opened {
                 if file.from > 0 { inputs += ["-ss", number(file.from)] }
@@ -438,46 +468,44 @@ final class ProjectExports {
                     "-map", "[ta]"] + prores + [taps.a.path, "-map", "[tb]"] + prores + [taps.b.path]
         }
         // Runs of clips cut together, joined to the next run by a dissolve.
-        var runs: [(video: String, audio: String, length: Double, overlap: Double)] = []
+        var runs: [(video: String, audio: String, first: Int, frames: Int)] = []
         var start = 0
         for k in 1...clips.count where k == clips.count || overlap[k] > 0 {
-            let run = segments[start..<k]
+            let run = segments[start..<k], pictures = run.map(\.video).filter { !$0.isEmpty }
             let label = "r\(runs.count)"
-            if run.count == 1 {
-                runs.append((run.first!.video, run.first!.audio, run.first!.length, overlap[start]))
-            } else {
-                let joined = run.map { (audioOnly ? "" : $0.video) + $0.audio }.joined()
-                graph.append("\(joined)concat=n=\(run.count):v=\(audioOnly ? 0 : 1):a=1\(audioOnly ? "" : "[\(label)v]")[\(label)a]")
-                runs.append(("[\(label)v]", "[\(label)a]", run.reduce(0) { $0 + $1.length }, overlap[start]))
-            }
+            // Picture and sound joined each on its own: together, the shorter of the two waits at every cut.
+            if pictures.count > 1 { graph.append("\(pictures.joined())concat=n=\(pictures.count):v=1:a=0,fps=\(rate)[\(label)v]") }
+            if run.count > 1 { graph.append("\(run.map(\.audio).joined())concat=n=\(run.count):v=0:a=1[\(label)a]") }
+            runs.append((pictures.count > 1 ? "[\(label)v]" : pictures.first ?? "", run.count > 1 ? "[\(label)a]" : run.first!.audio,
+                         start, frames.segments[start..<k].reduce(0) { $0 + $1.count }))
             start = k
         }
-        var video = runs[0].video, audio = runs[0].audio, length = runs[0].length
-        // Where each run starts (its first clip has the transition into it).
-        let firsts = [0] + (1..<max(clips.count, 1)).filter { overlap[$0] > 0 }
+        var video = runs[0].video, audio = runs[0].audio, made = runs[0].frames
         for (r, run) in runs.enumerated().dropFirst() {
-            let blend = run.overlap * 2
+            // The run's first clip has the transition into it.
+            let blend = frames.segments[run.first].blend, seconds = Double(blend) / frames.fps
             if !audioOnly {
-                let transition = clips[firsts[r]].transitionIn ?? ProjectTransition(kind: .dissolve, length: blend)
-                let offset = max(length - blend, 0)
-                if let file = blended[firsts[r]] {
+                let transition = clips[run.first].transitionIn ?? ProjectTransition(kind: .dissolve, length: seconds)
+                let offset = max(made - blend, 0)
+                if let file = blended[run.first] {
                     // Drawn by `blend` (as the viewer draws it): A up to the overlap, those frames, then the rest of B.
-                    let (i, _) = input(file.path, 0, blend)
-                    graph.append("\(video)trim=end=\(number(offset)),setpts=PTS-STARTPTS[xp\(r)]")
+                    let (i, _) = input(file.path, 0, seconds)
+                    graph.append("\(video)trim=end_frame=\(offset),setpts=PTS-STARTPTS[xp\(r)]")
                     // Untagged like the clips' frames (else ffmpeg converts it from 709 to meet them, shifting its colours).
                     graph.append("[\(i):v:0]setparams=range=unknown:color_primaries=unknown:color_trc=unknown:colorspace=unknown,fps=\(rate),"
-                                 + "scale=\(width):\(height),setsar=1,format=\(pixelFormat),setpts=PTS-STARTPTS[xm\(r)]")
-                    graph.append("\(run.video)trim=start=\(number(blend)),setpts=PTS-STARTPTS[xn\(r)]")
+                                 + "scale=\(width):\(height),setsar=1,format=\(pixelFormat),setpts=PTS-STARTPTS,\(Self.exactly(blend))[xm\(r)]")
+                    graph.append("\(run.video)trim=start_frame=\(blend),setpts=PTS-STARTPTS[xn\(r)]")
                     graph.append("[xp\(r)][xm\(r)][xn\(r)]concat=n=3:v=1:a=0,fps=\(rate)[x\(r)v]")
                 } else {
-                    graph.append("\(video)\(run.video)xfade=transition=\(ProjectTransitions.native(transition) ?? "fade"):duration=\(number(blend)):offset=\(number(offset))[x\(r)v]")
+                    graph.append("\(video)\(run.video)xfade=transition=\(ProjectTransitions.native(transition) ?? "fade"):duration=\(number(seconds)):offset=\(number(Double(offset) / frames.fps))[x\(r)v]")
                 }
                 video = "[x\(r)v]"
             }
-            let cut = clips[firsts[r]].transitionIn?.sound == .cut ? ":c1=nofade:c2=nofade" : ""
-            graph.append("\(audio)\(run.audio)acrossfade=d=\(number(blend))\(cut)[x\(r)a]")
+            let cut = clips[run.first].transitionIn?.sound == .cut ? ":c1=nofade:c2=nofade" : ""
+            let at = clips[..<run.first].reduce(0) { $0 + $1.length }
+            graph.append("\(audio)\(run.audio)acrossfade=ns=\(sample(at + overlap[run.first]) - sample(at - overlap[run.first]))\(cut)[x\(r)a]")
             audio = "[x\(r)a]"
-            length += run.length - blend
+            made += run.frames - blend
         }
         // The picture so far (each layer laid over it gives a new one).
         var picture = video
@@ -489,21 +517,26 @@ final class ProjectExports {
                 for item in track.items where streams[item.path]?.contains("video") == true {
                     let k = 10_000 + layer
                     let at = item.at ?? 0
+                    let part = frames.segment(from: at, to: at + item.length)
+                    guard part.count > 0 else { continue }
                     var finish: [String] = []
                     if item.fadeIn > 0 { finish.append("fade=t=in:st=0:d=\(number(item.fadeIn)):alpha=1") }
-                    if item.fadeOut > 0 { finish.append("fade=t=out:st=\(number(max(item.length - item.fadeOut, 0))):d=\(number(item.fadeOut)):alpha=1") }
+                    if item.fadeOut > 0 { finish.append("fade=t=out:st=\(number(max(part.before + item.length - item.fadeOut, 0))):d=\(number(item.fadeOut)):alpha=1") }
                     if let file = keyed[item.id] {
-                        let (v, _) = input(file.path, 0, item.length)
+                        let (v, _) = input(file.path, 0, Double(part.count) / frames.fps)
                         let clearFormat = pixelFormat.hasPrefix("yuva") ? pixelFormat : "yuva" + pixelFormat.dropFirst(3)
-                        graph.append("[\(v):v:0]" + (Self.keyedSteps(rate: rate, width: width, height: height) + ["format=\(clearFormat)"] + finish).joined(separator: ",") + "[v\(k)]")
+                        graph.append("[\(v):v:0]" + (Self.keyedSteps(rate: rate, width: width, height: height, frames: part.count) + ["format=\(clearFormat)"] + finish).joined(separator: ",") + "[v\(k)]")
                     } else {
                         let (v, from) = input(item.path, item.start, item.end)
-                        graph += ClipLook.ffmpegChain(input: "[\(v):v:0]", start: item.start - from, end: item.end - from, length: item.length,
+                        graph += ClipLook.ffmpegChain(input: "[\(v):v:0]", start: item.start - part.before * item.speed - from, end: item.end - from,
+                                                      length: Double(part.count) / frames.fps, frames: part.count,
                                                       look: item.look, k: k, width: width, height: height, rate: rate, finish: finish, clear: true, path: item.path,
                                                       pixelFormat: pixelFormat)
                     }
-                    graph.append("[v\(k)]setpts=PTS+\(number(at))/TB[o\(layer)]")
-                    graph.append("\(picture)[o\(layer)]overlay=x=0:y=0:eof_action=pass\(pixelFormat == "yuv420p" ? "" : ":format=auto"):enable='between(t,\(number(at)),\(number(at + item.length)))'[l\(layer)]")
+                    graph.append("[v\(k)]setpts='round(PTS+\(part.first)/(\(rate))/TB)'[o\(layer)]")
+                    // On from half a frame before its first frame to half a frame before the one after its last (never on a rounding).
+                    let on = (Double(part.first) - 0.5) / frames.fps, off = (Double(part.first + part.count) - 0.5) / frames.fps
+                    graph.append("\(picture)[o\(layer)]overlay=x=0:y=0:eof_action=pass\(pixelFormat == "yuv420p" ? "" : ":format=auto"):enable='between(t,\(number(on)),\(number(off)))'[l\(layer)]")
                     picture = "[l\(layer)]"
                     layer += 1
                 }
@@ -530,7 +563,7 @@ final class ProjectExports {
             mixed += "[m\(m)]"
         }
         var sound = 0
-        for track in project.tracks ?? [] where !track.muted {
+        for track in project.tracks ?? [] where !track.muted && !track.hidden {
             for item in track.items where item.ownAudio != false && streams[item.path]?.contains("audio") == true {
                 let (i, from) = input(item.path, item.start, item.end)
                 let delay = Int((item.at ?? 0) * 1000)

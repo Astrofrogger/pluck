@@ -132,10 +132,12 @@ enum Tighten {
     /// Pauses in the file's sound. "Quiet" is set between the recording's own noise floor and its
     /// speech level, so a noisy room or a quiet microphone works too. Measured in 10 ms steps;
     /// a click or two inside a pause doesn't end it.
-    static func silences(in file: URL, ffmpeg: String, minimum: Double) async -> [ClosedRange<Double>] {
+    /// With several sound tracks (a microphone each), a pause is where all of them are quiet.
+    static func silences(in file: URL, ffmpeg: String, minimum: Double, tracks: [Int] = [0]) async -> [ClosedRange<Double>] {
+        let mix = tracks.map { "[0:a:\($0)]" }.joined() + (tracks.count > 1 ? "amix=inputs=\(tracks.count):normalize=0," : "")
         let log = await ToolOutput.run(ffmpeg, [
             "-nostdin", "-v", "error", "-i", file.path, "-vn",
-            "-af", "aresample=16000,aformat=channel_layouts=mono,asetnsamples=n=160:p=0,astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
+            "-filter_complex", mix + "aresample=16000,aformat=channel_layouts=mono,asetnsamples=n=160:p=0,astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
             "-f", "null", "-"])
         var levels: [Double] = []
         for line in log.split(separator: "\n") where line.hasPrefix("lavfi.astats.Overall.RMS_level=") {
@@ -181,13 +183,16 @@ enum Tighten {
 
     /// ffmpeg filters that keep only the given parts, video and sound in sync. Video frames keep
     /// their own timing minus the time cut before them; sound is cut to the millisecond.
-    static func filterGraph(keeps: [ClosedRange<Double>], video: Bool) -> String {
+    /// Every sound track is cut the same: [a], [a1], [a2]…
+    static func filterGraph(keeps: [ClosedRange<Double>], video: Bool, tracks: [Int] = [0]) -> String {
         func number(_ value: Double) -> String { String(format: "%.4f", value) }
         // Each part includes its first frame but not the one at its end (that's the next part's
         // first), with a hair of slack for timestamps that aren't exact.
         let select = keeps.map { "gte(t\\,\(number($0.lowerBound - 0.0005)))*lt(t\\,\(number($0.upperBound - 0.0005)))" }
             .joined(separator: "+")
-        var graph = "[0:a]asetnsamples=n=64:p=0,aselect='\(select)',asetpts=N/SR/TB[a]"
+        var graph = tracks.enumerated().map { place, track in
+            "[0:a:\(track)]asetnsamples=n=64:p=0,aselect='\(select)',asetpts=N/SR/TB\(label(place))"
+        }.joined(separator: ";")
         guard video else { return graph }
         // Each part starts where the previous one ended: subtract the gaps before it.
         var shift: [String] = [number(keeps.first?.lowerBound ?? 0)]
@@ -198,6 +203,9 @@ enum Tighten {
         graph = "[0:v]select='\(select)',setpts='(T-(\(shift.joined(separator: "+"))))/TB'[v];" + graph
         return graph
     }
+
+    /// The graph's output for a sound track.
+    static func label(_ track: Int) -> String { track == 0 ? "[a]" : "[a\(track)]" }
 
     // MARK: - Edit list
 
@@ -261,20 +269,10 @@ out({"error": "noTimeline"})
 }
 
 /// Runs a helper tool and returns everything it printed (ffmpeg's measurements go to stderr).
+/// Cancelling the calling task stops the tool.
 enum ToolOutput {
     static func run(_ tool: String, _ arguments: [String]) async -> String {
-        await Task.detached {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: tool)
-            p.arguments = arguments
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = pipe
-            guard (try? p.run()) != nil else { return "" }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            return String(decoding: data, as: UTF8.self)
-        }.value
+        await DeliveryCheck.output(tool, arguments, both: true)
     }
 }
 
@@ -305,8 +303,11 @@ extension AIStudio {
                 guard let duration = info?.duration ?? item.duration, duration > 0, info?.audioCodec != nil else { throw Tighten.Failure.noSound }
                 let video = Self.isVideo(file) && info?.videoCodec != nil
 
+                let tracks = await Task.detached { Converting.soundTracks(file, ffprobe: ffprobe) }.value ?? [0]
+                guard !tracks.isEmpty else { throw Tighten.Failure.noSound }
+
                 item.aiStatus = String(localized: "Finding pauses…")
-                let silences = await Tighten.silences(in: file, ffmpeg: ffmpegPath, minimum: options.pace.threshold)
+                let silences = await Tighten.silences(in: file, ffmpeg: ffmpegPath, minimum: options.pace.threshold, tracks: tracks)
                 var cuts = Tighten.pauseCuts(silences, pace: options.pace, duration: duration)
                 var fillerCount = 0
                 if options.fillers, #available(macOS 26, *), LocalAI.canTranscribe {
@@ -330,9 +331,9 @@ extension AIStudio {
                 let output = Converting.outputURL(folder: file.deletingLastPathComponent().path, name: name,
                                                   fileExtension: video ? "mp4" : "m4a")
                 var args = ["-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-i", file.path,
-                            "-filter_complex", Tighten.filterGraph(keeps: keeps, video: video)]
-                args += video ? ["-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]
-                              : ["-map", "[a]"]
+                            "-filter_complex", await inSDR(Tighten.filterGraph(keeps: keeps, video: video, tracks: tracks), from: file)]
+                args += (video ? ["-map", "[v]"] : []) + tracks.indices.flatMap { ["-map", Tighten.label($0)] }
+                if video { args += ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"] }
                 args += ["-c:a", "aac", "-b:a", video ? "192k" : "256k", "-movflags", "+faststart", output.path]
                 try await ffmpeg(args, failure: Tighten.Failure.noSound, duration: kept, item: item)
 
@@ -368,10 +369,7 @@ extension AIStudio {
                 }
                 finishJob(item)
                 if let resolveProblem {
-                    let alert = NSAlert()
-                    alert.messageText = String(localized: "Couldn’t send to DaVinci Resolve")
-                    alert.informativeText = resolveProblem.localizedDescription
-                    alert.runModal()
+                    report(String(localized: "Couldn’t send to DaVinci Resolve"), resolveProblem.localizedDescription)
                 }
                 let removed = Format.duration(duration - kept)
                 notify(title: String(localized: "“\(item.title)” is tightened"),

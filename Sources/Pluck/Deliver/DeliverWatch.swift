@@ -33,6 +33,8 @@ final class DeliverWatch {
     private(set) var watches: [Watch] = []
     /// Offered and not shared yet: the asset card's chip, "v4 found · Share".
     private(set) var found: [Found] = []
+    /// Offers being shared now (their chip is gone meanwhile).
+    private(set) var sharing: Set<String> = []
     @ObservationIgnored private var observed: [String: (size: Int64, modified: Date, at: Date)] = [:]
     @ObservationIgnored private var sources: [UUID: DispatchSourceFileSystemObject] = [:]
     @ObservationIgnored private var timer: Task<Void, Never>?
@@ -132,20 +134,18 @@ final class DeliverWatch {
                 try? await Task.sleep(for: .seconds(10))
                 tick += 1
                 guard let self else { return }
-                for watch in self.watches where watch.local != nil || tick % 12 == 0 { await self.scan(watch.id) }
+                for watch in self.watches where watch.local != nil || tick % 12 == 0 { Task { await self.scan(watch.id) } }
             }
         }
     }
 
     func scan(_ id: UUID) async {
-        guard let watch = watches.first(where: { $0.id == id }) else { return }
+        // One at a time: a share that stopped answering holds only its own folder.
+        guard let watch = watches.first(where: { $0.id == id }), listing.insert(id).inserted else { return }
+        defer { listing.remove(id) }
         var files: [(path: String, name: String, size: Int64, modified: Date)] = []
         if let local = watch.local {
-            let items = (try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: local), includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey])) ?? []
-            for item in items {
-                guard let values = try? item.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]), values.isRegularFile == true else { continue }
-                files.append((item.path, item.lastPathComponent, Int64(values.fileSize ?? 0), values.contentModificationDate ?? .distantPast))
-            }
+            files = await Task.detached(priority: .utility) { Self.list(local) }.value
         } else if let nas = watch.nas, let host = ReviewPublish.shared.host(nas.host) {
             for entry in (try? await ReviewHostClient.browse(host, path: nas.path)) ?? [] where !entry.folder {
                 files.append((ReviewPublish.nasPath(host: host.id, path: entry.path), entry.name, entry.size ?? 0, entry.modified ?? .distantPast))
@@ -154,19 +154,34 @@ final class DeliverWatch {
         consider(files, watch: watch)
     }
 
-    /// Files listed in a watched folder: each stable, matching one is offered once.
+    @ObservationIgnored private var listing: Set<UUID> = []
+
+    nonisolated private static func list(_ folder: String) -> [(path: String, name: String, size: Int64, modified: Date)] {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+        let items = (try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: folder), includingPropertiesForKeys: Array(keys))) ?? []
+        return items.compactMap { item in
+            guard let values = try? item.resourceValues(forKeys: keys), values.isRegularFile == true else { return nil }
+            return (item.path, item.lastPathComponent, Int64(values.fileSize ?? 0), values.contentModificationDate ?? .distantPast)
+        }
+    }
+
+    /// Files listed in a watched folder: each stable, matching one is offered once; of several versions only the highest.
     func consider(_ files: [(path: String, name: String, size: Int64, modified: Date)], watch: Watch, now: Date = .now) {
         guard let index = watches.firstIndex(where: { $0.id == watch.id }) else { return }
         var seen = Set(watches[index].seen ?? [])
         let assets = store.content(watch.project).assets.filter { watch.folder == nil || $0.folder == watch.folder }
+        var best: [UUID: (item: Found, name: String)] = [:]
         for file in files where !seen.contains(file.path) && Self.candidate(file.name, size: file.size) {
             let stem = (file.name as NSString).deletingPathExtension
             guard let (asset, number) = Self.match(stem, in: assets), stable(file.path, size: file.size, modified: file.modified, now: now) else { continue }
             seen.insert(file.path)
-            let item = Found(path: file.path, asset: asset.id, number: number, size: file.size)
-            found.removeAll { $0.asset == asset.id }
+            if number > best[asset.id]?.item.number ?? 0 { best[asset.id] = (Found(path: file.path, asset: asset.id, number: number, size: file.size), asset.name) }
+        }
+        guard seen.count != watches[index].seen?.count ?? 0 else { return }
+        for (item, name) in best.values where item.number > found.first(where: { $0.asset == item.asset })?.number ?? 0 {
+            found.removeAll { $0.asset == item.asset }
             found.append(item)
-            offer(item, name: asset.name)
+            offer(item, name: name)
         }
         watches[index].seen = Array(seen.suffix(5000))
         save()
@@ -192,10 +207,10 @@ final class DeliverWatch {
     /// "Share with client": the next version; by reference on a NAS, uploaded to its uploads root when the data
     /// host is a NAS and the file isn't there, else its copies are made here and pushed.
     func accept(_ path: String) {
-        guard let item = found.first(where: { $0.path == path }), let (_, asset) = store.find(item.asset) else { return }
-        found.removeAll { $0.path == path }
-        save()
+        guard let item = found.first(where: { $0.path == path }), let (_, asset) = store.find(item.asset), sharing.insert(path).inserted else { return }
         Task {
+            // The offer stays until the version is there: quitting during a long upload doesn't lose it.
+            defer { sharing.remove(path) }
             let made: Deliver.Version?
             if ReviewPublish.browsed(path) != nil {
                 made = try? store.addVersion(reference: path, size: item.size, to: asset.id)
@@ -210,6 +225,8 @@ final class DeliverWatch {
                 made = try? store.addVersion(URL(fileURLWithPath: path), to: asset.id)
             }
             guard let made, let found = store.find(asset.id) else { return }
+            self.found.removeAll { $0.path == path }
+            save()
             store.addInbox(.init(project: found.project, asset: asset.id, version: made.id, kind: "shared",
                                  summary: String(localized: "Shared v\(made.number) of \(asset.name)"), author: DeliverSettings.author, read: true))
             // (A NAS makes a reference's copy and tells its browsers itself.)

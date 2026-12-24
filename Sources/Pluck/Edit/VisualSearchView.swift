@@ -7,8 +7,12 @@ import SwiftUI
 final class VisualIndexer {
     static let shared = VisualIndexer()
     static let autoKey = "visualIndexAutomatically"
+    /// Whether new downloads are looked at (on until it's switched off).
+    static func isAutomatic(_ defaults: UserDefaults = .standard) -> Bool { defaults.object(forKey: autoKey) as? Bool ?? true }
 
-    private(set) var indexes: [VisualIndex.FileIndex] = []
+    private(set) var indexes: [VisualIndex.FileIndex] = [] { didSet { version += 1 } }
+    /// Goes up with every change of `indexes` (cheaper to watch than all the shots).
+    private(set) var version = 0
     private(set) var working: String?
     private(set) var progress = 0.0
     private(set) var queued = 0
@@ -22,8 +26,9 @@ final class VisualIndexer {
     var unindexed: [URL] {
         let library = LibraryStore.shared.entries.filter { $0.kind == .video && FileManager.default.fileExists(atPath: $0.path) }.map(\.path)
         var seen: Set<String> = []
+        let describer = VisualIndex.describer, known = Dictionary(indexes.map { ($0.path, $0) }) { $1 }
         return (library + FootageFolders.shared.allVideos).filter { seen.insert($0).inserted }
-            .map { URL(fileURLWithPath: $0) }.filter { !VisualIndex.isIndexed($0) }
+            .map { URL(fileURLWithPath: $0) }.filter { file in !(known[file.path].map { VisualIndex.isCurrent($0, for: file, describer: describer) } ?? false) }
     }
 
     var videoCount: Int { LibraryStore.shared.entries.filter { $0.kind == .video }.count }
@@ -48,7 +53,7 @@ final class VisualIndexer {
 
     /// A finished download, when indexing new downloads is on.
     func downloaded(_ file: URL) {
-        guard UserDefaults.standard.bool(forKey: Self.autoKey), Converting.isVideo(file) else { return }
+        guard Self.isAutomatic(), Converting.isVideo(file) else { return }
         enqueue([file])
     }
 
@@ -66,13 +71,16 @@ final class VisualIndexer {
                 queued = queue.count
                 working = LibraryStore.shared.entries.first { $0.path == file.path }?.title ?? file.lastPathComponent
                 progress = 0
-                _ = try? await VisualIndex.index(file, ffmpeg: ffmpeg) { value in
+                let made = try? await VisualIndex.index(file, ffmpeg: ffmpeg) { value in
                     Task { @MainActor in self.progress = value }
                 }
-                reload()
+                // (Only this one: reading them all again after every video held up the app.)
+                if let made { indexes = indexes.filter { $0.path != made.path } + [made] }
             }
             working = nil
             task = nil
+            // Asked for while the stopped one was ending.
+            if !queue.isEmpty { run() }
         }
     }
 }
@@ -154,13 +162,27 @@ struct VisualSearchView: View {
         }
     }
 
-    private var hits: [VisualIndex.Hit] {
-        guard look == .everything || look == .seen else { return [] }
+    @State private var hits: [VisualIndex.Hit] = []
+
+    /// What the shots are searched for: changed, they're searched again.
+    private struct ShotSearch: Equatable {
+        var question: String?, movement: VisualIndex.Movement?, framing: VisualIndex.Framing?, scope: String, version: Int
+    }
+
+    private var shotSearch: ShotSearch {
         // Shots are described in English: a question in another language is searched translated.
-        let question = englishQuery.flatMap { $0.isEmpty ? nil : $0 } ?? query
-        let found = VisualIndex.search(question, in: indexer.indexes, movement: movement, framing: framing)
-        guard let scope = scopePaths else { return found }
-        return found.filter { scope.contains($0.path) }
+        ShotSearch(question: look == .everything || look == .seen ? englishQuery.flatMap { $0.isEmpty ? nil : $0 } ?? query : nil,
+                   movement: movement, framing: framing, scope: scope, version: indexer.version)
+    }
+
+    /// Off the main thread: a big library is many thousands of shots.
+    private func searchShots(_ ask: ShotSearch) async {
+        guard let question = ask.question else { hits = []; return }
+        let scope = scopePaths, indexes = indexer.indexes.filter { scope?.contains($0.path) ?? true }
+        let found = await Task.detached(priority: .userInitiated) {
+            VisualIndex.search(question, in: indexes, movement: ask.movement, framing: ask.framing)
+        }.value
+        if !Task.isCancelled { hits = found }
     }
 
     private var asking: Bool { !trimmed.isEmpty || ((look == .everything || look == .seen) && (movement != nil || framing != nil)) }
@@ -185,12 +207,15 @@ struct VisualSearchView: View {
         .onChange(of: text, initial: true) { query = text }
         .onAppear {
             folders.start()
-            indexer.reload()
             findFilesAndPhotos()
             // Looked at in the background: every photo Pluck knows, and (when on) the videos.
             PhotoIndex.shared.enqueue(PhotoCatalog.shared.allPhotos)
-            if automatic, indexer.working == nil { indexer.enqueue(indexer.unindexed) }
+            Task {
+                await indexer.reloadInBackground()
+                if automatic, indexer.working == nil { indexer.enqueue(indexer.unindexed) }
+            }
         }
+        .task(id: shotSearch) { await searchShots(shotSearch) }
         .task(id: query) {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
@@ -548,10 +573,11 @@ struct VisualSearchView: View {
                 RowButton(symbol: "stop.fill", label: "Stop") { logger.cancel() }
             }
             .logBarStyle()
-        case .finished(let clips, let markers, let project):
+        case .finished(let clips, let markers, let project, let unread):
             HStack(spacing: 12) {
                 Label("Logged ^[\(clips) clip](inflect: true) with ^[\(markers) marker](inflect: true) in “\(project)”. In DaVinci, search the media pool or make smart bins on Keywords.",
                       systemImage: "checkmark.circle")
+                if unread > 0 { ProblemLabel(text: String(AttributedString(localized: "^[\(unread) clip](inflect: true) couldn’t be read.").characters)) }
                 Spacer()
                 Button("Done") { logger.cancel() }
             }

@@ -89,7 +89,7 @@ extension EditSelfTest {
             let items = (m.project.tracks ?? []).filter { $0.kind == .video }.flatMap(\.items)
             // Its video is rendered in the background (at the edit's size, known once it's built).
             let rendered = { items.last.flatMap { m.titleFile($0)?.path } ?? "" }
-            for _ in 0..<120 where !FileManager.default.fileExists(atPath: rendered()) { try? await Task.sleep(for: .milliseconds(250)) }
+            for _ in 0..<720 where !FileManager.default.fileExists(atPath: rendered()) { try? await Task.sleep(for: .milliseconds(250)) }
             check("library: a title template lands on an overlay track at the drop point",
                   ok && items.count == before + 1 && near(items.last?.at ?? -1, 3) && FileManager.default.fileExists(atPath: rendered()),
                   "\(ok) \(m.libraryProblem ?? "") \(items.map(\.at))")

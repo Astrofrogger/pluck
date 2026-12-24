@@ -99,7 +99,7 @@ struct ProjectTimeline: View {
             trackName("T1", top: titlesTop, height: titlesHeight)
             if hasLooks { trackName("L1", top: looksTop, height: looksHeight) }
             ForEach(Array(overlays.enumerated()), id: \.element.id) { index, track in
-                if let lane = laneTop(track) { trackName("V\(index + 2)", top: lane.top, height: lane.height) }
+                if let lane = laneTop(track) { trackSwitch("V\(index + 2)", track, top: lane.top, height: lane.height) }
             }
             trackName("V1", top: clipsTop, height: clipsHeight)
             if keyed != nil {
@@ -115,16 +115,29 @@ struct ProjectTimeline: View {
                 .offset(y: keysTop + 2)
             }
             ForEach(Array(sounds.enumerated()), id: \.element.id) { index, track in
-                if let lane = laneTop(track) { trackName("A\(index + 1)", top: lane.top, height: lane.height) }
+                if let lane = laneTop(track) { trackSwitch("A\(index + 1)", track, top: lane.top, height: lane.height) }
             }
             trackName("M1", top: musicTop, height: musicHeight)
         }
         .frame(width: 26, height: height, alignment: .topLeading)
-        .accessibilityHidden(true)
+    }
+
+    /// A picture or sound track's name: a click hides or mutes the track.
+    private func trackSwitch(_ name: String, _ track: ProjectTrack, top: CGFloat, height: CGFloat) -> some View {
+        let picture = track.kind == .video, off = picture ? track.hidden : track.muted
+        let help = picture ? (off ? String(localized: "Show \(name)") : String(localized: "Hide \(name)"))
+            : off ? String(localized: "Unmute \(name)") : String(localized: "Mute \(name)")
+        return Button { model.toggleTrack(track.id) } label: {
+            trackName(name, top: 0, height: height).strikethrough(off).opacity(off ? 0.5 : 1).contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
+        .offset(y: top)
     }
 
     private func trackName(_ name: String, top: CGFloat, height: CGFloat) -> some View {
-        Text(verbatim: name)
+        Text(verbatim: name).accessibilityHidden(true)
             .font(Design.Studio.hint.weight(.medium))
             .foregroundStyle(Design.Studio.textQuiet)
             .frame(width: 26, height: height)
@@ -146,6 +159,8 @@ struct ProjectTimeline: View {
                         .allowsHitTesting(false)
                     }
                     .frame(width: width, height: height)
+                    // (On the timeline itself, not on the part in view: a place on it stays right zoomed in and scrolled.)
+                    .onDrop(of: [.fileURL, .plainText], isTargeted: $dropTargeted) { drop($0, at: $1, width: width) }
                 }
                 .scrollIndicators(zoom > 1 ? .visible : .hidden)
                 .onChange(of: playheadSlot / 10) { _, _ in
@@ -153,36 +168,6 @@ struct ProjectTimeline: View {
                     if zoom > 1, model.isPlaying { withAnimation(.easeOut(duration: 0.2)) { scroller.scrollTo(playheadSlot, anchor: .center) } }
                 }
                 .onChange(of: zoom) { _, _ in scroller.scrollTo(playheadSlot, anchor: .center) }
-            }
-            // Files (from Finder or Media), or something from the libraries (a transition, a title, a look).
-            .onDrop(of: [.fileURL, .plainText], isTargeted: $dropTargeted) { providers, location in
-                let seconds = Double(location.x / width) * max(model.span, 0.001)
-                let index = insertionIndex(at: seconds)
-                // Above the main line: laid over it; on a sound track: beside it; else into it.
-                let over = location.y < clipsTop && location.y >= looksTop && !(hasLooks && location.y < looksTop + looksHeight + 4),
-                    sound = location.y >= soundsTop && location.y < musicTop
-                Task { @MainActor in
-                    var files: [URL] = []
-                    var items: [EditLibraryItem] = []
-                    for provider in providers {
-                        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                            if let url = await provider.load(URL.self), url.isFileURL { files.append(url) }
-                        } else if let text = await provider.load(String.self), let item = EditLibraryItem(payload: text) {
-                            items.append(item)
-                        }
-                    }
-                    for item in items { await model.apply(item, at: seconds) }
-                    guard !files.isEmpty else { return }
-                    if over {
-                        for file in files { await model.addOverlay(file, at: seconds) }
-                    } else if sound {
-                        for file in files { await model.addAudio(file, at: seconds) }
-                    } else {
-                        await model.add(files, at: index)
-                    }
-                    AppDelegate.shared?.ai.imported(files)
-                }
-                return true
             }
         }
         .frame(height: height + (zoom > 1 ? 12 : 0))
@@ -212,6 +197,37 @@ struct ProjectTimeline: View {
                 RoundedRectangle(cornerRadius: Design.Radius.control).strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
             }
         }
+    }
+
+    /// Files (from Finder or Media), or something from the libraries (a transition, a title, a look).
+    private func drop(_ providers: [NSItemProvider], at location: CGPoint, width: CGFloat) -> Bool {
+        let seconds = Double(location.x / width) * max(model.span, 0.001)
+        let index = insertionIndex(at: seconds)
+        // Above the main line: laid over it; on a sound track: beside it; else into it.
+        let over = location.y < clipsTop && location.y >= looksTop && !(hasLooks && location.y < looksTop + looksHeight + 4),
+            sound = location.y >= soundsTop && location.y < musicTop
+        Task { @MainActor in
+            var files: [URL] = []
+            var items: [EditLibraryItem] = []
+            for provider in providers {
+                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                    if let url = await provider.load(URL.self), url.isFileURL { files.append(url) }
+                } else if let text = await provider.load(String.self), let item = EditLibraryItem(payload: text) {
+                    items.append(item)
+                }
+            }
+            for item in items { await model.apply(item, at: seconds) }
+            guard !files.isEmpty else { return }
+            if over {
+                for file in files { await model.addOverlay(file, at: seconds) }
+            } else if sound {
+                for file in files { await model.addAudio(file, at: seconds) }
+            } else {
+                await model.add(files, at: index)
+            }
+            AppDelegate.shared?.ai.imported(files)
+        }
+        return true
     }
 
     // MARK: - Drawing
@@ -572,7 +588,8 @@ struct ProjectTimeline: View {
         case .musicEnd(let id):
             guard let song = before?.music.first(where: { $0.id == id }) else { return }
             let delta = Double(value.translation.width / width) * seconds
-            model.setMusic(id, record: false) { $0.end = max(song.end + delta, song.start + 0.5) }
+            let full = model.knownLengths[song.path] ?? .infinity
+            model.setMusic(id, record: false) { $0.end = max(min(song.end + delta, full), song.start + 0.5) }
         case .title(let id, let offset):
             guard let title = before?.titles.first(where: { $0.id == id }) else { return }
             let length = title.end - title.start
@@ -607,12 +624,20 @@ struct ProjectTimeline: View {
             guard let item = before.flatMap({ Self.item(id, in: $0) }) else { return }
             let delta = Double(value.translation.width / width) * seconds
             let moved = min(max(delta, -item.start / item.speed, -(item.at ?? 0)), item.length - 0.2)
-            model.setItem(id, record: false) { $0.at = (item.at ?? 0) + moved; $0.start = item.start + moved * item.speed }
+            model.setItem(id, record: false) {
+                $0.at = (item.at ?? 0) + moved
+                $0.start = item.start + moved * item.speed
+                // Its keyframes stay on their moments.
+                $0.look = item.look
+                $0.look?.shiftKeys(by: moved)
+            }
         case .itemEnd(let id):
             guard let item = before.flatMap({ Self.item(id, in: $0) }) else { return }
             let delta = Double(value.translation.width / width) * seconds
             let end = model.snapped((item.at ?? 0) + item.length + delta, tolerance: tolerance)
-            model.setItem(id, record: false) { $0.end = max(item.start + (end - (item.at ?? 0)) * item.speed, item.start + 0.2) }
+            // Not past the end of its file (a drawn title has none).
+            let full = item.motion == nil && item.freeze == nil ? model.knownLengths[item.path] ?? .infinity : .infinity
+            model.setItem(id, record: false) { $0.end = max(min(item.start + (end - (item.at ?? 0)) * item.speed, full), item.start + 0.2) }
         default:
             break
         }

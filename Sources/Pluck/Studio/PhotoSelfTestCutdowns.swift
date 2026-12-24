@@ -139,6 +139,13 @@ extension PhotoSelfTest {
               && format?.attribute(forName: "width")?.stringValue == "1080" && format?.attribute(forName: "height")?.stringValue == "1920"
               && (try? document?.nodes(forXPath: "//spine/asset-clip[1]//keyframe"))??.count == 0 && stillKeys == 0
               && xml.contains("<adjust-conform type=\"fill\"/>"), "\(clipsInXML) clips")
+        // A source from 01:00:00:00: its media (asset, clips, keyframes) starts there, the timeline at 0.
+        let hour = SocialCutdowns.startFrame("01:00:00:00", fps: 25)
+        let late = SocialCutdowns.fcpxml(analysis, format: .vertical, plans: followPlans, name: "Edit", hasAudio: true, startFrame: hour)
+        let firstClip = (try? XMLDocument(xmlString: late).nodes(forXPath: "//spine/asset-clip[1]"))?.first as? XMLElement
+        check("cutdowns: FCPXML counts from the source's timecode", hour == 90_000 && SocialCutdowns.startFrame(nil, fps: 25) == 0 && late.contains("start=\"90000/25s\" duration")
+              && firstClip?.attribute(forName: "start")?.stringValue == "90000/25s" && firstClip?.attribute(forName: "offset")?.stringValue == "0s"
+              && keys.allSatisfy { late.contains("<keyframe time=\"\(hour + $0.frame)/25s\"") } && late.contains("tcStart=\"0s\""), "\(hour) \(firstClip?.attributes?.description ?? "none") keys \(keys.map(\.frame)) " + (late.range(of: "<keyframe").map { String(late[$0.lowerBound...].prefix(120)) } ?? "no keyframe"))
         let movingXML = SocialCutdowns.fcpxml(analysis, format: .vertical, plans: followPlans, name: "Edit", hasAudio: true)
         check("cutdowns: FCPXML keyframes", ((try? XMLDocument(xmlString: movingXML).nodes(forXPath: "//spine/asset-clip[1]//keyframe"))?.count ?? 0) == keys.count, "")
         var sent: [String: Any] = [:]

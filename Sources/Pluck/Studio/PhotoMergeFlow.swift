@@ -36,8 +36,11 @@ final class PhotoMerger {
         }
     }
 
-    private(set) var working: Kind?
+    private(set) var working: Kind? {
+        didSet { AppDelegate.runningWork["photoMerge"] = working == nil ? nil : String(localized: "A photo is being merged or enlarged. It won’t be finished.") }
+    }
     private(set) var problem: String?
+    @ObservationIgnored private var enlarging: Task<Void, Never>?
     /// The last merged photo's key (to show it).
     private(set) var made: String?
 
@@ -75,21 +78,28 @@ final class PhotoMerger {
         guard !files.isEmpty else { return }
         working = .enlarge
         problem = nil
-        Task {
-            for file in files {
+        enlarging = Task {
+            var failed: [(name: String, why: String)] = []
+            for file in files where !Task.isCancelled {
                 let albums = PhotoCatalog.shared.albums.filter { $0.paths.contains(file) }.map(\.id)
                 do {
                     let url = try await Self.makeEnlarged(file)
                     for album in albums { PhotoCatalog.shared.add([url.path], to: album) }
                     made = url.path
                 } catch {
-                    problem = error.localizedDescription
-                    break
+                    if !Task.isCancelled { failed.append((URL(fileURLWithPath: file).lastPathComponent, error.localizedDescription)) }
                 }
             }
+            if failed.count > 1 {
+                problem = String(localized: "\(failed.count) photos couldn’t be enlarged: \(failed.map(\.name).joined(separator: ", "))")
+            } else { problem = failed.first?.why }
             working = nil
+            enlarging = nil
         }
     }
+
+    /// Stops Super Resolution (the photos already made stay).
+    func stop() { enlarging?.cancel() }
 
     /// One photo enlarged and written (off the main thread).
     nonisolated static func makeEnlarged(_ file: String) async throws -> URL {
@@ -191,6 +201,7 @@ struct PhotoMergeStatus: View {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
                 Text(kind == .enlarge ? "Enlarging…" : "Merging \(kind.title)…")
+                if kind == .enlarge { Button("Stop") { merger.stop() }.buttonStyle(.link) }
             }
             .font(Design.Studio.hint)
             .padding(.horizontal, 10).padding(.vertical, 5)
@@ -227,6 +238,7 @@ struct PhotoSuperResolutionRow: View {
                 if merger.working == .enlarge {
                     ProgressView().controlSize(.small)
                     Text("Enlarging…").font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
+                    Button("Stop") { merger.stop() }.buttonStyle(.link).font(Design.Studio.hint)
                 }
             }
             .padding(.horizontal, Design.Sidebar.rowPadding)

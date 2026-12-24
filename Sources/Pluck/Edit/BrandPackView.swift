@@ -90,6 +90,7 @@ struct BrandPackView: View {
     @State private var started = Date.now
     @State private var scrub = 0.0
     @State private var exporting: Double?
+    @State private var exportTask: Task<Void, Never>?
     @State private var done: URL?
     /// Where the last Fusion title went (in Resolve's titles, or saved).
     @State private var fusionDone: URL?
@@ -544,7 +545,12 @@ struct BrandPackView: View {
                 .foregroundStyle(Design.Studio.textFaint)
                 .frame(maxWidth: .infinity)
             if let exporting {
-                StudioProgress(share: exporting)
+                HStack(spacing: 10) {
+                    StudioProgress(share: exporting)
+                    Button("Stop") { exportTask?.cancel() }
+                        .buttonStyle(StudioFlatButtonStyle())
+                        .keyboardShortcut(.cancelAction)
+                }
             } else if let fusionDone {
                 LogoKitDone(text: fusionDone.path.hasPrefix(FusionExport.resolveTitles.path)
                             ? Text("In Resolve’s Titles, under Pluck") : Text("Saved \(fusionDone.lastPathComponent)"), file: fusionDone)
@@ -560,9 +566,9 @@ struct BrandPackView: View {
     private var fusionMenu: some View {
         Menu {
             Button("Add to DaVinci Resolve") { addToResolve([template]) }
-                .disabled(!FusionExport.hasResolve || !FusionExport.supports(template))
+                .disabled(!Resolve.isInstalled || !FusionExport.supports(template))
             Button("Add All to DaVinci Resolve") { addToResolve(MotionTemplate.all) }
-                .disabled(!FusionExport.hasResolve)
+                .disabled(!Resolve.isInstalled)
             Divider()
             Button("Save as Fusion Title…") { saveFusion() }
                 .disabled(!FusionExport.supports(template))
@@ -724,15 +730,16 @@ struct BrandPackView: View {
         guard panel.runModal() == .OK, let folder = panel.url else { return }
         let style = kit.style, size = canvas, rate = frameRate, logo = logo, plan = logoPlan
         let jobs = templates.map { ($0, kit.placement($0)) }
+        let shape = format.label.components(separatedBy: " ").first!.replacingOccurrences(of: ":", with: "x")
         exporting = 0
         done = nil
         problem = nil
-        Task {
+        exportTask = Task {
             do {
                 var last: URL?
                 for (index, (template, placement)) in jobs.enumerated() {
                     let transparent = !(template.fullFrame && style.background != nil)
-                    let name = Folders.sanitize(template.name + " " + format.label.components(separatedBy: " ").first!.replacingOccurrences(of: ":", with: "x"))
+                    let name = Folders.sanitize(template.name + " " + shape)
                     let url = Converting.outputURL(folder: folder.path, name: name, fileExtension: transparent ? "mov" : "mp4")
                     try await LogoAnimation.writeVideo(to: url, size: size, frameRate: rate, length: placement.duration, transparent: transparent,
                                                        motionBlur: 3, ffmpeg: ffmpeg, progress: { value in
@@ -746,10 +753,12 @@ struct BrandPackView: View {
                 AppDelegate.shared?.manager.notify(title: String(localized: "Brand pack ready"),
                                                    body: jobs.count == 1 ? (last?.lastPathComponent ?? "") : folder.lastPathComponent,
                                                    files: last.map { [$0] } ?? [])
+            } catch is CancellationError {
             } catch {
                 problem = error.localizedDescription
             }
             exporting = nil
+            exportTask = nil
         }
     }
 }

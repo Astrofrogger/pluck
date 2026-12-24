@@ -189,7 +189,127 @@ extension PhotoSelfTest {
             let newKey = "\(base.appendingPathComponent("Rekey").appendingPathComponent(item.archived).path)|\(String(format: "%.2f", 9.3125 - 3.0417))"
             check("archive: subtitle edit follows an odd trim", moved.subtitleEdits == [newKey: "fixed"], "\(moved.subtitleEdits ?? [:]) vs \(newKey)")
         }
+        // A second archive of a changed cut with the same name: both versions stay.
+        let changed = base.appendingPathComponent("v2/Cut v2.fcpxml")
+        try? fm.createDirectory(at: changed.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? (((try? String(contentsOf: fcpxml, encoding: .utf8)) ?? "") + "\n").write(to: changed, atomically: true, encoding: .utf8)
+        var second = sources
+        second.projectFiles = [changed.path, edl.path]
+        let secondRun = ArchiveRun()
+        await secondRun.start(ProjectArchive.plan(second, trimmed: false, ffprobe: ffprobe), pluck: nil, targets: [nas, drive2], ffmpeg: ffmpeg, ffprobe: ffprobe)
+        check("archive: a changed project file goes beside the earlier one", secondRun.phase == .done
+              && fm.contentsEqual(atPath: nas.appendingPathComponent("Test Job/Project/Cut v2.fcpxml").path, andPath: fcpxml.path)
+              && fm.contentsEqual(atPath: nas.appendingPathComponent("Test Job/Project/Cut v2 (2).fcpxml").path, andPath: changed.path)
+              && !fm.fileExists(atPath: nas.appendingPathComponent("Test Job/Project/Cut v3 (2).edl").path), "\(secondRun.phase)")
+        archiveParts(base: base, ffmpeg: ffmpeg, ffprobe: ffprobe)
         await archiveMasters(base: base, ffmpeg: ffmpeg, ffprobe: ffprobe)
+    }
+
+    /// Which part of a file is used, and which files a clip is made of: whole, or listed as not found, whenever that isn't certain.
+    private static func archiveParts(base: URL, ffmpeg: String, ffprobe: String) {
+        let fm = FileManager.default, folder = base.appendingPathComponent("Parts")
+        for sub in ["A001_C001.RDC", "Loose", "Cam A", "Cam B"] { try? fm.createDirectory(at: folder.appendingPathComponent(sub), withIntermediateDirectories: true) }
+        func file(_ name: String) -> String { folder.appendingPathComponent(name).path }
+        for name in ["A001_C001.RDC/A001_C001_001.R3D", "A001_C001.RDC/A001_C001_002.R3D", "A001_C001.RDC/A001_C001.RMD", "A001_C001.RDC/A001_C001.wav",
+                     "Loose/B001_C001_001.R3D", "Loose/B001_C001_002.R3D", "Loose/B001_C001.RMD", "Loose/B001_C002_001.R3D",
+                     "Loose/K001.braw", "Loose/K001.sidecar", "Loose/K002.braw", "Cam A/C0001.MP4", "Cam B/C0001.MP4", "Cam B/C0001.XML"] {
+            try? Data(repeating: 1, count: 1_000).write(to: folder.appendingPathComponent(name))
+        }
+        func whole(_ paths: [String]) -> ProjectArchive.Uses { Dictionary(uniqueKeysWithValues: paths.map { ($0, [.init(start: 0, end: .infinity, timeline: "T")]) }) }
+        let raw = ProjectArchive.plan(.init(name: "Raw", uses: whole([file("A001_C001.RDC/A001_C001_001.R3D"), file("Loose/B001_C001_001.R3D"), file("Loose/K001.braw")])),
+                                      trimmed: false, ffprobe: nil)
+        let names = Set(raw.items.map { ($0.relative as NSString).lastPathComponent })
+        check("archive: every file of a RED or Blackmagic RAW clip goes along",
+              names == ["A001_C001_001.R3D", "A001_C001_002.R3D", "A001_C001.RMD", "A001_C001.wav", "B001_C001_001.R3D", "B001_C001_002.R3D", "B001_C001.RMD",
+                        "K001.braw", "K001.sidecar"] && raw.items.count == 9 && raw.items.filter(ProjectArchive.masterable).count == 3, "\(names.sorted())")
+
+        // 23.976 with a day's timecode: by frames, not by seconds (10 hours of timecode is 36 s off).
+        let ntsc = file("NTSC.mov")
+        ProjectArchive.run(ffmpeg, ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=24000/1001:duration=80", "-c:v", "mpeg4", "-g", "12",
+                                    "-timecode", "10:00:00:00", ntsc])
+        func edl(_ lines: String) -> (uses: ProjectArchive.Uses, missing: [String]) {
+            let url = folder.appendingPathComponent("Cut.edl")
+            try? Data("TITLE: Cut\nFCM: NON-DROP FRAME\n\n\(lines)\n".utf8).write(to: url)
+            return ProjectArchive.uses(file: url, search: [folder.path], ffprobe: ffprobe)
+        }
+        let at = edl("001  AX  V  C  10:00:40:00 10:00:42:00 01:00:00:00 01:00:02:00\n* FROM CLIP NAME: NTSC.mov").uses[ntsc]?.first
+        check("archive: EDL part of a 23.976 clip", at.map { abs($0.start - 40.04) < 0.01 && abs($0.end - 42.042) < 0.01 } == true, "\(String(describing: at))")
+        let speed = edl("001  AX  V  C  10:00:40:00 10:00:44:00 01:00:00:00 01:00:02:00\nM2   AX   048.0   10:00:40:00\n* FROM CLIP NAME: NTSC.mov").uses[ntsc]
+        let dissolve = edl("001  AX  V  C  00:00:00:00 00:00:00:00 01:00:00:00 01:00:00:00\n001  AX  V  D 024 10:00:10:00 10:00:12:00 01:00:00:00 01:00:02:00\n"
+                           + "* FROM CLIP NAME: K002.braw\n* TO CLIP NAME: NTSC.mov")
+        let twice = edl("001  AX  V  C  00:00:01:00 00:00:02:00 01:00:00:00 01:00:01:00\n* FROM CLIP NAME: C0001.MP4")
+        check("archive: EDL speed change whole, both clips of a dissolve, every file with that name",
+              speed?.count == 1 && speed?.first?.end == .infinity && Set(dissolve.uses.keys) == [ntsc, file("Loose/K002.braw")] && dissolve.missing.isEmpty
+              && Set(twice.uses.keys) == [file("Cam A/C0001.MP4"), file("Cam B/C0001.MP4")] && twice.uses.values.allSatisfy { $0.first?.end == .infinity },
+              "speed \(speed ?? []) dissolve \(dissolve) twice \(twice.uses)")
+
+        // FCPXML: another speed, a compound clip, a file cut off.
+        func xml(_ spine: String, media: String = "") -> Data {
+            Data("""
+            <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE fcpxml><fcpxml version="1.10"><resources><format id="r1" frameDuration="1001/24000s"/>
+            <asset id="r2" name="NTSC" start="36036s" duration="80s" hasVideo="1"><media-rep kind="original-media" src="\(URL(fileURLWithPath: ntsc).absoluteString)"/></asset>
+            <asset id="r3" name="K001" start="0s" duration="80s" hasVideo="1" src="\(URL(fileURLWithPath: file("Loose/K001.braw")).absoluteString)"/>
+            \(media)</resources><library><event name="E"><project name="P"><sequence format="r1"><spine>\(spine)</spine></sequence></project></event></library></fcpxml>
+            """.utf8)
+        }
+        let fast = xml(#"<asset-clip ref="r2" start="36056s" duration="2s"><timeMap><timept time="0s" value="0s"/></timeMap></asset-clip><asset-clip ref="r3" start="5s" duration="2s"/>"#)
+        let read = ProjectArchive.uses(fcpxml: fast, timeline: "P")
+        let cut = ProjectArchive.uses(fcpxml: fast.prefix(fast.count - 60), timeline: "P")
+        check("archive: FCPXML clip at another speed whole, a file cut off isn't read", read[ntsc]?.first?.end == .infinity
+              && read[file("Loose/K001.braw")]?.first?.end == 7 && cut.isEmpty, "\(read) cut \(cut)")
+        let nested = xml(#"<ref-clip ref="r9" name="Titles comp" duration="2s"/><ref-clip ref="r8" name="Empty comp" duration="2s"/>"#,
+                         media: #"<media id="r9"><sequence format="r1"><spine><asset-clip ref="r2" start="36040s" duration="1s"/><asset-clip ref="r3" duration="1s"/></spine></sequence></media>"#)
+        let exported = folder.appendingPathComponent("P.fcpxml")
+        try? nested.write(to: exported)
+        var resolve = ProjectArchive.Sources(name: "R", uses: [ntsc: [.init(start: 20, end: 22, timeline: "P", fps: 23.976)]])
+        resolve.projectFiles = [exported.path]
+        ProjectArchive.addNested(["Titles comp", "Empty comp", "Multicam 1"], to: &resolve)
+        let listed = ProjectArchive.plan(resolve, trimmed: true, handles: 1, ffprobe: ffprobe)
+        check("archive: files inside a compound clip go whole, one that can't be read is listed", listed.missing == ["Empty comp", "Multicam 1"]
+              && Set(listed.items.filter { $0.kind == .media }.map(\.original)) == [ntsc, file("Loose/K001.braw"), file("Loose/K001.sidecar")]
+              && listed.items.allSatisfy { $0.trim == nil }, "missing \(listed.missing) \(listed.items.map { "\($0.relative) \(String(describing: $0.trim))" })")
+
+        // A timeline Resolve 21 wrote: a folder with the file inside.
+        let bundle = folder.appendingPathComponent("Bundle.fcpxml")
+        try? FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try? nested.write(to: bundle.appendingPathComponent("Info.fcpxml"))
+        let bundled = ProjectArchive.uses(file: bundle, search: [], ffprobe: nil).uses
+        var made = ProjectArchive.Sources(name: "B", uses: bundled)
+        made.projectFiles = [bundle.path]
+        let packed = ProjectArchive.plan(made, trimmed: false, handles: 1, ffprobe: nil).items.filter { $0.kind == .project }
+        check("archive: a timeline that is a folder is read, and kept whole", bundled[ntsc] != nil && packed.map(\.relative) == ["Bundle.fcpxml/Info.fcpxml"]
+              && packed.first?.source == bundle.appendingPathComponent("Info.fcpxml").path, "\(packed.map(\.source))")
+
+        // The part is only kept when it's surely in the file and counted at the file's own rate.
+        func trim(_ use: ProjectArchive.Use) -> ClosedRange<Double>? {
+            ProjectArchive.plan(.init(name: "T", uses: [ntsc: [use]]), trimmed: true, handles: 1, ffprobe: ffprobe).items.first?.trim
+        }
+        let kept = trim(.init(start: 40.04, end: 42.042, timeline: "T", fps: 23.976))
+        check("archive: a part that isn't certain keeps the whole file", kept.map { abs($0.lowerBound - 39.04) < 0.01 && abs($0.upperBound - 43.042) < 0.01 } == true
+              && trim(.init(start: 40, end: 42, timeline: "T", fps: 25)) == nil && trim(.init(start: 90, end: 92, timeline: "T")) == nil
+              && trim(.init(start: 79, end: 95, timeline: "T")) == nil && trim(.init(start: -36000, end: -35998, timeline: "T")) == nil
+              && trim(.init(start: 42, end: 40, timeline: "T")) == nil && trim(.init(start: 5, end: 5, timeline: "T")) != nil, "kept \(String(describing: kept))")
+        if let kept, let item = ProjectArchive.plan(.init(name: "T", uses: [ntsc: [.init(start: 40.04, end: 42.042, timeline: "T")]]), trimmed: true, handles: 1, ffprobe: ffprobe).items.first {
+            let piece = ProjectArchive.cut([item], into: folder.appendingPathComponent("Cut"), ffmpeg: ffmpeg, ffprobe: ffprobe).items[0]
+            let start = piece.trim?.lowerBound ?? -1
+            // (Frame n of the file has timecode 10:00:00:00 + n.)
+            let wanted = 36000 + (start * 24000 / 1001).rounded() / 24, got = ProjectArchive.probe(piece.source, ffprobe: ffprobe).timecode ?? -1
+            check("archive: a 23.976 piece's timecode is its first frame's", start > 1 && start <= kept.lowerBound + 0.001 && abs(got - wanted) < 0.001, "start \(start) got \(got) wanted \(wanted)")
+            var cutShort = item
+            cutShort.trim = 40...200
+            let short = ProjectArchive.cut([cutShort], into: folder.appendingPathComponent("Short"), ffmpeg: ffmpeg, ffprobe: ffprobe)
+            check("archive: a piece that came out too short isn't used", short.items[0].trim == nil && short.items[0].source == ntsc && short.notes.count == 1, "\(short.notes)")
+        } else { check("archive: a 23.976 piece's timecode is its first frame's", false) }
+
+        // A .drp's text: escaped names, and media that isn't there is listed, not skipped.
+        let amp = file("Tom & Co.mov")
+        try? Data([1]).write(to: URL(fileURLWithPath: amp))
+        let drp = ProjectArchive.uses(resolveText: "<MediaFilePath>\(amp.replacingOccurrences(of: "&", with: "&amp;"))</MediaFilePath><MediaFilePath>/Volumes/Gone/a b.mxf</MediaFilePath><X>/Users/x/readme.txt</X>",
+                                              timeline: "D")
+        let drpWanted: Set<String> = amp.hasPrefix("/Users/") || amp.hasPrefix("/Volumes/") ? [amp, "/Volumes/Gone/a b.mxf"] : ["/Volumes/Gone/a b.mxf"]
+        check("archive: a Resolve project's media, also what isn't there", Set(drp.keys) == drpWanted, "\(drp.keys.sorted())")
+        // (The test's own folder may not be under /Users: the escaped name by itself.)
+        check("archive: a Resolve project's escaped names", Set(ProjectArchive.uses(resolveText: "<P>/Volumes/A &amp; B/c&apos;s.mov</P>", timeline: "D").keys) == ["/Volumes/A & B/c's.mov"])
     }
 
     /// Archive masters on generated clips (ProRes and H.264 with timecode and 4 sound channels,
@@ -358,6 +478,17 @@ extension PhotoSelfTest {
               made.checks[clip.path]?.ok == true && master?.relative == "Raw/A001_C002.mov" && got?.frames == 12 && got?.timecode == "01:02:03:04"
               && got?.colour.first == "unknown" && got?.colour[2] == "bt709" && abs((got?.fps ?? 0) - 24000 / 1001) < 0.001,
               "\(made.checks[clip.path]?.problems ?? []) \(made.notes) \(String(describing: got))")
+        // A RED clip in two files with a master: the master instead of both, its .RMD still along; both can go to the Trash after.
+        let spanned = base.appendingPathComponent("Spanned"), target = base.appendingPathComponent("SpannedNAS")
+        for url in [spanned, target] { try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        let parts = ["B001_C001_001.R3D", "B001_C001_002.R3D", "B001_C001.RMD"].map { spanned.appendingPathComponent($0) }
+        for part in parts { try? Data(repeating: 4, count: 300_000).write(to: part) }
+        let plan = ProjectArchive.plan(.init(name: "Spanned", uses: [parts[0].path: [.init(start: 0, end: .infinity, timeline: "T")]]), trimmed: false, ffprobe: ffprobe)
+        let run = ArchiveRun()
+        await run.start(plan, pluck: nil, targets: [target], ffmpeg: ffmpeg, ffprobe: ffprobe, settings: [parts[0].path: .compact], open: open)
+        let there = Set(OffloadCenter.files(in: target.appendingPathComponent("Spanned/Media")).map(\.path).filter { !$0.hasSuffix(".mhl") })
+        check("archive masters: a master replaces every file of a RED clip", run.phase == .done && there == ["B001_C001_001.mov", "B001_C001.RMD"]
+              && Set(run.replacedOriginals.map(\.path)) == Set(parts.prefix(2).map(\.path)), "\(run.phase) \(there) \(run.replacedOriginals.map(\.path)) \(run.notes)")
         if RawHelperSource.formats.isEmpty {
             skip("archive masters: real RED / Blackmagic RAW", "this build has no raw decoder")
         } else {

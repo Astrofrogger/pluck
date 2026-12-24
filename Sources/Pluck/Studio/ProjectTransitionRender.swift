@@ -32,15 +32,15 @@ enum ProjectTransitionRender {
     static func render(_ project: Project, streams: [String: Set<String>], lengths: [String: Double], settings: EditorRenderSettings,
                        size: CGSize, fps: Double, ffmpeg: String, folder: URL, keyed: [UUID: URL] = [:]) async -> (files: [Int: URL], problem: String?) {
         let clips = project.clips
-        let overlap = ProjectModel.dissolveOverlaps(clips, lengths: lengths)
+        let grid = ProjectFrames(clips, lengths: lengths, fps: fps)
         var files: [Int: URL] = [:]
-        for index in clips.indices.dropFirst() where overlap[index] > 0 {
+        for index in clips.indices.dropFirst() where grid.segments[index].blend > 0 {
             guard let transition = clips[index].transitionIn, ProjectTransitions.native(transition) == nil else { continue }
             guard !Task.isCancelled else { return (files, nil) }
             let taps = Taps(into: index, a: folder.appendingPathComponent("a\(index).mov"), b: folder.appendingPathComponent("b\(index).mov"))
             let arguments = ProjectExports.arguments(project, streams: streams, lengths: lengths, settings: settings, audioOnly: false, size: size,
                                                      fps: fps, titles: nil, subtitles: nil, hardware: false, output: taps.a, taps: taps, keyed: keyed)
-            let outcome = await EditorExport.run(ffmpeg, arguments, total: overlap[index] * 2, progress: { _ in })
+            let outcome = await EditorExport.run(ffmpeg, arguments, total: grid.overlap[index] * 2, progress: { _ in })
             if case .failed(let tail) = outcome, await ScreenshotMode.scene != nil {
                 // Tests: the command, to run by hand.
                 try? ([ffmpeg] + arguments + ["", tail]).joined(separator: "\n")
@@ -48,8 +48,7 @@ enum ProjectTransitionRender {
             }
             guard outcome.isDone else { return (files, outcome.isFailed ? EditorExport.readable(outcome) ?? String(localized: "A transition couldn’t be drawn.") : nil) }
             let out = folder.appendingPathComponent("t\(index).mov")
-            let frames = Int((overlap[index] * 2 * fps).rounded())
-            guard await blend(taps.a, taps.b, to: out, transition, frames: frames, size: size, fps: fps) else {
+            guard await blend(taps.a, taps.b, to: out, transition, frames: grid.segments[index].blend, size: size, fps: fps) else {
                 return (files, String(localized: "A transition couldn’t be drawn."))
             }
             try? FileManager.default.removeItem(at: taps.a)

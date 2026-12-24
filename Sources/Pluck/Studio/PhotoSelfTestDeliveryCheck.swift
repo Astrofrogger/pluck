@@ -47,6 +47,7 @@ extension PhotoSelfTest {
         ]
         // Elsewhere: no targets, so only what the picture and sound do counts.
         let anywhere = DeliveryCheck.Destination.other.spec
+        await deliveryRealTest(folder: folder, ffmpeg: ffmpeg, ffprobe: ffprobe)
         func describe(_ report: DeliveryCheck.Report) -> String {
             report.issues.map { "\($0.severity) \($0.time.map { String(format: "%.2f", $0) } ?? "-") \($0.title): \($0.detail)" }.joined(separator: " | ")
         }
@@ -138,5 +139,57 @@ extension PhotoSelfTest {
         } else {
             check("delivery: stray report for the rest", false)
         }
+    }
+}
+
+extension PhotoSelfTest {
+    /// 10-bit masters, files that can't be read to the end, rotated clips and 23.976 timecodes.
+    private static func deliveryRealTest(folder: URL, ffmpeg: String, ffprobe: String) async {
+        func file(_ name: String, _ args: [String]) async -> URL {
+            let url = folder.appendingPathComponent(name)
+            _ = await DeliveryCheck.output(ffmpeg, ["-nostdin", "-v", "error", "-y"] + args + [url.path])
+            return url
+        }
+        func check(_ file: URL, _ spec: DeliveryCheck.Destination = .other) async -> [DeliveryCheck.Issue] {
+            (try? await DeliveryCheck.run(file, spec: spec.spec, ffmpeg: ffmpeg, ffprobe: ffprobe) { _, _ in })?.issues ?? []
+        }
+        func said(_ issues: [DeliveryCheck.Issue]) -> String { issues.map { "\($0.severity) \($0.time ?? -1) \($0.title)" }.joined(separator: " | ") }
+
+        // One frame left between two shots, a little brighter and flatter than they are (less than a flash), in 8 and in 10 bits.
+        let graph = "[0:v]null[a];[1:v]eq=brightness=0.13:contrast=0.6[b];[2:v]transpose,scale=640:360,hue=h=120,setsar=1[c];[a][b][c]concat=n=3:v=1:a=0[v]"
+        let inputs = ["-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2", "-f", "lavfi", "-i", "smptebars=s=640x360:r=25:d=0.04",
+                      "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2", "-filter_complex", graph, "-map", "[v]"]
+        let eight = await check(file("eight.mov", inputs + ["-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"]))
+        let ten = await check(file("ten.mov", inputs + ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"]))
+        func flash(_ issues: [DeliveryCheck.Issue]) -> Bool { issues.contains { $0.title == "Flash frame" && abs(($0.time ?? 0) - 2) < 0.1 } }
+        PhotoSelfTest.check("delivery: a stray frame is found in 8 bits", flash(eight), said(eight))
+        PhotoSelfTest.check("delivery: and in a 10-bit ProRes", flash(ten), said(ten))
+
+        // A file cut off halfway (its index at the front still promises all of it).
+        let whole = await file("whole.mp4", ["-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=20", "-f", "lavfi", "-i", "sine=f=400:d=20", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                                             "-c:a", "aac", "-movflags", "+faststart"])
+        let half = folder.appendingPathComponent("half.mp4")
+        if let data = try? Data(contentsOf: whole) { try? data.prefix(data.count / 2).write(to: half) }
+        let good = await check(whole), bad = await check(half)
+        PhotoSelfTest.check("delivery: a cut-off file is a problem, a whole one isn't",
+                            bad.contains { $0.severity == .problem } && !good.contains { $0.severity == .problem }, "\(said(bad)) // \(said(good))")
+
+        // Portrait from a phone: stored lying down, 9:16 when shown.
+        let flat = await file("flat.mp4", ["-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=25:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        let turned = await file("turned.mp4", ["-display_rotation", "90", "-i", flat.path, "-c", "copy"])
+        let shape = await check(turned, .online), lying = await check(flat, .online)
+        PhotoSelfTest.check("delivery: a rotated clip has its upright shape",
+                            shape.contains { $0.title == "Wrong picture shape" } && !lying.contains { $0.title == "Wrong picture shape" }, "\(said(shape)) // \(said(lying))")
+
+        // Two sound tracks: the first is checked, and the report says so.
+        let tracks = await file("tracks.mov", ["-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=25:d=1", "-f", "lavfi", "-i", "sine=f=400:d=1", "-f", "lavfi", "-i", "sine=f=500:d=1",
+                                               "-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        let facts = (try? await DeliveryCheck.run(tracks, spec: DeliveryCheck.Destination.other.spec, ffmpeg: ffmpeg, ffprobe: ffprobe) { _, _ in })?.facts ?? []
+        PhotoSelfTest.check("delivery: says which sound track was checked", facts.contains { $0.1.contains("track 1 of 2") }, "\(facts)")
+
+        PhotoSelfTest.check("delivery: timecode counts 23.976 and 29.97 frames",
+                            DeliveryCheck.timecode(3600, fps: 24000.0 / 1001) == "00:59:56:10" && DeliveryCheck.timecode(3600, fps: 25) == "01:00:00:00"
+                                && DeliveryCheck.timecode(3600, fps: 30000.0 / 1001) == "00:59:56:12",
+                            DeliveryCheck.timecode(3600, fps: 24000.0 / 1001) + ", " + DeliveryCheck.timecode(3600, fps: 30000.0 / 1001))
     }
 }

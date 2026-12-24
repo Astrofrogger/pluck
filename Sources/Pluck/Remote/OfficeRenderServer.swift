@@ -166,7 +166,7 @@ final class OfficeRenderServer {
     }
 
     private func saveDevices() {
-        if let data = try? JSONEncoder().encode(devices) { OfficeLink.Keychain.save(data, as: Self.devicesAccount) }
+        if let data = try? JSONEncoder().encode(devices) { OfficeLink.Keychain.save(data, as: Self.devicesAccount, replacing: false) }
     }
 
     func start() {

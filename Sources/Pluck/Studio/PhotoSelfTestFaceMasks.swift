@@ -7,7 +7,65 @@ import UniformTypeIdentifiers
 /// that has a face (the first in -PluckScreenshotPhotos that does), each part is found, lies in its face (or person),
 /// eyes and lips stay out of the face skin, one person is part of everyone, and a half-size picture gives the same masks.
 extension PhotoSelfTest {
+    /// A preset on another photo: the look, and that photo's own frame and masks.
+    private static func presetKeeps() {
+        var own = PhotoAdjustments()
+        own.crop = .square; own.straighten = 3; own.fillEdges = true; own.exposure = 1
+        own.masks = [PhotoMask(part: MaskPart(kind: .brush))]
+        own.border = PhotoBorder()
+        var look = PhotoAdjustments()
+        look.exposure = -1; look.contrast = 30; look.straighten = 9; look.crop = .fourFive
+        let plain = look.keepingOwn(of: own)
+        check("preset keeps the photo's frame and masks", plain.exposure == -1 && plain.contrast == 30 && plain.crop == .square && plain.straighten == 3
+              && plain.fillEdges == true && plain.masks == own.masks && plain.border == own.border, "\(plain.crop), \(plain.straighten), \(plain.masks.count) masks")
+        let sky = PhotoMask(part: MaskPart(kind: .sky)), subject = PhotoMask(part: MaskPart(kind: .subject))
+        look.masks = [sky]
+        var bare = own
+        bare.masks = []
+        var before = own
+        before.masks = [subject]
+        check("preset masks never replace the photo's own", look.keepingOwn(of: own, known: [sky, subject]).masks == own.masks
+              && look.keepingOwn(of: bare).masks == [sky] && look.keepingOwn(of: before, known: [sky, subject]).masks == [sky])
+        check("a preset without masks takes an earlier preset's away, not the photo's own", PhotoAdjustments().keepingOwn(of: before, known: [sky, subject]).masks.isEmpty
+              && PhotoAdjustments().keepingOwn(of: own, known: [sky, subject]).masks == own.masks)
+    }
+
+    /// A small hard stroke beside a big soft one keeps its edge; strokes painted before `ownEdge` stay as they were.
+    private static func brushEdges() {
+        let size = CGSize(width: 400, height: 200)
+        func strokes(_ own: Bool?) -> [BrushStroke] {
+            [BrushStroke(points: [CGPoint(x: 0.2, y: 0.5)], size: 0.2, softness: 1, ownEdge: own),
+             BrushStroke(points: [CGPoint(x: 0.75, y: 0.5)], size: 0.2, softness: 0, ownEdge: own)]
+        }
+        func row(_ s: [BrushStroke]) -> [UInt8] {
+            var p = [UInt8](repeating: 0, count: 400 * 200)
+            PhotoEngine.context.render(PhotoMasks.brush(s, size: size), toBitmap: &p, rowBytes: 400, bounds: CGRect(origin: .zero, size: size), format: .L8, colorSpace: nil)
+            return Array(p[(100 * 400)..<(101 * 400)])
+        }
+        // How many pixels the hard stroke's right edge (at 340) takes from white to black.
+        func ramp(_ r: [UInt8]) -> Int { r[300..<400].filter { $0 > 5 && $0 < 250 }.count }
+        let old = row(strokes(nil)), new = row(strokes(true))
+        check("a hard stroke stays hard beside a soft one", ramp(new) <= 4 && ramp(old) > 20 && new[300] > 250 && new[80] > 100 && new[200] < 5,
+              "under 5 px of edge (before: over 20); got \(ramp(new)) and \(ramp(old)), \(new[300]), \(new[80])")
+        check("strokes alike look as before", row([strokes(true)[0]]) == row([strokes(nil)[0]]))
+    }
+
+    /// A damaged depth finder is taken away and offered again.
+    private static func damagedDepth() {
+        guard !PhotoDepth.isReady else { skip("damaged depth finder", "the real one is here"); return }
+        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Pluck/Models/DepthAnythingV2SmallF16.mlmodelc", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let there = PhotoDepth.isReady
+        let found = PhotoDepth.nearness("/tmp/pluck-selftest/damaged.jpg", from: CIImage(color: .gray).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64)),
+                                        context: PhotoEngine.context)
+        check("a damaged depth finder can be downloaded again", there && found == nil && !PhotoDepth.isReady)
+    }
+
     static func faceMasks() async {
+        presetKeeps()
+        brushEdges()
+        damagedDepth()
         // Old catalogue: read, saved again the same, and no new key.
         let old = #"{"exposure":0.5,"process":6,"masks":[{"id":"6F1C3E64-1B0A-4C1F-9F57-3D2C5B8A9E01","kind":"subject","parts":[{"id":"0B8E2F4A-7C6D-4E3B-A2F1-9D8C7B6A5E40","kind":"radial","mode":"add","a":[0.5,0.5]}],"exposure":0.3}]}"#
         let read = try? JSONDecoder().decode(PhotoAdjustments.self, from: Data(old.utf8))

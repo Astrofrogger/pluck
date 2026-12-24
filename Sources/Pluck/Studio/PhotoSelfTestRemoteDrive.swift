@@ -200,6 +200,9 @@ extension PhotoSelfTest {
             check("drive: streaming off: the host refuses streamed pieces", pieceRefused)
             UserDefaults.standard.set(true, forKey: RemoteNetworkHost.streamKey)
 
+            RemoteDriveOverlay.quiet = 0.3
+            await driveWritesUnmounted(root: root, id: id)
+
             // An office from before writing (driveInfo without `write`): a read-only mount.
             RemoteDriveWriteHost.offered = false
             let point = try await network.mount(id)

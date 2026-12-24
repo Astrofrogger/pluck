@@ -37,7 +37,11 @@ final class PlayerNowPlaying {
         }
         on(center.changePlaybackPositionCommand) { [weak self] event in
             guard let self, let event = event as? MPChangePlaybackPositionCommandEvent else { return false }
+            // (Playing goes on from there: showing a frame alone would be overtaken by the next one played.)
+            let playing = player.isPlaying
+            player.stop()
             player.show(Int(event.positionTime * player.fps))
+            if playing { player.play() }
             update()
             return true
         }

@@ -168,6 +168,7 @@ enum SocialCutdowns {
         // Cuts: ffmpeg's scene detection, plus big changes between neighbouring looks.
         var bounds: [Double] = []
         if let ffmpeg { bounds = await Shorts.cuts(in: file, from: 0, to: duration, ffmpeg: ffmpeg) }
+        try Task.checkCancellation()
         bounds = bounds.filter { $0 > 0.1 && $0 < duration - 0.1 }
         for i in samples.indices.dropFirst() where difference(samples[i - 1].thumb, samples[i].thumb) > 0.18 {
             let a = samples[i - 1].time, b = samples[i].time
@@ -528,8 +529,9 @@ enum SocialCutdowns {
     }
 
     /// Writes one format next to the others in `render.folder`: "<name>_9x16.mp4" (".mov" when the
-    /// source isn’t an MP4 or for ProRes, so its sound can be copied as it is).
-    static func render(_ analysis: Analysis, _ render: Render, ffmpeg: String,
+    /// source isn’t an MP4 or for ProRes, so its sound can be copied as it is). H.264 is always SDR; ProRes keeps
+    /// the source's start timecode and reel, to finish in Resolve.
+    static func render(_ analysis: Analysis, _ render: Render, ffmpeg: String, ffprobe: String? = nil,
                        progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("pluck-cutdown-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
@@ -549,13 +551,15 @@ enum SocialCutdowns {
             CGImageDestinationFinalize(destination)
             inputs += ["-i", url.path]
         }
-        let graph = try filterGraph(analysis, render, commandFile: work.appendingPathComponent("path.txt"), captions: captions)
+        var graph = try filterGraph(analysis, render, commandFile: work.appendingPathComponent("path.txt"), captions: captions)
+        if !render.proRes { graph = await AIStudio.inSDR(graph, from: analysis.file, ffmpeg: ffmpeg, ffprobe: ffprobe) }
+        let tags = render.proRes ? await FrameRewriter.keepingSource(analysis.file, input: 0, ffprobe: ffprobe) : []
         let ext = !render.proRes && ["mp4", "m4v"].contains(analysis.file.pathExtension.lowercased()) ? "mp4" : "mov"
         let name = analysis.file.deletingPathExtension().lastPathComponent + "_" + render.format.tag
         let output = EditorExport.reserve(folder: render.folder.path, name: name, fileExtension: ext)
         let args = ["-nostdin", "-y", "-v", "error", "-progress", "pipe:1"] + inputs
             + ["-filter_complex", graph, "-map", "[out]", "-map", "0:a?",
-               ] + videoArguments(proRes: render.proRes) + ["-c:a", "copy", EditorExport.partial(output).path]
+               ] + tags + videoArguments(proRes: render.proRes) + ["-c:a", "copy", EditorExport.partial(output).path]
         let outcome = await EditorExport.run(ffmpeg, args, total: analysis.duration, progress: progress)
         switch outcome {
         case .done:

@@ -40,6 +40,12 @@ struct PhotoImportSheet: View {
     @State private var copying = false
     @State private var progress = 0
     @State private var problem: String?
+    /// The card or folder is being gone through (what was found in the one before is gone).
+    @State private var looking = false
+    @State private var stopping = false
+    /// After a copy that didn't bring everything: the photos still to copy.
+    @State private var remaining: [PhotoImporter.Planned] = []
+    @State private var fromCard = false
 
     private var folder: URL {
         folderPath.isEmpty ? FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("Pluck", isDirectory: true)
@@ -158,7 +164,12 @@ struct PhotoImportSheet: View {
             }
             StudioDashedButton(title: "Add a card or folder…") { pick() }
                 .help("Folders or photos; ⌘-click to choose several")
-            if !sources.isEmpty && items.isEmpty {
+            if looking {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Looking for photos…").font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
+                }
+            } else if !sources.isEmpty && items.isEmpty {
                 OffloadNote(symbol: "exclamationmark.triangle", text: Text("No photos found there."), colour: Design.Studio.warn)
             }
         }
@@ -210,24 +221,33 @@ struct PhotoImportSheet: View {
             }
         }
         if let problem, report == nil { OffloadNote(symbol: "exclamationmark.triangle", text: Text(problem), colour: Design.Studio.warn) }
-        if let report { safety(report) }
+        if let report, !copying { safety(report) }
         VStack(spacing: 10) {
             HStack(spacing: 8) {
-                if report != nil {
+                if let report, !copying {
+                    if !remaining.isEmpty {
+                        Button("Try Again") { copyRemaining(report) }
+                            .buttonStyle(StudioFlatButtonStyle(height: 32))
+                    }
                     Button { dismiss() } label: { Text("Done").frame(maxWidth: .infinity) }
                         .buttonStyle(StudioFlatButtonStyle(prominent: true, height: 32))
                         .keyboardShortcut(.defaultAction)
+                } else if copying {
+                    Button("Stop") { stopping = true }
+                        .buttonStyle(StudioFlatButtonStyle(height: 32))
+                        .keyboardShortcut(.cancelAction).disabled(stopping)
+                        .help("Stops after the photo being copied now")
                 } else {
                     Button("Cancel", role: .cancel) { dismiss() }
                         .buttonStyle(StudioFlatButtonStyle(height: 32))
-                        .keyboardShortcut(.cancelAction).disabled(copying)
+                        .keyboardShortcut(.cancelAction)
                     Button(action: start) {
                         Label(items.isEmpty ? String(localized: "Import") : String(localized: "Import \(items.count) Photos"),
                               systemImage: "arrow.down").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(StudioFlatButtonStyle(prominent: true, height: 32))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(items.isEmpty || copying || (copy && backupOn && backup == nil))
+                    .disabled(items.isEmpty || looking || (copy && backupOn && backup == nil))
                 }
             }
             if copy && report == nil {
@@ -318,9 +338,9 @@ struct PhotoImportSheet: View {
         return (offset < 0 ? "−" : "+") + (format.string(from: abs(offset)) ?? "")
     }
 
-    private func setSample(_ cam: PhotoImporter.Camera, _ url: URL) {
+    private func setSample(_ cam: PhotoImporter.Camera, _ url: URL, _ date: Date? = nil) {
         samples[cam.key] = url
-        sampleDates[cam.key] = PhotoImporter.captureDate(url)
+        sampleDates[cam.key] = date ?? PhotoImporter.captureDate(url)
         offsets[cam.key] = nil
     }
 
@@ -342,7 +362,7 @@ struct PhotoImportSheet: View {
             Image(systemName: report.safe ? "checkmark.shield.fill" : photosIn ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 16)).foregroundStyle(colour).frame(width: 20)
             VStack(alignment: .leading, spacing: 3) {
-                Text(report.safe ? "Safe to format" : photosIn ? "Photos copied and checked" : "Not safe to format")
+                Text(report.safe ? "Safe to format" : photosIn ? "Photos copied and checked" : fromCard ? "Not safe to format" : "Some photos weren’t copied")
                     .font(Design.Studio.body.weight(.semibold)).foregroundStyle(colour)
                 if photosIn && !report.left.isEmpty {
                     Text(AttributedString(localized: "Not safe to format: ^[\(report.left.count) other file](inflect: true) only on the card"))
@@ -401,22 +421,27 @@ struct PhotoImportSheet: View {
         if urls.contains(where: cards.contains) { copy = true }
         if named { album = suggested }
         let list = urls
+        found = []; items = []; cameraList = []; bytes = 0
+        looking = !urls.isEmpty
         Task {
-            let (photos, grouped, cams) = await Task.detached(priority: .userInitiated) {
+            let (photos, grouped, cams, dates, size) = await Task.detached(priority: .userInitiated) {
                 let photos = PhotoCatalog.photos(in: list).map { URL(fileURLWithPath: $0) }
                 let grouped = PhotoImporter.items(photos)
-                return (photos, grouped, PhotoImporter.cameras(in: grouped.map(\.primary)))
+                let cams = PhotoImporter.cameras(in: grouped.map(\.primary))
+                return (photos, grouped, cams, cams.map { PhotoImporter.captureDate($0.photos[0]) },
+                        photos.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) })
             }.value
             guard sources == list else { return }  // (a later choice is being looked through)
+            looking = false
             found = photos
             items = grouped
             cameraList = cams
             samples = samples.filter { key, _ in cams.contains { $0.key == key } }
             offsets = offsets.filter { key, _ in cams.contains { $0.key == key } }
-            for cam in cams where samples[cam.key] == nil { setSample(cam, cam.photos[0]) }
+            for (cam, date) in zip(cams, dates) where samples[cam.key] == nil { setSample(cam, cam.photos[0], date) }
             // Tests: -PluckScreenshotImportClock YES sets the second camera's clock two hours off.
             if ScreenshotMode.scene == "photo", UserDefaults.standard.bool(forKey: "PluckScreenshotImportClock"), cams.count > 1 { offsets[cams[1].key] = 7200 }
-            bytes = photos.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+            bytes = size
         }
     }
 
@@ -454,38 +479,46 @@ struct PhotoImportSheet: View {
             return
         }
         copying = true
-        problem = nil
         progress = 0
-        let list = items, folder = self.folder, backup = self.backup, byDate = self.byDate, rename = self.rename, offsets = self.offsets
-        let fromCard = sources.contains(where: cards.contains) || (ScreenshotMode.scene == "photo" && UserDefaults.standard.bool(forKey: "PluckScreenshotImportGo"))
+        let list = items, offsets = self.offsets
+        fromCard = sources.contains(where: cards.contains) || (ScreenshotMode.scene == "photo" && UserDefaults.standard.bool(forKey: "PluckScreenshotImportGo"))
         let cardSources = sources.filter(cards.contains)
         Task {
-            var imported: [String] = []
-            var pairs: [(source: URL, path: String)] = []
             var summary = PhotoImporter.Report(total: list.count, copies: backup == nil ? 1 : 2)
             // In the order they were taken, each camera's clock shifted by its offset.
             let planned = await Task.detached(priority: .userInitiated) { PhotoImporter.plan(list, offsets: offsets) }.value
             // Only photos are copied: whatever else is on the card stays, and keeps it from being safe to format.
             summary.left = await Task.detached(priority: .userInitiated) { PhotoImporter.leftOnCards(cardSources, items: list) }.value
-            // Tests: -PluckScreenshotImportHold YES stops halfway, to picture the progress.
-            let hold = ScreenshotMode.scene == "photo" && UserDefaults.standard.bool(forKey: "PluckScreenshotImportHold")
-            for photo in planned {
-                if hold && progress == planned.count / 2 { try? await Task.sleep(for: .seconds(600)) }
-                let result = await Task.detached(priority: .userInitiated) {
-                    PhotoImporter.copy(photo, to: folder, backup: backup, byDate: byDate, rename: rename)
-                }.value
-                if case .failure(let error) = result { problem = error.localizedDescription }
-                if let path = summary.add(result, photo.item.primary.lastPathComponent) { imported.append(path); pairs.append((photo.item.primary, path)) }
-                progress += 1
-            }
-            await applyTemplate(pairs)
-            copying = false
-            if fromCard { report = summary }
-            if !imported.isEmpty {
-                done(imported, name)
-                if problem == nil && !fromCard { dismiss() }
-            }
+            await run(planned, summary, name)
         }
+    }
+
+    /// Only what didn't come in the first time, into the same album.
+    private func copyRemaining(_ report: PhotoImporter.Report) {
+        copying = true
+        progress = report.copied
+        let name = album
+        Task { await run(remaining, report, name) }
+    }
+
+    private func run(_ planned: [PhotoImporter.Planned], _ before: PhotoImporter.Report, _ name: String) async {
+        problem = nil
+        stopping = false
+        var summary = before, pairs: [(source: URL, path: String)] = []
+        // Tests: -PluckScreenshotImportHold YES stops halfway, to picture the progress.
+        let hold = ScreenshotMode.scene == "photo" && UserDefaults.standard.bool(forKey: "PluckScreenshotImportHold")
+        remaining = await PhotoImporter.copyAll(planned, to: folder, backup: backup, byDate: byDate, rename: rename, stop: { stopping }) { photo, result in
+            if case .failure(let error) = result { problem = error.localizedDescription }
+            if let path = summary.add(result, photo.item.primary.lastPathComponent) { pairs.append((photo.item.primary, path)) }
+            progress += 1
+            if hold && progress == planned.count / 2 { try? await Task.sleep(for: .seconds(600)) }
+        }
+        summary.failed = remaining.map(\.item.primary.lastPathComponent)
+        await applyTemplate(pairs)
+        copying = false
+        if fromCard || !remaining.isEmpty { report = summary }
+        if !pairs.isEmpty { done(pairs.map(\.path), name) }
+        if remaining.isEmpty && !fromCard { dismiss() }
     }
 
     /// When it was taken (a sidecar's date, the camera's own date, or the file's date).

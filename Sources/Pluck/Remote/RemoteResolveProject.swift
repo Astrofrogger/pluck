@@ -11,8 +11,10 @@ enum RemoteResolveProject {
         Task.detached { tidyUploads() }
         OfficeActions.register("resolveRoot") { arguments, device in
             try OfficeActions.require(\.browse, device)
+            let place = try RemoteEditHost.share(arguments["share"])
+            guard OfficeActions.sees(place, device) else { throw OfficeActions.refused() }
             // (The originals' place on the host, as Resolve has it in a project built here.)
-            return ["root": try RemoteEditHost.share(arguments["share"]).root.path]
+            return ["root": place.root.path]
         }
         OfficeActions.register("resolvePresets") { _, device in
             try OfficeActions.require(\.render, device)
@@ -94,7 +96,7 @@ enum RemoteResolveProject {
         }
         OfficeActions.register("resolveQueue") { _, device in
             // (sendMissing: this office takes the path map and Render Anyway, and answers resolveMissing.)
-            ["queue": queue.items.suffix(60).reversed().map { $0.summary(for: device.id, position: queue.position($0.id)) }, "sendMissing": true]
+            ["queue": queue.items.filter { $0.deviceID == device.id || sees(share: $0.share, device) }.suffix(60).reversed().map { $0.summary(for: device.id, position: queue.position($0.id)) }, "sendMissing": true]
         }
         OfficeActions.register("resolveCancel") { arguments, device in
             try await queue.cancel(try uuid(arguments["id"]), by: device.id)
@@ -117,8 +119,11 @@ enum RemoteResolveProject {
 
     /// Whether a Mac may know of a project: it has it checked out, or it sees the project's share (none any more: its own role).
     static func sees(_ project: RemoteCheckout.Project, _ device: OfficeRenderServer.Device) -> Bool {
-        if project.holder == device.id { return true }
-        guard let share = project.share.flatMap({ try? RemoteEditHost.share($0) }) else {
+        project.holder == device.id || sees(share: project.share, device)
+    }
+
+    static func sees(share id: String?, _ device: OfficeRenderServer.Device) -> Bool {
+        guard let share = id.flatMap({ try? RemoteEditHost.share($0) }) else {
             let rights = OfficeAccess.shared.rights(for: device)
             return rights.browse || rights.render
         }

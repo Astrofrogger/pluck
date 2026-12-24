@@ -53,6 +53,8 @@ struct PhotoCullPage: View {
     @State private var checks = PhotoChecks.shared
     @State private var reviewing = false
     @State private var autoCulling = false
+    @State private var proposalMemo = PhotoMemo<ProposalKey, [(path: String, reason: String)]>()
+    private struct ProposalKey: Equatable { var all: [String], moments: [CullMoment], marks: Int, checks: Int }
 
     private var current: CullMoment? { moments.first { $0.members.contains(focus ?? "") } ?? moments.first }
 
@@ -70,16 +72,18 @@ struct PhotoCullPage: View {
     /// What Pluck would reject, for one look: undecided photos that look soft or have closed eyes,
     /// and the photos of a moment that aren't its top pick.
     private var proposals: [(path: String, reason: String)] {
-        var tops: [String: String] = [:]
-        for moment in moments where moment.members.count > 1 { for path in moment.members { tops[path] = moment.top } }
-        return all.compactMap { path in
-            guard catalog.record(path).flag == .none else { return nil }
-            if let check = checks.check(path) {
-                if check.looksSoft { return (path, String(localized: "May be out of focus")) }
-                if check.eyesClosed { return (path, String(localized: "Eyes may be closed")) }
+        proposalMemo(ProposalKey(all: all, moments: moments, marks: catalog.marks, checks: checks.checks.count)) {
+            var tops: [String: String] = [:]
+            for moment in moments where moment.members.count > 1 { for path in moment.members { tops[path] = moment.top } }
+            return all.compactMap { path in
+                guard catalog.record(path).flag == .none else { return nil }
+                if let check = checks.check(path) {
+                    if check.looksSoft { return (path, String(localized: "May be out of focus")) }
+                    if check.eyesClosed { return (path, String(localized: "Eyes may be closed")) }
+                }
+                if let top = tops[path], top != path { return (path, String(localized: "Not the top pick of its moment")) }
+                return nil
             }
-            if let top = tops[path], top != path { return (path, String(localized: "Not the top pick of its moment")) }
-            return nil
         }
     }
 
@@ -353,18 +357,35 @@ private struct MomentRow: View {
     }
 }
 
-/// The camera's own preview of a photo (quick), filling its frame.
+/// The camera's own preview of a photo (quick), small, filling its frame. (Its own store: `CullCache` keeps a few screen-size
+/// ones, which a list of small ones would push out.)
 private struct CullThumb: View {
     let path: String
     @State private var image: NSImage?
+    private static let small = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 1000
+        return cache
+    }()
+
+    private static func load(_ path: String) async -> NSImage? {
+        if let known = small.object(forKey: path as NSString) { return known }
+        let made = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+            guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: PhotoCatalog.file(of: path)) as CFURL, nil) else { return nil }
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageIfAbsent: true, kCGImageSourceThumbnailMaxPixelSize: 360,
+                                            kCGImageSourceCreateThumbnailWithTransform: true]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }.value
+        guard let image = made.map({ NSImage(cgImage: $0, size: .zero) }) else { return nil }
+        small.setObject(image, forKey: path as NSString)
+        return image
+    }
 
     var body: some View {
         Color.black.opacity(0.35)
             .overlay { if let image { Image(nsImage: image).resizable().scaledToFill() } }
             .clipShape(.rect(cornerRadius: 4, style: .continuous))
-            .task(id: path) {
-                if let ready = CullCache.shared.image(path) { image = ready } else { image = await CullCache.shared.load(path) }
-            }
+            .task(id: path) { image = await Self.load(path) }
     }
 }
 
@@ -724,7 +745,13 @@ func autoCull(_ moments: [CullMoment], strictness: CullStrictness, checks: Photo
             if flawed.contains(moment.top) { reject.append(moment.top) } else { keep.append(moment.top) }
             continue
         }
-        let best = strictness == .strict ? [moment.top] : moment.onTop
+        var best = strictness == .strict ? [moment.top] : moment.onTop
+        // The best ones all out (soft, closed eyes, rejected before) and none picked yet: the sharpest good one left instead,
+        // so a moment never loses all its photos while one of them is fine.
+        if !open.contains(where: { best.contains($0) && !flawed.contains($0) }), !moment.members.contains(where: { catalog.record($0).flag == .pick }),
+           let next = open.filter({ !flawed.contains($0) }).max(by: { (checks.check($0)?.sharpness ?? 0) < (checks.check($1)?.sharpness ?? 0) }) {
+            best = [next]
+        }
         for path in open {
             if best.contains(path), !flawed.contains(path) { keep.append(path) }
             else if strictness != .gentle || flawed.contains(path) { reject.append(path) }
@@ -746,6 +773,7 @@ private struct CullAuto: View {
         let level = CullStrictness(rawValue: strictness) ?? .balanced
         let decisions = autoCull(moments, strictness: level, checks: checks, catalog: PhotoCatalog.shared)
         let keep = decisions.keep.filter { !left.contains($0) }, reject = decisions.reject.filter { !left.contains($0) }
+        let looking = checks.left(of: moments.flatMap(\.members))
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Text("Auto Cull").font(Design.Studio.sectionTitle)
@@ -773,18 +801,25 @@ private struct CullAuto: View {
                 .padding(.horizontal, 16)
             }
             HStack {
-                Text("\(keep.count) to keep · \(reject.count) to reject").font(Design.Studio.body).foregroundStyle(Design.Studio.textQuiet)
+                if looking > 0 {
+                    ProgressView().controlSize(.small)
+                    Text("Still looking at ^[\(looking) photo](inflect: true)").font(Design.Studio.body).foregroundStyle(Design.Studio.textQuiet)
+                } else {
+                    Text("\(keep.count) to keep · \(reject.count) to reject").font(Design.Studio.body).foregroundStyle(Design.Studio.textQuiet)
+                }
                 Spacer()
                 Button("Cancel", action: cancel).buttonStyle(StudioFlatButtonStyle()).keyboardShortcut(.cancelAction)
                 Button("Apply") { apply(Set(keep), Set(reject)) }
                     .buttonStyle(StudioFlatButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(keep.isEmpty && reject.isEmpty)
+                    .disabled((keep.isEmpty && reject.isEmpty) || looking > 0)
             }
             .padding(16)
         }
         .frame(width: 780, height: 580)
         .background(Design.Studio.panel)
+        // (These before the rest of the library: what isn't looked at yet would be judged as fine.)
+        .onAppear { checks.enqueue(moments.flatMap(\.members).map(PhotoCatalog.file(of:)), first: true) }
     }
 }
 

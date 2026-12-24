@@ -38,6 +38,8 @@ extension PhotoSelfTest {
             return nil
         }
 
+        await photosMoveTest()
+
         // Rename: undone and redone, the Library following.
         let a = write("a.txt")
         add(a)
@@ -238,6 +240,38 @@ extension PhotoSelfTest {
         check("guards: colour tag off keeps the user's tag", afterOff == ["Client"], "\(afterOff)")
         check("guards: colour tag on adds it once", afterOn.sorted() == ["Client", FinderTags.name(6)].sorted(), "\(afterOn)")
 
+        // A title given in the Library stays when the download list is saved (its row has the title too).
+        func made(_ name: String) -> URL {
+            let url = dir.appendingPathComponent(name)
+            try? Data("x".utf8).write(to: url)
+            return url
+        }
+        let named = made("named.mov")
+        if let row = AppDelegate.shared?.manager.addLocalFiles([named]).first {
+            library.record([row])
+            library.setTitle("My own title", for: named.path)
+            library.record([row])
+            check("guards: a renamed item keeps its title", library.entries.first { $0.path == named.path }?.title == "My own title")
+            AppDelegate.shared?.manager.items.removeAll { $0 === row }
+        }
+
+        // The same page's video, sound and clips aren't duplicates of each other; the video twice is.
+        let page = "https://example.com/watch/1"
+        let same = ["talk.mp4", "talk 2.mp4", "talk.m4a", "talk (clip 0.05–0.10).mp4", "talk (clip 0.20–0.30).mp4"].map { name in
+            LibraryStore.Entry(path: made(name).path, title: name, uploader: nil, source: page, duration: nil, size: nil, thumbnail: nil, added: .now, transcriptID: nil)
+        }
+        let doubles = Set(LibraryStore.findDuplicates(same).map(\.file.lastPathComponent))
+        check("guards: duplicates are the same kind of the same page", doubles == ["talk.mp4", "talk 2.mp4"], "\(doubles)")
+        library.insert(same[0])
+        check("guards: a link's entries", library.entries(from: [Links.identity(page + "?utm_source=x")]).map(\.path) == [same[0].path])
+
+        // A clip's own sound, not one whose name only starts the same.
+        let sounds = ["Clip1.wav", "Clip1_2.wav", "Clip10.wav"].map(made)
+        let found = Resolve.cameraSounds(for: dir.appendingPathComponent("Clip1.mov"), video: dir.appendingPathComponent("Clip1.mov")).map(\.lastPathComponent)
+        check("guards: Clip1 doesn't take Clip10's sound", Set(found) == ["Clip1.wav", "Clip1_2.wav"] && sounds.count == 3, "\(found)")
+
+        await watchedFolder(dir)
+
         // An entry moved onto a path that has one already: one entry, and the Library still reads.
         func entry(_ path: String) -> LibraryStore.Entry {
             LibraryStore.Entry(path: path, title: "e", uploader: nil, source: nil, duration: nil, size: nil, thumbnail: nil, added: .now, transcriptID: nil)
@@ -248,6 +282,44 @@ extension PhotoSelfTest {
         library.relocate(from: one, to: two)
         library.record([])
         check("guards: relocate onto an entry leaves one", library.entries.filter { $0.path == two }.count == 1 && !library.entries.contains { $0.path == one })
+    }
+
+    /// A watched folder that goes (its drive unplugged) and comes back with a new file, and one filled while it's looked through.
+    private static func watchedFolder(_ dir: URL) async {
+        let fm = FileManager.default, watched = FootageFolders.shared
+        let shoot = dir.appendingPathComponent("shoot", isDirectory: true), away = dir.appendingPathComponent("away", isDirectory: true)
+        try? fm.createDirectory(at: shoot, withIntermediateDirectories: true)
+        func put(_ name: String, in folder: URL) { try? Data("x".utf8).write(to: folder.appendingPathComponent(name)) }
+        put("a.txt", in: shoot)
+        put("a.jpg", in: shoot)
+        watched.start()
+        guard let folder = watched.add(shoot) else { return check("watched: added", false) }
+        defer { watched.remove(folder.id) }
+        func waits(_ names: Set<String>) async -> Bool {
+            for _ in 0..<50 {
+                if Set((watched.photos[folder.id] ?? []).map { URL(fileURLWithPath: $0).lastPathComponent }) == names { return true }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            return false
+        }
+        check("watched: looked through", await waits(["a.jpg"]))
+        try? await Task.sleep(for: .milliseconds(300))
+        try? fm.moveItem(at: shoot, to: away)
+        watched.refreshPresence()
+        for _ in 0..<50 where watched.isThere(folder) { try? await Task.sleep(for: .milliseconds(100)) }
+        check("watched: gone, its files still listed", !watched.isThere(folder) && watched.photos[folder.id]?.count == 1)
+        put("b.jpg", in: away)
+        try? fm.moveItem(at: away, to: shoot)
+        watched.refreshPresence()
+        // (Under the 5 s a watcher waits: found because it's back.)
+        check("watched: back, looked through again", await waits(["a.jpg", "b.jpg"]))
+        // Asked for during a look: once more after it.
+        for _ in 0..<50 where watched.scanning.contains(folder.id) { try? await Task.sleep(for: .milliseconds(50)) }
+        watched.scan(folder)
+        try? await Task.sleep(for: .milliseconds(1))
+        put("c.jpg", in: shoot)
+        watched.scan(folder)
+        check("watched: a change during a look isn't missed", await waits(["a.jpg", "b.jpg", "c.jpg"]))
     }
 
     private static func movedAcrossDrives(_ dir: URL, into target: URL, add: (URL) -> Void) async {

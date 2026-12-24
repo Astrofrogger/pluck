@@ -25,6 +25,15 @@ struct PhotoPage: View {
     @State private var checkFilter: Bool?
     /// Moments: similar photos stacked, the strongest on top. Starts on for anyone who had "One per Burst" on.
     @AppStorage("photoMoments") private var momentsOn = false
+    @AppStorage("photoSort") private var sort = PhotoSort.standard
+    /// What Find looks for: what's typed, once the typing rests a moment.
+    @State private var searched = ""
+    /// The lists as last worked out: the body asks for them many times at each redraw.
+    @State private var filterMemo = PhotoMemo<FilterKey, [String]>()
+    @State private var sortMemo = PhotoMemo<FilterKey, [String]>()
+    @State private var progressMemo = PhotoMemo<ProgressKey, (kept: Int, rejected: Int)>()
+    @State private var deletingAlbum: PhotoAlbum?
+    @State private var deletingSmart: SmartAlbum?
     @State private var styles = PhotoStyles.shared
     /// The moments opened in place: a photo of each (its first when opened), so it stays open when regrouped.
     @State private var openMoments: Set<String> = []
@@ -86,33 +95,60 @@ struct PhotoPage: View {
         }
     }
 
-    /// What the filters and the search leave, before moments.
+    /// What the filtered list comes from (nil: not looked at), so it's only worked out again when one of these changes.
+    private struct FilterKey: Equatable {
+        var photos: [String], flag: PhotoRecord.Flag? = nil, stars = 0, label: String? = nil, fine: Bool? = nil, pick: Set<String>? = nil, words = ""
+        var sort = PhotoSort.standard
+        var marks: Int?, checks: Int?, known: [Int] = []
+    }
+    private struct ProgressKey: Equatable { var photos: [String], marks: Int }
+
+    /// What the filters and the search leave, before moments (which keep their order in time).
     private var filtered: [String] {
-        var list = catalog.photos(in: source).filter { path in
-            let record = catalog.record(path)
-            let fine = checks.check(path).map { !$0.possibleReject }
-            return record.rating >= minRating && (flagFilter == nil || record.flag == flagFilter) && (labelFilter == nil || record.label == labelFilter)
-                && (checkFilter == nil || fine == checkFilter)
+        var key = FilterKey(photos: catalog.photos(in: source), flag: flagFilter, stars: minRating, label: labelFilter, fine: checkFilter,
+                            pick: source == .map ? mapPick : nil, words: searched)
+        if flagFilter != nil || minRating > 0 || labelFilter != nil || !searched.isEmpty { key.marks = catalog.marks }
+        if checkFilter != nil { key.checks = checks.checks.count }
+        if !searched.isEmpty { key.known = [PhotoIndex.shared.count, PhotoPeople.shared.revision, catalog.tags.count] }
+        return filterMemo(key) {
+            var list = key.photos
+            if key.marks != nil {
+                list = list.filter { path in
+                    let record = catalog.record(path)
+                    return record.rating >= minRating && (flagFilter == nil || record.flag == flagFilter) && (labelFilter == nil || record.label == labelFilter)
+                }
+            }
+            if let checkFilter { list = list.filter { checks.check($0).map { !$0.possibleReject } == checkFilter } }
+            if let pick = key.pick { list = list.filter(pick.contains) }
+            // Its name, keywords, what's in the picture or the text in it: every word typed.
+            let words = PhotoSearch.words(searched)
+            if !words.isEmpty {
+                // Every word matched first, then what means the same ("coast" finding the beach), as Find did before tags.
+                let exact = list.filter { PhotoSearch.matches(words, PhotoSearch.words(of: $0)) }
+                let alike = PhotoIndex.shared.search(searched.split(separator: " ").map(String.init), within: Set(list)).map(\.path)
+                // A person's name finds their photos.
+                let named = PhotoPeople.shared.photos(named: searched.split(separator: " ").map(String.init))
+                let byPerson = named.isEmpty ? [] : list.filter { named.contains(PhotoCatalog.file(of: $0)) }
+                var seen: Set<String> = []
+                list = (exact + alike + byPerson).filter { seen.insert($0).inserted }
+            }
+            return list
         }
-        if source == .map, let mapPick { list = list.filter(mapPick.contains) }
-        // Its name, keywords, what's in the picture or the text in it: every word typed.
-        let words = PhotoSearch.words(editing.search)
-        if !words.isEmpty {
-            // Every word matched first, then what means the same ("coast" finding the beach), as Find did before tags.
-            let exact = list.filter { PhotoSearch.matches(words, PhotoSearch.words(of: $0)) }
-            let alike = PhotoIndex.shared.search(editing.search.split(separator: " ").map(String.init), within: Set(list)).map(\.path)
-            // A person's name finds their photos.
-            let named = PhotoPeople.shared.photos(named: editing.search.split(separator: " ").map(String.init))
-            let byPerson = named.isEmpty ? [] : list.filter { named.contains(PhotoCatalog.file(of: $0)) }
-            var seen: Set<String> = []
-            list = (exact + alike + byPerson).filter { seen.insert($0).inserted }
-        }
-        return list
+    }
+
+    /// The filtered photos in the order chosen.
+    private var inOrder: [String] {
+        let list = filtered
+        guard sort != .standard else { return list }
+        var key = FilterKey(photos: list, sort: sort)
+        if sort == .rating { key.marks = catalog.marks }
+        if sort == .date { _ = PhotoFacts.shared.facts; key.known = [PhotoFacts.shared.revision, checks.checks.count] }
+        return sortMemo(key) { sort.sorted(list) }
     }
 
     /// What the page lists: the filtered photos, or with Moments on, their stacks.
     private var listing: PhotoMoments.Listing {
-        guard momentsOn else { return PhotoMoments.Listing(paths: filtered) }
+        guard momentsOn else { return PhotoMoments.Listing(paths: inOrder) }
         return momentsCache.listing(filtered, checks: checks.checks, style: styles.chosenStyle, expanded: openMoments)
     }
 
@@ -293,7 +329,7 @@ struct PhotoPage: View {
             // Back in Edit (or one at a time) from last time: with the first photo.
             if view != .grid, focus == nil { focus = photos.first }
             FootageFolders.shared.start()
-            catalog.readSidecars(catalog.allPhotos)
+            catalog.readSidecars(catalog.photos(in: source) + catalog.allPhotos)
             PhotoClientShare.pullDecisions()
             // The library's background work (what's in each photo, checks, facts, faces, tags) a few seconds later: started
             // at once, it shared the GPU with the first photo shown and made it wait.
@@ -304,7 +340,7 @@ struct PhotoPage: View {
                 PhotoFacts.shared.enqueue(catalog.allPhotos)
                 PhotoPeople.shared.enqueue(catalog.allPhotos)
                 PhotoTagger.shared.enqueue(catalog.allPhotos)
-                PhotoPreviewBuilder.shared.enqueue(photos)
+                PhotoPreviewBuilder.shared.enqueue(photos, around: focus)
             }
             PhotoRender.trimCaches()
             // Screenshots: -PluckScreenshotLoupe YES shows the first photo large.
@@ -391,12 +427,19 @@ struct PhotoPage: View {
         .onChange(of: view) { _, mode in if mode != .edit { editing.cropping = false; editing.zoomed = false } }
         // People waits while a photo is edited here, not while another page is open.
         .onChange(of: view, initial: true) { _, mode in PhotoPeople.pageEditing = mode == .edit || mode == .compare }
-        .onChange(of: editing.search) { keepFocusInFilter() }
+        // (Find looks through every photo's words: not at each letter.)
+        .task(id: editing.search) {
+            if !editing.search.isEmpty { try? await Task.sleep(for: .milliseconds(200)) }
+            if !Task.isCancelled, searched != editing.search { searched = editing.search }
+        }
+        .onChange(of: searched) { keepFocusInFilter() }
+        .onChange(of: focus) { if view != .grid { PhotoPreviewBuilder.shared.enqueue(photos, around: focus) } }
         // A photo chosen in ⌘F's search: shown on its own, nothing filtering it out.
         .onChange(of: editing.reveal, initial: true) {
             guard let key = editing.reveal else { return }
             editing.reveal = nil
             editing.search = ""
+            searched = ""
             source = .all
             flagFilter = nil; minRating = 0; labelFilter = nil; checkFilter = nil
             focus = key
@@ -417,7 +460,22 @@ struct PhotoPage: View {
                 source = .smart(saved.id)
             }
         }
-        .onChange(of: sourceKey) { mapPick = nil; PhotoPreviewBuilder.shared.enqueue(photos) }
+        .onChange(of: sourceKey) { mapPick = nil; PhotoPreviewBuilder.shared.enqueue(photos, around: focus) }
+        .alert(Text("Delete “\(deletingAlbum?.name ?? deletingSmart?.name ?? "")”?"),
+               isPresented: Binding(get: { deletingAlbum != nil || deletingSmart != nil }, set: { if !$0 { deletingAlbum = nil; deletingSmart = nil } })) {
+            Button("Delete", role: .destructive) {
+                if let album = deletingAlbum {
+                    if source == .album(album.id) { source = .all }
+                    catalog.deleteAlbum(album.id)
+                } else if let album = deletingSmart {
+                    if source == .smart(album.id) { source = .all }
+                    catalog.deleteSmartAlbum(album.id)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The photos and their edits stay.")
+        }
     }
 
     // MARK: - Sidebar
@@ -463,10 +521,7 @@ struct PhotoPage: View {
                             .contextMenu {
                                 Button("Edit Smart Album…") { editingSmart = album }
                                 Divider()
-                                Button("Delete Smart Album", role: .destructive) {
-                                    if source == .smart(album.id) { source = .all }
-                                    catalog.deleteSmartAlbum(album.id)
-                                }
+                                Button("Delete Smart Album", role: .destructive) { deletingSmart = album }
                             }
                     }
                 } accessory: {
@@ -489,7 +544,7 @@ struct PhotoPage: View {
                 PeopleSidebarSection(selected: { if case .person(let id) = source { id } else { nil } }()) { id in
                     source = .person(id)
                     selection = []
-                    focus = catalog.photos(in: source).first
+                    focus = photos.first
                 }
                 if !photoFolders.isEmpty {
                     SidebarGap()
@@ -531,14 +586,11 @@ struct PhotoPage: View {
                     }
                 }
                 Divider()
-                Button("Delete Album", role: .destructive) {
-                    if source == .album(album.id) { source = .all }
-                    catalog.deleteAlbum(album.id)
-                }
+                Button("Delete Album", role: .destructive) { deletingAlbum = album }
             }
             .draggable(album.id.uuidString)
             .dropDestination(for: URL.self) { urls, _ in
-                catalog.add(PhotoCatalog.photos(in: urls), to: album.id)
+                Task { catalog.add(await PhotoCatalog.found(in: urls), to: album.id) }
                 return true
             }
     }
@@ -552,7 +604,7 @@ struct PhotoPage: View {
     }
 
     private func row(_ item: PhotoCatalog.Source, symbol: String, title: Text, indent: Int = 0) -> some View {
-        let count = catalog.photos(in: item).count
+        let count = PhotoLists.shared.count(item)
         // A zero fainter, as LightCraft does.
         return SidebarRow(symbol: symbol, title: title, detail: Text(verbatim: "\(count)").foregroundStyle(count == 0 ? HierarchicalShapeStyle.tertiary : .secondary),
                           selected: source == item, indent: indent) {
@@ -561,7 +613,9 @@ struct PhotoPage: View {
         .onTapGesture {
             source = item
             selection = []
-            focus = catalog.photos(in: item).first
+            mapPick = nil
+            // (The first one shown: a filter may hide the source's first.)
+            focus = photos.first
         }
     }
 
@@ -622,6 +676,7 @@ struct PhotoPage: View {
                 .help("Fit or 100 % (Z)")
             } else {
                 filterMenu()
+                sortMenu
                 Spacer()
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Design.Studio.textQuiet)
@@ -657,7 +712,7 @@ struct PhotoPage: View {
         Task { @MainActor in
             var urls: [URL] = []
             for provider in providers { if let url = await provider.load(URL.self) { urls.append(url) } }
-            importPhotos(urls)
+            await importPhotos(urls)
         }
         return true
     }
@@ -670,15 +725,15 @@ struct PhotoPage: View {
     }
 
     /// The moments to cull: every photo shown, in moments, the ranking's top photo of each marked.
-    private var cullMoments: [CullMoment] {
-        CullMoment.all(filtered, listing: cullCache.listing(filtered, checks: checks.checks, style: styles.chosenStyle, expanded: []))
-    }
+    private var cullMoments: [CullMoment] { cullCache.moments(filtered, checks: checks.checks, style: styles.chosenStyle) }
 
     /// "212 / 840", a thin bar, how many kept and rejected.
     private var cullProgress: some View {
         let all = filtered
-        let flags = all.map { catalog.record($0).flag }
-        let kept = flags.filter { $0 == .pick }.count, rejected = flags.filter { $0 == .reject }.count
+        let (kept, rejected) = progressMemo(ProgressKey(photos: all, marks: catalog.marks)) {
+            let flags = all.map { catalog.record($0).flag }
+            return (flags.filter { $0 == .pick }.count, flags.filter { $0 == .reject }.count)
+        }
         let decided = kept + rejected
         return HStack(spacing: 14) {
             (Text(verbatim: "\(decided) ").foregroundStyle(Design.Studio.text) + Text(verbatim: "/ \(all.count)").foregroundStyle(Design.Studio.textQuiet))
@@ -844,6 +899,37 @@ struct PhotoPage: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Show only some photos")
+    }
+
+    /// The photos' order in Browse and the filmstrip (moments, and Cull, go by time).
+    private var sortMenu: some View {
+        Menu {
+            Picker("Sort", selection: $sort) {
+                Text("Default").tag(PhotoSort.standard)
+                Text("Date Taken").tag(PhotoSort.date)
+                Text("Name").tag(PhotoSort.name)
+                Text("Rating").tag(PhotoSort.rating)
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.up.arrow.down").font(.system(size: 11, weight: .medium))
+                Text("Sort")
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Design.Studio.textQuiet)
+            }
+            .font(Design.Studio.body)
+            .foregroundStyle(sort != .standard && !momentsOn ? Design.Brand.pink : Design.Studio.text)
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(Design.Studio.panel, in: .rect(cornerRadius: Design.Studio.controlRadius, style: .continuous))
+            .contentShape(.rect)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(momentsOn)
+        .help(momentsOn ? "With Moments on, photos are in the order they were taken" : "The order of the photos")
     }
 
     private var filterTitle: String {
@@ -1038,6 +1124,8 @@ struct PhotoPage: View {
             .modifier(NoticeCapsule())
         } else if let shareProblem {
             noticeLine(shareProblem) { self.shareProblem = nil }
+        } else if let problem = catalog.saveProblem {
+            noticeLine(String(localized: "Photo edits can’t be saved now. Pluck keeps trying. \(problem)"))
         } else if let folder = catalog.sidecarProblem {
             noticeLine(String(localized: "Can’t write sidecars in “\(URL(fileURLWithPath: folder).lastPathComponent)”. Edits stay in Pluck and go in once it can.")) {
                 catalog.sidecarProblem = nil
@@ -1045,15 +1133,17 @@ struct PhotoPage: View {
         }
     }
 
-    private func noticeLine(_ text: String, close: @escaping () -> Void) -> some View {
+    private func noticeLine(_ text: String, close: (() -> Void)? = nil) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "info.circle").foregroundStyle(.secondary)
             Text(text).lineLimit(2)
-            Button(action: close) { Image(systemName: "xmark") }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help("Close")
-                .accessibilityLabel(Text("Close"))
+            if let close {
+                Button(action: close) { Image(systemName: "xmark") }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Close")
+                    .accessibilityLabel(Text("Close"))
+            }
         }
         .modifier(NoticeCapsule())
     }
@@ -1102,16 +1192,17 @@ struct PhotoPage: View {
         } else {
             let created = catalog.newAlbum(named: name, with: paths)
             source = .album(created.id)
+            // (What the sheet still brings in after this, on a second try, goes there too.)
+            importAlbum = created.id
         }
-        importAlbum = nil
         checks.enqueue(paths)
         PhotoTagger.shared.enqueue(paths, first: true)
-        focus = paths.first
+        focus = photos.first(where: Set(paths).contains) ?? photos.first
         selection = []
     }
 
-    private func importPhotos(_ urls: [URL], into album: UUID? = nil) {
-        let found = PhotoCatalog.photos(in: urls)
+    private func importPhotos(_ urls: [URL], into album: UUID? = nil) async {
+        let found = await PhotoCatalog.found(in: urls)
         guard !found.isEmpty else { NSSound.beep(); return }
         if let album {
             catalog.add(found, to: album)
@@ -1122,7 +1213,7 @@ struct PhotoPage: View {
             let created = catalog.newAlbum(named: name, with: found)
             source = .album(created.id)
         }
-        focus = found.first
+        focus = photos.first(where: Set(found).contains) ?? photos.first
         selection = []
     }
 
@@ -1131,7 +1222,17 @@ struct PhotoPage: View {
     private enum CopySheet: Identifiable { case copy, paste; var id: Int { self == .copy ? 0 : 1 } }
     @State private var copySheet: CopySheet?
 
-    private var pasteTargets: [String] { selection.isEmpty ? (focus.map { [$0] } ?? []) : Array(selection).sorted() }
+    private var pasteTargets: [String] { targets.sorted() }
+
+    private var targets: [String] { Self.targets(selection: selection, focus: focus, photos: photos, large: loupe) }
+
+    /// The photos a key or a paste changes: only ones that can be seen (a rating, a flag, Find or another album may have just
+    /// taken one out of the list), the chosen ones or else the one in focus, which shows whatever the list when it's `large`.
+    static func targets(selection: Set<String>, focus: String?, photos: [String], large: Bool) -> [String] {
+        let chosen = selection.isEmpty ? [] : photos.filter(selection.contains)
+        if !chosen.isEmpty { return chosen }
+        return focus.map { large || photos.contains($0) ? [$0] : [] } ?? []
+    }
 
     /// Copy and paste of settings (keys and the Edit menu).
     private func perform(_ action: PhotoPasteboard.Action) {
@@ -1155,10 +1256,7 @@ struct PhotoPage: View {
 
     private func key(_ press: KeyPress) -> KeyPress.Result {
         if NSApp.keyWindow?.firstResponder is NSTextView { return .ignored }
-        // Only photos that can be seen (a rating or flag may have just taken one out of the filter).
-        let visible = selection.isEmpty ? [] : Set(photos)
-        let chosen = selection.filter(visible.contains)
-        let targets = chosen.isEmpty ? (focus.map { [$0] } ?? []) : Array(chosen)
+        let targets = targets
         switch press.key {
         case .tab:
             // Tab: the inspector; Shift-Tab: both panels (as in Lightroom).
@@ -1843,9 +1941,9 @@ struct PhotoLoupe: View {
             }
             .frame(width: 280)
             Button("Reset") {
-                catalog.update([path]) {
+                editing.editShown(path) {
                     $0.adjust.crop = .original; $0.adjust.cropRect = nil; $0.adjust.straighten = 0; $0.adjust.cropPortrait = nil
-                    $0.adjust.perspective = nil; $0.edited = .now
+                    $0.adjust.perspective = nil; $0.adjust.fillEdges = nil
                 }
             }
             Button("Done") { editing.cropping = false }
@@ -2041,8 +2139,8 @@ struct PhotoLoupe: View {
             shown.adjust.crop = .original
             shown.filmOn = false
         }
-        // (Masks are placed on the photo before its perspective, so it shows without while one is shaped.)
-        if shapingMask { shown.adjust.perspective = nil; shown.adjust.lens?.distortion = 0 }
+        // (Masks are placed on the photo before its straightening and perspective, so it shows without while one is shaped.)
+        if shapingMask { shown.adjust.straighten = 0; shown.adjust.perspective = nil; shown.adjust.lens?.distortion = 0 }
         // (Spots are placed on the photo as decoded: no crop, no straightening.)
         if healingSpots || showingDepth || pickingBase {
             shown.adjust.cropRect = nil
@@ -2282,6 +2380,8 @@ struct PhotoLoupe: View {
             if await Task.detached(priority: .userInitiated, operation: { FilmRoute.resolved(film) }).value != .instant, !Task.isCancelled { await develop() }
             return
         } else {
+            // (Never another photo's picture under this one's name.)
+            if picturePath != path { picture = nil; picturePath = nil }
             problem = String(localized: "The photo couldn’t be read.")
             return
         }

@@ -211,6 +211,8 @@ enum MusicFit {
         var back = [Int32](repeating: -1, count: (most + 1) * layer)
         cost[s * runs] = 0
         for k in 0...most {
+            // (A long mix takes a while: Stop.)
+            if Task.isCancelled { return nil }
             let base = k * layer
             for b in 0..<count {
                 let from = base + b * runs + shortestRun
@@ -398,10 +400,14 @@ enum MusicFit {
         let lossless = ["wav", "aif", "aiff", "flac"].contains(output.pathExtension.lowercased())
         var args = ["-nostdin", "-y", "-v", "error", "-i", temporary.path, "-i", input.path, "-map", "0:a", "-map_metadata", "1", "-af", filter]
         args += lossless ? ["-c:a", "pcm_s24le"] : ["-c:a", "aac", "-b:a", "256k"]
-        try? FileManager.default.removeItem(at: output)
-        let log = await ToolOutput.run(ffmpeg, args + [output.path])
-        guard FileManager.default.fileExists(atPath: output.path) else {
-            throw FrameRewriter.Failure.writing(log.trimmingCharacters(in: .whitespacesAndNewlines))
+        // Whole first: a failed or stopped one leaves the earlier fit as it was.
+        let partial = EditorExport.partial(output)
+        defer { try? FileManager.default.removeItem(at: partial) }
+        let outcome = await EditorExport.run(ffmpeg, args + [partial.path], total: plan.target) { _ in }
+        switch outcome {
+        case .done: _ = try FileManager.default.replaceItemAt(output, withItemAt: partial)
+        case .stopped: throw CancellationError()
+        case .failed: throw FrameRewriter.Failure.writing(EditorExport.readable(outcome) ?? "")
         }
     }
 
@@ -439,7 +445,7 @@ extension MusicFit.Song {
     /// Beats from the music map; bars and phrases from where the harmony and the kick change.
     init?(low: [Float], interleaved: [Float], rate: Double) {
         let features = AudioFeatures(samples: low)
-        let map = MusicMap(features: features)
+        let map = MusicMap(features: features, tempoRange: 80...160)
         guard map.beats.count >= 16 else { return nil }
         let left = stride(from: 0, to: interleaved.count - 1, by: 2).map { interleaved[$0] }
         let right = stride(from: 1, to: interleaved.count, by: 2).map { interleaved[$0] }

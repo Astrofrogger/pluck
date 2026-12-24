@@ -431,6 +431,8 @@ final class ProjectModel {
     @ObservationIgnored var motionCommit: Task<Void, Never>?
     /// The same for a plain title's words.
     @ObservationIgnored var titleCommit: Task<Void, Never>?
+    /// The same for the titles' and subtitles' look.
+    @ObservationIgnored private var styleCommit: Task<Void, Never>?
     /// Closed (its tab gone): nothing more is changed or saved.
     @ObservationIgnored private(set) var closed = false
     /// Each file seen in its own time (for the transcript and AI panels), kept while it's open.
@@ -485,7 +487,14 @@ final class ProjectModel {
     var duration: Double { project.duration }
     /// What the timeline is drawn across: the main line, or further where the tracks reach (a project of only tracks, as Sync Cameras makes).
     var span: Double { max(duration, (project.tracks ?? []).flatMap(\.items).map { ($0.at ?? 0) + $0.length }.max() ?? 0) }
-    var frame: Double { 1 / max(frameRate, 1) }
+    /// (Exact for the NTSC rates too: an hour of 29.97 is a tenth of a millisecond off otherwise, enough for the frame before.)
+    var frame: Double { MediaFile.frameDuration(frameRate).seconds }
+
+    /// A moment as Core Media counts it: to 1/120000 s, whole for a frame of every rate (600 isn't for 23.976, 29.97 and 59.94),
+    /// and rounded (made from seconds, Core Media cuts off, and that is the frame before).
+    nonisolated static func cmTime(_ seconds: Double) -> CMTime {
+        seconds.isFinite ? CMTime(value: Int64((seconds * 120_000).rounded()), timescale: 120_000) : .zero
+    }
     var canUndo: Bool { !history.isEmpty }
     var canRedo: Bool { !future.isEmpty }
 
@@ -510,6 +519,7 @@ final class ProjectModel {
         // (Saved just now: a late title commit or render mustn't write it again once it's closed.)
         motionCommit?.cancel()
         titleCommit?.cancel()
+        styleCommit?.cancel()
         titleRender?.cancel()
         rebuildTask?.cancel()
         // Edits still on their way (a file being read) mustn't write it again once it's closed.
@@ -567,12 +577,11 @@ final class ProjectModel {
     }
 
     func undo() {
+        settleStyle()
         guard let last = history.popLast() else { return }
         beforeDrag = nil
         future.append(project)
-        let link = Self.link(keeping: project.resolveTimeline, stepping: last.resolveTimeline)
-        project = last
-        project.resolveTimeline = link
+        step(to: last)
         save()
         rebuild()
     }
@@ -581,11 +590,18 @@ final class ProjectModel {
         guard let next = future.popLast() else { return }
         beforeDrag = nil
         remember(project)
-        let link = Self.link(keeping: project.resolveTimeline, stepping: next.resolveTimeline)
-        project = next
-        project.resolveTimeline = link
+        step(to: next)
         save()
         rebuild()
+    }
+
+    /// Its name and folder aren't edits either: they stay as they are now.
+    private func step(to other: Project) {
+        var other = other
+        other.name = project.name
+        other.folder = project.folder
+        other.resolveTimeline = Self.link(keeping: project.resolveTimeline, stepping: other.resolveTimeline)
+        project = other
     }
 
     /// Sending to DaVinci isn't an edit: undo and redo keep the timeline it went to. What came back
@@ -645,7 +661,7 @@ final class ProjectModel {
         let generator = AVAssetImageGenerator(asset: item.asset)
         generator.videoComposition = item.videoComposition
         generator.maximumSize = CGSize(width: 640, height: 640)
-        let at = CMTime(seconds: time, preferredTimescale: 600), file = ProjectStore.thumbnail(for: project.id)
+        let at = Self.cmTime(time), file = ProjectStore.thumbnail(for: project.id)
         Task.detached(priority: .utility) {
             guard let image = try? await generator.image(at: at).image,
                   let jpeg = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.8]) else { return }
@@ -709,7 +725,10 @@ final class ProjectModel {
 
     /// Splits the clip under a time in two.
     func split(at seconds: Double) {
-        guard let (index, into) = clip(at: seconds), into > frame, into < project.clips[index].length - frame else { return }
+        // On a whole frame of the timeline.
+        guard let (index, exact) = clip(at: seconds) else { return }
+        let into = exact + TrimMath.frames(seconds, frame) - seconds
+        guard into > frame * 0.99, into < project.clips[index].length - frame * 0.99 else { return }
         change { $0.splitClip(index, into: into) }
     }
 
@@ -736,19 +755,25 @@ final class ProjectModel {
         }
     }
 
-    /// Moves a clip's start or end within its file (trimming), keeping it at least a frame long.
+    /// Moves a clip's start or end within its file (trimming) by whole frames, keeping it at least a frame long.
     func trim(_ id: UUID, start: Double? = nil, end: Double? = nil, record: Bool) {
         guard let index = project.clips.firstIndex(where: { $0.id == id }) else { return }
+        if !record { dragging() }
+        // From the clip as the drag began: keyframes trimmed off come back when it's dragged back.
+        let from = (record ? nil : beforeDrag?.clips.first { $0.id == id }) ?? project.clips[index]
         let apply: (inout Project) -> Void = { project in
-            var clip = project.clips[index]
+            var clip = from
             let fileLength = self.fileLengths[clip.path] ?? clip.end
             if let start {
                 let old = clip.start
-                clip.start = min(max(start, 0), clip.end - self.frame)
+                clip.start = min(max(old + TrimMath.frames((start - old) / clip.speed, self.frame) * clip.speed, 0), clip.end - self.frame)
                 let shift = (clip.start - old) / clip.speed
                 clip.look?.shiftKeys(by: shift)
             }
-            if let end { clip.end = max(min(end, fileLength), clip.start + self.frame) }
+            if let end {
+                let whole = clip.start + TrimMath.frames((end - clip.start) / clip.speed, self.frame) * clip.speed
+                clip.end = max(min(end >= fileLength ? fileLength : whole, fileLength), clip.start + self.frame)
+            }
             project.setClip(clip)
             Self.followLinks(&project)
         }
@@ -936,8 +961,29 @@ final class ProjectModel {
     }
 
     func setSubtitleStyle(_ style: SubtitleStyle) {
-        project.subtitleStyle = style
+        restyle { $0.subtitleStyle = style }
+    }
+
+    /// The titles' or subtitles' look: one undo step once it pauses (a slider changes it many times a second).
+    private func restyle(_ body: (inout Project) -> Void) {
+        guard !closed else { return }
+        dragging()
+        body(&project)
         save()
+        styleCommit?.cancel()
+        styleCommit = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return }
+            self?.settleStyle()
+        }
+    }
+
+    private func settleStyle() {
+        guard styleCommit != nil else { return }
+        styleCommit?.cancel()
+        styleCommit = nil
+        // (Nothing waiting: another change took it into its own step.)
+        if let beforeDrag { commit(from: beforeDrag) }
     }
 
     func setSubtitleLanguage(_ language: String) {
@@ -945,8 +991,7 @@ final class ProjectModel {
     }
 
     func setTitleStyle(_ style: SubtitleStyle) {
-        project.titleStyle = style
-        save()
+        restyle { $0.titleStyle = style }
     }
 
     /// Saves changes made a little at a time (a drag), as one step to undo.
@@ -976,12 +1021,12 @@ final class ProjectModel {
     func seek(to seconds: Double) {
         let target = min(max(seconds, 0), duration)
         time = target
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        player.seek(to: Self.cmTime(target), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
     func step(frames: Int) {
         player.pause()
-        seek(to: time + Double(frames) * frame)
+        seek(to: ((time / frame).rounded() + Double(frames)) * frame)
     }
 
     /// J K L, as in the Editor: faster each press, K stops.
@@ -1090,7 +1135,7 @@ final class ProjectModel {
         generator.maximumSize = CGSize(width: 640, height: 640)
         var found: [Double] = []
         for share in [0.2, 0.5, 0.8] {
-            let at = CMTime(seconds: clip.start + (clip.end - clip.start) * share, preferredTimescale: 600)
+            let at = cmTime(clip.start + (clip.end - clip.start) * share)
             guard let image = try? await generator.image(at: at).image else { continue }
             let handler = VNImageRequestHandler(cgImage: image)
             let faces = VNDetectFaceRectanglesRequest(), people = VNDetectHumanRectanglesRequest()
@@ -1176,7 +1221,7 @@ final class ProjectModel {
                 // A bar within a beat, or else the nearest beat within half a beat.
                 let bar = beats.filter { $0.bar && abs($0.time - cut) <= period }.min { abs($0.time - cut) < abs($1.time - cut) }
                 let beat = beats.filter { abs($0.time - cut) <= period / 2 }.min { abs($0.time - cut) < abs($1.time - cut) }
-                var target = (bar ?? beat)?.time ?? cut
+                var target = (bar ?? beat).map { TrimMath.frames($0.time, frame) } ?? cut
                 // Not longer than the file has, not shorter than half a second.
                 let available = (fileLengths[clip.path] ?? clip.end)
                 if clip.start + (target - at) * clip.speed > available + 0.001 || target - at < 0.5 { target = cut }
@@ -1284,7 +1329,7 @@ final class ProjectModel {
         var spans: [ProjectLayers.Span] = []
         var mainEntries: [(start: Double, end: Double)] = []
         let offsets = project.clips.indices.map { index in clips[..<index].reduce(0) { $0 + $1.length } }
-        func cm(_ seconds: Double) -> CMTime { CMTime(seconds: seconds, preferredTimescale: 600) }
+        func cm(_ seconds: Double) -> CMTime { Self.cmTime(seconds) }
 
         for clip in clips where clip.transitionIn != nil { _ = await length(of: clip.file) }
         for index in clips.indices.dropFirst() where clips[index].transitionIn != nil { _ = await length(of: clips[index - 1].file) }
@@ -1364,6 +1409,7 @@ final class ProjectModel {
                     continue
                 }
                 let media = await loaded(await playableURL(for: item.file))
+                _ = await length(of: item.file)
                 let at = item.at ?? 0
                 let source = CMTimeRange(start: cm(item.freeze ?? item.start), duration: cm(max(item.end - item.start, 0)))
                 if let video, let picture = media.video {
@@ -1386,6 +1432,8 @@ final class ProjectModel {
         }
 
         for song in music {
+            // (Known from here on: a drag of its end stops where the song does.)
+            _ = await length(of: URL(fileURLWithPath: song.path))
             guard let track = track(.audio),
                   let source = try? await AVURLAsset(url: await playableURL(for: URL(fileURLWithPath: song.path))).loadTracks(withMediaType: .audio).first else { continue }
             let length = min(song.length, max(project.duration - song.at, 0))
@@ -1433,7 +1481,7 @@ final class ProjectModel {
         guard !Task.isCancelled else { return }
         let keep = time, wasPlaying = isPlaying
         player.replaceCurrentItem(with: item)
-        await player.seek(to: CMTime(seconds: min(keep, project.duration), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        await player.seek(to: Self.cmTime(min(keep, project.duration)), toleranceBefore: .zero, toleranceAfter: .zero)
         if wasPlaying { player.play() }
         await loadThumbnails()
     }
@@ -1458,7 +1506,7 @@ final class ProjectModel {
     /// A sound's volume over a stretch of the timeline, faded in and out (silent elsewhere).
     nonisolated private static func ramp(_ params: AVMutableAudioMixInputParameters, volume: Double, start: Double, length: Double,
                                          fadeIn: Double, fadeOut: Double, ducking: [(time: Double, gain: Double)] = []) {
-        func time(_ seconds: Double) -> CMTime { CMTime(seconds: seconds, preferredTimescale: 600) }
+        func time(_ seconds: Double) -> CMTime { cmTime(seconds) }
         if !ducking.isEmpty {
             // Straight pieces between the corners of the fades and of the ducking (no two overlap).
             let end = start + length
@@ -1523,8 +1571,10 @@ final class ProjectModel {
     // MARK: - Missing files
 
     nonisolated static func missingFiles(in project: Project) -> Set<String> {
-        let items = (project.tracks ?? []).flatMap(\.items).filter { $0.motion == nil }.map(\.path)
-        return Set((project.clips.map(\.path) + project.music.map(\.path) + items).filter { !FileManager.default.fileExists(atPath: $0) })
+        let items = (project.tracks ?? []).flatMap(\.items).filter { $0.motion == nil }
+        // LUTs too: without its file, a clip's look is quietly left out.
+        let luts = (project.clips + items).compactMap { $0.look?.color.lut } + (project.adjustments ?? []).compactMap(\.color.lut)
+        return Set((project.clips.map(\.path) + project.music.map(\.path) + items.map(\.path) + luts).filter { !FileManager.default.fileExists(atPath: $0) })
     }
 
     /// Looks again for the missing files (a drive connected); plays them once they're back.
@@ -1564,10 +1614,20 @@ final class ProjectModel {
         }
         guard !moves.isEmpty else { return 0 }
         change { project in
-            for i in project.clips.indices { if let new = moves[project.clips[i].path] { project.clips[i].path = new } }
+            func relook(_ look: inout ClipLook?) { if let new = look?.color.lut.flatMap({ moves[$0] }) { look?.color.lut = new } }
+            for i in project.clips.indices {
+                if let new = moves[project.clips[i].path] { project.clips[i].path = new }
+                relook(&project.clips[i].look)
+            }
+            for i in (project.adjustments ?? []).indices {
+                if let new = project.adjustments![i].color.lut.flatMap({ moves[$0] }) { project.adjustments![i].color.lut = new }
+            }
             for i in project.music.indices { if let new = moves[project.music[i].path] { project.music[i].path = new } }
             for t in (project.tracks ?? []).indices {
-                for i in project.tracks![t].items.indices { if let new = moves[project.tracks![t].items[i].path] { project.tracks![t].items[i].path = new } }
+                for i in project.tracks![t].items.indices {
+                    if let new = moves[project.tracks![t].items[i].path] { project.tracks![t].items[i].path = new }
+                    relook(&project.tracks![t].items[i].look)
+                }
             }
             project.media = project.media?.map { moves[$0] ?? $0 }
         }
@@ -1627,7 +1687,7 @@ final class ProjectModel {
             let camera = CameraLog.resolve(clip.look?.color.camera, path: clip.path)
             var images: [NSImage] = []
             for step in 0..<count {
-                let at = CMTime(seconds: from + (to - from) * (Double(step) + 0.5) / Double(count), preferredTimescale: 600)
+                let at = Self.cmTime(from + (to - from) * (Double(step) + 0.5) / Double(count))
                 if let image = try? await generator.image(at: at).image { images.append(NSImage(cgImage: camera?.apply(image) ?? image, size: .zero)) }
             }
             thumbnails[key] = images

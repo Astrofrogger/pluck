@@ -578,8 +578,7 @@ struct LibraryView: View {
 
     private func subscriptionEntries(_ id: UUID) -> [LibraryStore.Entry] {
         guard let subscription = subscriptions.list.first(where: { $0.id == id }) else { return [] }
-        let downloaded = Set(subscription.downloaded)
-        return library.entries.filter { $0.source.map { downloaded.contains(Links.identity($0)) } ?? false }
+        return library.entries(from: subscription.downloaded)
     }
 
     /// The sidebar's numbers, from counts kept by the library (not each row filtering it all).

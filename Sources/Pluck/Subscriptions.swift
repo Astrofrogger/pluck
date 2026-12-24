@@ -32,6 +32,10 @@ final class Subscriptions {
     /// How many of the newest uploads are looked at each time.
     static let depth = 30
 
+    /// Channels and feeds have the newest first; a playlist mostly gets them at the end, so all of it is looked at.
+    /// shortcut: what's added past a playlist's 500th video isn't seen; list the end of it if that comes up.
+    nonisolated static func depth(for link: String) -> Int { isChannel(link) || isFeed(link) ? depth : Playlists.limit }
+
     private(set) var list: [Subscription] = []
     private(set) var checking: Set<Subscription.ID> = []
     @ObservationIgnored weak var manager: DownloadManager?
@@ -144,7 +148,7 @@ final class Subscriptions {
         }
         guard let manager else { note("no manager"); return }
         list.removeAll()
-        guard let data = await manager.listing(Self.listingURL(link), limit: Self.depth), let found = Self.uploads(in: data) else {
+        guard let data = await manager.listing(Self.listingURL(link), limit: Self.depth(for: link)), let found = Self.uploads(in: data) else {
             note("listing failed: \(Self.listingURL(link))")
             return
         }
@@ -214,7 +218,7 @@ final class Subscriptions {
 
     private func look(at id: Subscription.ID) async {
         guard let manager, let subscription = list.first(where: { $0.id == id }) else { return }
-        let data = await manager.listing(Self.listingURL(subscription.url), limit: Self.depth)
+        let data = await manager.listing(Self.listingURL(subscription.url), limit: Self.depth(for: subscription.url))
         guard let index = list.firstIndex(where: { $0.id == id }) else { return }
         list[index].lastChecked = .now
         guard let data, let found = Self.uploads(in: data) else {

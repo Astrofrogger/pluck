@@ -14,7 +14,8 @@ final class ResolveLogger {
         case reading
         case analysing(file: String, done: Int, of: Int, progress: Double)
         case writing
-        case finished(clips: Int, markers: Int, project: String)
+        /// `unread`: clips that couldn't be looked at, so weren't logged.
+        case finished(clips: Int, markers: Int, project: String, unread: Int)
         case failed(String)
     }
 
@@ -40,7 +41,7 @@ final class ResolveLogger {
         state = .idle
     }
 
-    private struct Clip {
+    private struct Clip: Sendable {
         var path: String
         var fps: Double
     }
@@ -49,23 +50,28 @@ final class ResolveLogger {
         do {
             let answer = try await ResolveBridge.run(["action": "poolClips"])
             let project = answer["project"] as? String ?? ""
-            let clips: [Clip] = (answer["clips"] as? [[String: Any]] ?? []).compactMap {
-                guard let path = $0["path"] as? String, FileManager.default.fileExists(atPath: path) else { return nil }
+            let listed: [Clip] = (answer["clips"] as? [[String: Any]] ?? []).compactMap {
+                guard let path = $0["path"] as? String else { return nil }
                 let fps = ($0["fps"] as? Double) ?? Double("\($0["fps"] ?? "")") ?? 25
                 return Clip(path: path, fps: fps > 0 ? fps : 25)
             }
+            // (Off the main thread, as everything here that reads a file a clip: hundreds of them on a network drive.)
+            let clips = await Task.detached { listed.filter { FileManager.default.fileExists(atPath: $0.path) } }.value
+            try Task.checkCancellation()
             guard !clips.isEmpty else {
                 state = .failed(String(localized: "The open project in DaVinci Resolve has no video clips Pluck can reach."))
                 return
             }
             // What hasn't been looked at yet, one file at a time (a file Resolve knows by two
             // paths, like /tmp and /private/tmp, only once).
-            var seen = Set<String>()
-            let missing = clips.filter {
-                let file = URL(fileURLWithPath: $0.path)
-                return seen.insert(file.resolvingSymlinksInPath().path).inserted
-                    && !VisualIndex.isIndexed(file) && !VisualIndex.isIndexed(file.resolvingSymlinksInPath())
-            }
+            let missing = await Task.detached {
+                var seen = Set<String>()
+                return clips.filter {
+                    let file = URL(fileURLWithPath: $0.path)
+                    return seen.insert(file.resolvingSymlinksInPath().path).inserted
+                        && !VisualIndex.isIndexed(file) && !VisualIndex.isIndexed(file.resolvingSymlinksInPath())
+                }
+            }.value
             if !missing.isEmpty {
                 guard let ffmpeg = VisualIndexer.shared.manager?.tool("ffmpeg") else { throw Converting.Failure.noFFmpeg }
                 for (n, clip) in missing.enumerated() {
@@ -83,9 +89,11 @@ final class ResolveLogger {
             }
             try Task.checkCancellation()
             state = .writing
-            let entries: [[String: Any]] = clips.compactMap { clip in
-                let resolved = URL(fileURLWithPath: clip.path).resolvingSymlinksInPath().path
-                guard let index = VisualIndex.load(clip.path) ?? VisualIndex.load(resolved) else { return nil }
+            let indexes = await Task.detached {
+                clips.map { VisualIndex.load($0.path) ?? VisualIndex.load(URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().path) }
+            }.value
+            let entries: [[String: Any]] = zip(clips, indexes).compactMap { clip, index in
+                guard let index else { return nil }
                 var entry = Self.entry(index, fps: clip.fps)
                 entry["path"] = clip.path   // as Resolve knows it
                 return entry
@@ -99,10 +107,11 @@ final class ResolveLogger {
                 logged += result["logged"] as? Int ?? 0
                 markers += result["markers"] as? Int ?? 0
             }
-            state = .finished(clips: logged, markers: markers, project: project)
-        } catch is CancellationError {
-            state = .idle
+            try Task.checkCancellation()
+            state = .finished(clips: logged, markers: markers, project: project, unread: clips.count - entries.count)
         } catch {
+            // (Stopped: `cancel` has set the state, and a new run may have started since.)
+            if Task.isCancelled { return }
             state = .failed(error.localizedDescription)
         }
         task = nil

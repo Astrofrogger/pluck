@@ -62,6 +62,13 @@ extension PhotoSelfTest {
         // The automatic fit, shorter: only A and A' sound alike, so the clean way is bar 4 to bar 24.
         let plans = MusicFit.plans(for: song, .init(target: 26))
         guard let auto = plans.first else { return check("musicfit: a 26 s fit", false, "none") }
+        // Writing fails: it says so, and the fit that was there stays.
+        let earlier = folder.appendingPathComponent("earlier.wav")
+        try? Data("earlier".utf8).write(to: earlier)
+        var failed = false
+        do { try await MusicFit.render(auto, song: song, input: source, output: earlier, ffmpeg: "/usr/bin/false") } catch { failed = true }
+        check("musicfit: a failed save keeps the earlier fit", failed && (try? Data(contentsOf: earlier)) == Data("earlier".utf8)
+              && !FileManager.default.fileExists(atPath: EditorExport.partial(earlier).path))
         check("musicfit: auto starts at the song's start", auto.pieces[0].lowerBound < 0.05, "\(auto.pieces[0].lowerBound)")
         check("musicfit: auto ends on the real ending", auto.ending == .real && (auto.pieces.last?.upperBound ?? 0) > 64.5,
               "\(auto.ending) at \(auto.pieces.last?.upperBound ?? 0)")
@@ -120,6 +127,16 @@ extension PhotoSelfTest {
             await exactLength(short, "short")
         } else {
             check("musicfit: a 12 s fit", false, "none")
+        }
+
+        // The same song at other tempos (a bar is four of its beats), also between 81 and 99 BPM.
+        for tempo in [82.0, 90, 97, 105, 140] {
+            let file = folder.appendingPathComponent("Song \(Int(tempo)).wav"), sound = testSong(rate: rate * 120 / tempo)
+            try? MusicFit.write([sound, sound], rate: rate, to: file)
+            guard let song = try? await MusicFit.analyse(file, ffmpeg: ffmpeg) else { check("musicfit: \(Int(tempo)) BPM", false, "no beat"); continue }
+            let bar = 240 / tempo
+            let worst = song.downbeats.filter { $0 < 32 * bar }.map { abs($0 - ($0 / bar).rounded() * bar) }.max() ?? 1
+            check("musicfit: \(Int(tempo)) BPM found, bars on its bar lines", abs(song.tempo - tempo) < 1 && worst < 0.04, "\(song.tempo), worst \(worst) s off")
         }
     }
 

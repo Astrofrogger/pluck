@@ -15,7 +15,12 @@ enum AscMHL {
         var verified: Bool
     }
 
+    /// Two offloads into one folder at once: the chain is read and written again one at a time.
+    private static let writing = NSLock()
+
     static func write(into folder: String, entries: [Entry], tool: String, version: String, process: String = "transfer") throws {
+        writing.lock()
+        defer { writing.unlock() }
         let base = URL(fileURLWithPath: folder)
         let directory = base.appendingPathComponent("ascmhl", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

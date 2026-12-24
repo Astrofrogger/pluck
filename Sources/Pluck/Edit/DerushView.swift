@@ -17,9 +17,18 @@ final class DerushSession {
         /// Highlights from the sound and speech (the picks from the shoot plan come on top).
         var soundHighlights: [SoundTagger.Highlight] = []
         var index: VisualIndex.FileIndex?
+        /// What was already done: the sound, the speech in it, the picture.
+        var heard = false
+        var transcribed = false
+        var lookedAt = false
         var id: URL { file }
 
         enum State: Equatable { case waiting, working, done }
+
+        func needsSound(speech: Bool) -> Bool { !heard || (speech && !transcribed) }
+        func needsPicture(_ picture: Bool) -> Bool { picture && !lookedAt && Converting.isVideo(file) }
+        /// Whether there's anything to analyse with these choices.
+        func needs(speech: Bool, picture: Bool) -> Bool { needsSound(speech: speech) || needsPicture(picture) }
     }
 
     private(set) var clips: [Clip] = []
@@ -83,6 +92,9 @@ final class DerushSession {
                 clips[n].highlights = saved.highlights
                 clips[n].lines = LiveSession.lines(from: saved.words)
                 clips[n].index = index
+                clips[n].heard = true
+                clips[n].transcribed = saved.transcribed ?? true
+                clips[n].lookedAt = index != nil
                 clips[n].state = .done
                 restored += 1
             }
@@ -100,38 +112,49 @@ final class DerushSession {
         clips.removeAll()
     }
 
-    func start(language: Locale?, lookAtPicture: Bool, kind: ShootPlan.Kind) {
+    /// Analyses what isn't yet; `again`: this one clip, from the start.
+    func start(language: Locale?, lookAtPicture: Bool, kind: ShootPlan.Kind, again: URL? = nil) {
         guard !running else { return }
         running = true
         task = Task {
             // Saved results first, so nothing is analysed twice.
             await restoring?.value
-            for index in clips.indices where clips[index].state != .done {
+            for index in clips.indices {
+                let file = clips[index].file, before = clips[index].state
+                guard again.map({ $0 == file }) ?? clips[index].needs(speech: language != nil, picture: lookAtPicture) else { continue }
                 if Task.isCancelled { break }
                 clips[index].state = .working
-                let session = LiveSession()
-                session.manager = manager
-                current = session
-                await session.analyseAndWait(clips[index].file, language: language)
-                // Clips without sound have nothing analysed: their length comes from the video.
-                let duration = (try? await AVURLAsset(url: clips[index].file).load(.duration).seconds) ?? 0
-                clips[index].length = max(session.analysed, duration.isFinite ? duration : 0)
-                clips[index].events = session.events
-                clips[index].soundHighlights = session.highlights
-                clips[index].highlights = session.highlights
-                clips[index].lines = session.lines
+                if again != nil || clips[index].needsSound(speech: language != nil) {
+                    let session = LiveSession()
+                    session.manager = manager
+                    current = session
+                    await session.analyseAndWait(file, language: language)
+                    // Stopped halfway: the clip is as it was, and analysed next time.
+                    if Task.isCancelled { clips[index].state = before; break }
+                    // Clips without sound have nothing analysed: their length comes from the video.
+                    let duration = (try? await AVURLAsset(url: file).load(.duration).seconds) ?? 0
+                    clips[index].length = max(session.analysed, duration.isFinite ? duration : 0)
+                    clips[index].events = session.events
+                    clips[index].soundHighlights = session.highlights
+                    clips[index].highlights = session.highlights
+                    clips[index].lines = session.lines
+                    clips[index].heard = true
+                    clips[index].transcribed = language != nil
+                }
                 // The picture, shot by shot (kept from an earlier run when the file hasn't changed).
-                let file = clips[index].file
-                if lookAtPicture, Converting.isVideo(file), let ffmpeg = manager?.tool("ffmpeg"), !Task.isCancelled {
-                    if VisualIndex.isIndexed(file), let saved = VisualIndex.load(file.path), saved.shots.first?.quality != nil {
+                if lookAtPicture, Converting.isVideo(file), let ffmpeg = manager?.tool("ffmpeg") {
+                    if again == nil, VisualIndex.isIndexed(file), let saved = VisualIndex.load(file.path), saved.shots.first?.quality != nil {
                         clips[index].index = saved
                     } else {
                         pictureProgress = 0
-                        clips[index].index = try? await VisualIndex.index(file, ffmpeg: ffmpeg) { value in
+                        let made = try? await VisualIndex.index(file, ffmpeg: ffmpeg) { value in
                             Task { @MainActor in self.pictureProgress = value }
                         }
                         pictureProgress = nil
+                        if Task.isCancelled { clips[index].state = before; break }
+                        clips[index].index = made ?? clips[index].index
                     }
+                    clips[index].lookedAt = true
                 }
                 clips[index].state = .done
             }
@@ -347,12 +370,12 @@ struct DerushView: View {
                 .padding(.vertical, 12)
                 .studioBox()
             } else {
-                Button { session.start(language: transcribe ? language : nil, lookAtPicture: lookAtPicture, kind: kind) } label: {
+                Button { analyse() } label: {
                     Label("Analyse", systemImage: "waveform.badge.magnifyingglass").labelStyle(.titleAndIcon)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(StudioFlatButtonStyle(prominent: true, height: 32))
-                .disabled(!session.clips.contains { $0.state != .done })
+                .disabled(!session.clips.contains { $0.needs(speech: spoken != nil, picture: lookAtPicture) })
                 StudioFootnote(text: "Runs on this Mac. Nothing is uploaded.")
             }
         }
@@ -362,6 +385,13 @@ struct DerushView: View {
         .frame(width: 340)
         .frame(maxHeight: .infinity)
         .studioPanel()
+    }
+
+    /// The language to transcribe in, when that's on and possible here.
+    private var spoken: Locale? { transcribe && LocalAI.canTranscribe ? language : nil }
+
+    private func analyse(again: URL? = nil) {
+        session.start(language: spoken, lookAtPicture: lookAtPicture, kind: kind, again: again)
     }
 
     private var languageMenu: some View {
@@ -391,6 +421,7 @@ struct DerushView: View {
                         .accessibilityAddTraits(clip.file == selected?.file ? .isSelected : [])
                         .contextMenu {
                             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([clip.file]) }
+                            Button("Analyse Again") { analyse(again: clip.file) }.disabled(session.running)
                             Button("Remove") { session.remove(clip.file) }.disabled(session.running)
                         }
                 }

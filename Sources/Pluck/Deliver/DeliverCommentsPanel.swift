@@ -26,6 +26,8 @@ struct DeliverCommentsPanel: View {
     @State private var drawingsOnly = false
     @State private var internalOnly = false
     @State private var general = false
+    @State private var deleting: UUID?
+    @State private var exportInternal = false
     @State private var isInternal = false
     @AppStorage("deliverCommentSort") private var sort = "time"
     @AppStorage("deliverDrawTool") private var toolName = Deliver.Drawing.Tool.pen.rawValue
@@ -129,8 +131,10 @@ struct DeliverCommentsPanel: View {
     private var exportMenu: some View {
         Menu {
             ForEach(DeliverExport.Format.allCases.filter { !$0.timeline || asset.kind == .video || asset.kind == .audio }) { format in
-                Button(format.title) { DeliverExport.save(format, shown, asset: asset, version: version) }
+                Button(format.title) { DeliverExport.save(format, DeliverExport.exported(shown, includeInternal: exportInternal || internalOnly), asset: asset, version: version) }
             }
+            Divider()
+            Toggle("Include internal", isOn: $exportInternal)
         } label: { Image(systemName: "square.and.arrow.up").foregroundStyle(Design.Studio.textQuiet) }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Export comments")
     }
@@ -185,7 +189,13 @@ struct DeliverCommentsPanel: View {
             } else {
                 HStack(spacing: 12) {
                     Button("Reply") { replyTo = comment.id; reply = "" }
-                    Button("Delete", role: .destructive) { _ = try? store.deleteComment(comment.id) }
+                    Button("Delete", role: .destructive) { deleting = comment.id }
+                        .confirmationDialog("Delete this comment?", isPresented: Binding(get: { deleting == comment.id }, set: { if !$0 { deleting = nil } })) {
+                            Button("Delete Comment", role: .destructive) { _ = try? store.deleteComment(comment.id) }
+                        } message: {
+                            if comment.replies.isEmpty { Text("“\(String(comment.text.prefix(60)))” by \(comment.author) goes, for the client too.") }
+                            else { Text("“\(String(comment.text.prefix(60)))” by \(comment.author) and its \(comment.replies.count) replies go, for the client too.") }
+                        }
                 }
                 .buttonStyle(.plain).font(Design.Studio.hint).foregroundStyle(Design.Studio.textQuiet)
             }

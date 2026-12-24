@@ -11,7 +11,7 @@ enum FileSearch {
         let title: String
         let isVideo: Bool
         let transcribed: Bool
-        let available: Bool
+        var available: Bool
         var id: String { path }
     }
 
@@ -28,18 +28,22 @@ enum FileSearch {
             transcribed.insert(transcript.filePath)
             if titles[transcript.filePath] == nil { titles[transcript.filePath] = transcript.title }
         }
-        return titles.compactMap { path, title -> Hit? in
+        let hits = titles.compactMap { path, title -> Hit? in
             if let scope, !scope.contains(path) { return nil }
             let name = normalized(title + " " + URL(fileURLWithPath: path).lastPathComponent)
             let tokens = name.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
             guard words.allSatisfy({ word in name.contains(word) || (word.count >= 5 && tokens.contains { close($0, word) }) }) else { return nil }
             let type = UTType(filenameExtension: URL(fileURLWithPath: path).pathExtension)
             return Hit(path: path, title: title, isVideo: type?.conforms(to: .movie) ?? false,
-                       transcribed: transcribed.contains(path), available: FileManager.default.fileExists(atPath: path))
+                       transcribed: transcribed.contains(path), available: true)
         }
         .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        .prefix(60)
-        .map { $0 }
+        // (Only the ones shown are looked for: a sleeping drive answers slowly.)
+        return hits.prefix(60).map { hit in
+            var hit = hit
+            hit.available = FileManager.default.fileExists(atPath: hit.path)
+            return hit
+        }
     }
 
     private static func normalized(_ text: String) -> String {

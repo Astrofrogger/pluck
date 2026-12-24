@@ -16,6 +16,7 @@ extension EditSelfTest {
         roomForEveryCard()
         personaFixes(base)
         await cardsIntoCameraFolders(base)
+        await threeCards(base)
         await sameNameCards(base)
         await swappedCard(base)
         await shuttleWithMHL(base)
@@ -106,14 +107,39 @@ extension EditSelfTest {
         var two = one; two.rootUUIDs = ["u1", "u2"]
         let old = OffloadJob(name: "A", source: "/c", sourceVolume: "c", roots: ["/x/a", "/y/a"], rootVolumes: ["X", "Y"], files: [])
         check("offload: two folders on one drive are one copy", one.drivesHolding == 1 && two.drivesHolding == 2 && old.drivesHolding == 2)
+        // A server's shares give no UUID: two folders on one share are one copy, whatever the folders are called.
+        var share = OffloadJob(name: "A", source: "/c", sourceVolume: "c", roots: ["/Volumes/N/a", "/Volumes/N/b"], rootVolumes: ["a", "b"], files: [])
+        let oldShare = share.drivesHolding
+        share.rootUUIDs = [nil, nil]
+        var shareAndDisk = share; shareAndDisk.roots[1] = "/Volumes/D/b"; shareAndDisk.rootUUIDs = [nil, "u1"]
+        var sameDisk = share; sameDisk.rootUUIDs = [nil, "u1"]
+        var unknown = share; unknown.roots = ["/x/a", "/Volumes/D/b"]; unknown.rootUUIDs = [nil, "u1"]
+        check("offload: two folders on one share are one copy", oldShare == 1 && share.drivesHolding == 1 && shareAndDisk.drivesHolding == 2
+              && sameDisk.drivesHolding == 1 && unknown.drivesHolding == 1,
+              "\(oldShare) \(share.drivesHolding) \(shareAndDisk.drivesHolding) \(sameDisk.drivesHolding) \(unknown.drivesHolding)")
+        // Two shares of one NAS are one copy, also by address and by name; two NASes, or a NAS and a disk, are two.
+        let mounts: [String: ShareVolumes.Share] = [
+            "/Volumes/Footage": .init(server: "nas-1._smb._tcp.local", name: "Footage"), "/Volumes/Backup": .init(server: "192.0.2.1", name: "Backup"),
+            "/Volumes/Other": .init(server: "192.0.2.2", name: "Other"), "/Volumes/Lost": .init(server: "gone.local", name: "Lost"),
+            "/Volumes/Footage 2": .init(server: "nas-1.local", name: "Footage 2")]
+        func holding(_ places: String...) -> Int {
+            var job = OffloadJob(name: "A", source: "/c", sourceVolume: "c", roots: places.map { "/Volumes/\($0)/Rushes" }, rootVolumes: places, files: [])
+            job.rootUUIDs = places.map { mounts["/Volumes/" + $0] == nil ? $0 : nil }
+            job.rootServers = OffloadJob.servers(job.roots, mounts: mounts) { ["nas-1.local": ["192.0.2.1"], "192.0.2.1": ["192.0.2.1"], "192.0.2.2": ["192.0.2.2"]][$0] ?? [] }
+            return job.drivesHolding
+        }
+        let counts = [holding("Footage", "Backup"), holding("Footage", "Footage 2"), holding("Footage", "Lost"), holding("Footage", "Other"),
+                      holding("Footage", "SSD"), holding("SSD", "SSD2"), holding("Footage", "Backup", "SSD"), holding("Footage")]
+        check("offload: two shares on one NAS are one copy", counts == [1, 1, 1, 2, 2, 2, 2, 1], "\(counts)")
         let zoom = base.appendingPathComponent("ZOOM", isDirectory: true)
-        for path in ["FOLDER01/ZOOM0001.WAV", "FOLDER01/ZOOM0002.WAV", "SETTINGS.BIN"] {
+        for path in ["FOLDER01/ZOOM0001.WAV", "FOLDER01/ZOOM0002.WAV", "SETTINGS.BIN"] + ["GS010001.360", "CAM_0001.OSV", "MOV001.MPG", "DV01.TS"].map({ "OTHER/" + $0 }) {
             let url = zoom.appendingPathComponent(path)
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? Data("x".utf8).write(to: url)
         }
         let kept = OffloadCenter.files(in: zoom, onlyVideo: true).map(\.path).sorted()
-        check("offload: a sound recorder's card is a card, its WAVs kept", OffloadCenter.isCameraCard(zoom) && kept == ["FOLDER01/ZOOM0001.WAV", "FOLDER01/ZOOM0002.WAV"], "\(kept)")
+        check("offload: a sound recorder's card is a card, its WAVs kept", OffloadCenter.isCameraCard(zoom) && kept.prefix(2) == ["FOLDER01/ZOOM0001.WAV", "FOLDER01/ZOOM0002.WAV"], "\(kept)")
+        check("offload: 360 and older video kinds are video too", kept.dropFirst(2) == ["OTHER/CAM_0001.OSV", "OTHER/DV01.TS", "OTHER/GS010001.360", "OTHER/MOV001.MPG"], "\(kept)")
         let calendar = Calendar.current
         let evening = calendar.date(from: DateComponents(year: 2026, month: 6, day: 6, hour: 18))!
         let late = calendar.date(byAdding: .hour, value: 8, to: evening)!, morning = calendar.date(byAdding: .hour, value: 14, to: evening)!
@@ -195,6 +221,62 @@ extension EditSelfTest {
         let again = await center.add(source: one, roots: [drive], name: "Untitled")
         check("offload: two cards with one name don't share a folder", first == nil && second == nil && names == ["Untitled 2", "Untitled"]
               && again?.contains("still copying") == true, "\(first ?? "-") \(second ?? "-") \(names) \(again ?? "-")")
+    }
+
+    /// Three cards that are really drives of their own (disk images) copy at the same time; quitting asks meanwhile.
+    private static func threeCards(_ base: URL) async {
+        let drive = base.appendingPathComponent("Drive Three", isDirectory: true), fm = FileManager.default
+        try? fm.createDirectory(at: drive, withIntermediateDirectories: true)
+        func tool(_ path: String, _ arguments: [String]) async -> Bool {
+            await Task.detached {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: path)
+                process.arguments = arguments
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                guard (try? process.run()) != nil else { return false }
+                for _ in 0..<80 where process.isRunning { try? await Task.sleep(for: .milliseconds(100)) }
+                if process.isRunning { process.terminate(); return false }
+                return process.terminationStatus == 0
+            }.value
+        }
+        let hdiutil = "/usr/bin/hdiutil"
+        var cards: [URL] = []
+        for n in 1...3 {
+            // (macOS's own formatter now and then hangs opening the new disk: ended, and made again.)
+            for _ in 1...4 {
+                let name = "C\(n)" + UUID().uuidString.prefix(8), image = base.appendingPathComponent("\(name).dmg")
+                let mount = base.appendingPathComponent("Card \(name)", isDirectory: true)
+                if await tool(hdiutil, ["create", "-size", "8m", "-fs", "ExFAT", "-volname", name, image.path]),
+                   await tool(hdiutil, ["attach", image.path, "-mountpoint", mount.path, "-nobrowse"]) {
+                    makeCard(mount, "card \(n)")
+                    cards.append(mount)
+                    break
+                }
+                _ = await tool("/usr/bin/pkill", ["-f", name])
+            }
+        }
+        let center = OffloadCenter.shared, before = Set(center.jobs.map(\.id))
+        // (Every copy takes a while to get onto the disk, so they'd overlap if they can.)
+        OffloadRunner.failFlush = { _ in Thread.sleep(forTimeInterval: 1); return nil }
+        var problems: [String] = []
+        for (n, card) in cards.enumerated() { if let problem = await center.add(source: card, roots: [drive], name: "Three \(n)") { problems.append(problem) } }
+        let ours = { center.jobs.filter { !before.contains($0.id) } }
+        let together = ours().filter { center.state($0) == .copying }.count, asks = AppDelegate.allWork["offload"] != nil
+        // Another from the first card waits its turn, and would carry on after a quit.
+        if let card = cards.first {
+            let next = OffloadJob(name: "Next", source: card.path, sourceVolume: "CARD1", roots: [drive.path], rootVolumes: ["Drive"], files: [])
+            center.enqueue(next)
+            check("offload: one waiting its turn carries on after a quit", center.state(next) == .queued
+                  && center.jobs.first { $0.id == next.id }?.running == true, "\(center.state(next))")
+            center.remove(next.id)
+        }
+        for _ in 0..<400 where ours().contains(where: { center.state($0) != .done }) { try? await Task.sleep(for: .milliseconds(50)) }
+        OffloadRunner.failFlush = nil
+        let done = ours().filter { center.state($0) == .done && $0.problems.isEmpty }.count
+        for card in cards { _ = await tool(hdiutil, ["detach", card.path, "-force"]) }
+        check("offload: three cards copy at the same time", together == 3 && done == 3, "\(cards.count) cards, \(together) at once, \(done) done, \(problems)")
+        check("offload: quitting asks only while one copies", asks && AppDelegate.allWork["offload"] == nil)
     }
 
     /// Another card with the same name where the card was: waited for, nothing copied from it.
@@ -306,5 +388,26 @@ extension EditSelfTest {
         let bad = await checked()
         check("offload: a later check finds a changed copy", good?.isGood == true && good?.matched == 1 && bad?.changed == ["CLIPS/C0001.MP4"] && bad?.isGood == false,
               "good \(good.map { "\($0.matched) \($0.changed) \($0.problem ?? "")" } ?? "none"), bad \(bad.map { "\($0.changed)" } ?? "none")")
+        // A file that can't be read, checksums Pluck can't work out and a list cut off are never good.
+        let clip = folder.appendingPathComponent("CLIPS/C0001.MP4")
+        try? Data("fx6 clip".utf8).write(to: clip)
+        try? FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: clip.path)
+        let locked = await checked()
+        try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: clip.path)
+        let lists = [folder, folder.appendingPathComponent("ascmhl")]
+            .flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }.filter { $0.pathExtension == "mhl" }
+        let kept = lists.map { (try? Data(contentsOf: $0)) ?? Data() }
+        for (list, data) in zip(lists, kept) { try? data.prefix(data.count - 12).write(to: list) }
+        let cut = await checked()
+        for list in lists { try? FileManager.default.removeItem(at: list) }
+        try? Data("<hashlist version=\"1.1\"><hash><file>CLIPS/C0001.MP4</file><size>8</size><xxh128>00</xxh128></hash></hashlist>".utf8)
+            .write(to: folder.appendingPathComponent("Other.mhl"))
+        let unknown = await checked()
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("Other.mhl"))
+        for (list, data) in zip(lists, kept) { try? data.write(to: list) }
+        check("offload: a later check that couldn't read everything isn't good",
+              locked?.unreadable == ["CLIPS/C0001.MP4"] && locked?.isGood == false && cut?.problem != nil && cut?.isGood == false
+              && unknown?.unchecked == 1 && unknown?.isGood == false,
+              "unreadable \(locked?.unreadable ?? []), cut \(cut?.problem ?? "none"), unknown \(unknown?.unchecked ?? -1)")
     }
 }

@@ -285,7 +285,11 @@ final class SyncTransport {
         if changed { video.replaceCurrentItem(with: clip.flatMap(Self.playable).map { AVPlayerItem(url: $0) }) }
         self.clip = clip
         loaded = clip.flatMap { Self.playable($0) != nil ? $0.id : nil }
-        if self.soundClip?.id != soundClip?.id { sound.replaceCurrentItem(with: soundClip.map { AVPlayerItem(url: $0.proxy.map { URL(fileURLWithPath: $0) } ?? $0.file) }) }
+        if self.soundClip?.id != soundClip?.id {
+            let raw = soundClip.map { $0.proxy == nil && RawFormats.isRawVideo($0.file) } ?? false
+            sound.replaceCurrentItem(with: raw ? nil : soundClip.map { AVPlayerItem(url: $0.proxy.map { URL(fileURLWithPath: $0) } ?? $0.file) })
+            if raw, let soundClip { loadRawSound(soundClip) }
+        }
         self.soundClip = soundClip
         // (Both: the clip's own sound and the reference's together, to hear a sync that is off.)
         let hearOwn = soundCamera == nil || mixed
@@ -298,6 +302,16 @@ final class SyncTransport {
         if let clip { video.seek(to: Self.local(clip, at: time), toleranceBefore: .zero, toleranceAfter: .zero) }
         if let soundClip { sound.seek(to: Self.soundTime(soundClip, at: time), toleranceBefore: .zero, toleranceAfter: .zero) }
         if ownWanted, let clip { own.seek(to: Self.soundTime(clip, at: time), toleranceBefore: .zero, toleranceAfter: .zero) }
+    }
+
+    /// A RED or Blackmagic RAW clip's sound, which the player can't read itself: written out by the raw decoder first.
+    private func loadRawSound(_ clip: SyncClip) {
+        guard let cache = model?.cache else { return }
+        Task {
+            guard let file = await Task.detached(operation: { cache.sound(clip) }).value, let here = soundClip, here.id == clip.id, let model else { return }
+            sound.replaceCurrentItem(with: AVPlayerItem(url: file))
+            if playing { play(rate: rate) } else { await sound.seek(to: Self.soundTime(here, at: model.playhead), toleranceBefore: .zero, toleranceAfter: .zero) }
+        }
     }
 
     func play(rate: Float) {

@@ -184,7 +184,7 @@ enum PhotoMasks {
         case .people:
             return scaled(person(path, from: base, context: context), to: size, guide: base, context: context) ?? black
         case .object:
-            return scaled(object(objectKey(path, part.a)), to: size, guide: base, context: context) ?? black
+            return scaled(object(path, at: part.a), to: size, guide: base, context: context) ?? black
         case .depth:
             guard let near = PhotoDepth.nearness(path, from: base, context: context) else { return black }
             // How far, in the window asked for (with soft edges).
@@ -244,8 +244,30 @@ enum PhotoMasks {
                                                                                       "inputEpsilon": 0.0008]).cropped(to: frame)
     }
 
-    /// Brush strokes painted (white; rubbing out paints black), softened by their softness.
-    private static func brush(_ strokes: [BrushStroke], size: CGSize) -> CIImage {
+    /// Brush strokes painted (white; rubbing out paints black), softened by their softness. Strokes as soft as each other,
+    /// one after the other, are painted and softened together; each such run is laid over the ones before it.
+    static func brush(_ strokes: [BrushStroke], size: CGSize) -> CIImage {
+        let long = max(size.width, size.height)
+        // (Strokes from before `ownEdge` are one run: their masks stay exactly as they were.)
+        func edge(_ s: BrushStroke) -> Double { s.ownEdge == true ? s.size * long * s.softness * 0.4 : -1 }
+        var runs: [[BrushStroke]] = []
+        for stroke in strokes where !stroke.points.isEmpty {
+            if let last = runs.last?.last, edge(last) == edge(stroke) { runs[runs.count - 1].append(stroke) } else { runs.append([stroke]) }
+        }
+        guard let first = runs.first else { return painted([], size: size) }
+        return runs.dropFirst().reduce(painted(first, size: size)) { below, run in
+            let touched = painted(run.map { var s = $0; s.erase = false; return s }, size: size)
+            return layKernel?.apply(extent: below.extent, arguments: [below, painted(run, size: size), touched]) ?? below
+        }
+    }
+
+    /// A run of strokes over what's below: where it was touched, what it painted.
+    private static let layKernel = CIColorKernel(source: """
+        kernel vec4 lay(__sample below, __sample run, __sample touched) { return vec4(run.rgb + below.rgb * (1.0 - touched.r), 1.0); }
+        """)
+
+    /// One run of strokes, softened together (by the softest).
+    private static func painted(_ strokes: [BrushStroke], size: CGSize) -> CIImage {
         let width = Int(size.width), height = Int(size.height)
         guard width > 0, height > 0, let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
                                                             space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
@@ -407,14 +429,14 @@ enum PhotoMasks {
         return remember((mask.clampedToExtent().applyingGaussianBlur(sigma: 2).cropped(to: e), matching.count))
     }
 
-    private static func objectKey(_ path: String, _ point: CGPoint) -> String {
-        "\(path)|\(Int(point.x * 1000))|\(Int(point.y * 1000))"
+    /// (By the file: a copy's object is its original's.)
+    static func objectKey(_ path: String, _ point: CGPoint) -> String {
+        "\(PhotoCatalog.file(of: path))|\(Int(point.x * 1000))|\(Int(point.y * 1000))"
     }
 
     /// Whether the object at this point was found (and is kept).
     static func hasObject(_ path: String, at point: CGPoint) -> Bool {
-        let key = objectKey(path, point)
-        return lock.withLock { objects[key] != nil } || FileManager.default.fileExists(atPath: objectFile(key).path)
+        object(path, at: point) != nil
     }
 
     /// Whether this Mac can find an object from a click (macOS 27, or the click-mask model before it).
@@ -455,14 +477,23 @@ enum PhotoMasks {
         return true
     }
 
-    private static func keep(_ mask: CIImage, as key: String) {
+    static func keep(_ mask: CIImage, as key: String) {
         lock.withLock { objects[key] = mask }
         // Kept on disk too: a picked object is part of the edit, and finding it again needs the click model.
+        // (Its folder first: the first object ever picked wasn't kept, for want of it.)
+        try? FileManager.default.createDirectory(at: objectFile(key).deletingLastPathComponent(), withIntermediateDirectories: true)
         guard let picture = mask.cgImage ?? objectContext.createCGImage(mask, from: mask.extent),
               let destination = CGImageDestinationCreateWithURL(objectFile(key) as CFURL, UTType.png.identifier as CFString, 1, nil) else { return }
-        try? FileManager.default.createDirectory(at: objectFile(key).deletingLastPathComponent(), withIntermediateDirectories: true)
         CGImageDestinationAddImage(destination, picture, nil)
         CGImageDestinationFinalize(destination)
+    }
+
+    /// A photo moved or renamed: the objects picked in it are found under its new name too.
+    static func moveObjects(_ record: PhotoRecord, from old: String, to new: String) {
+        for part in record.adjust.masks.flatMap(\.parts) where part.kind == .object {
+            let was = objectFile(objectKey(old, part.a)), now = objectFile(objectKey(new, part.a))
+            if was != now, !FileManager.default.fileExists(atPath: now.path) { try? FileManager.default.copyItem(at: was, to: now) }
+        }
     }
 
     private static let objectContext = CIContext()
@@ -473,6 +504,11 @@ enum PhotoMasks {
         guard let found = CIImage(contentsOf: objectFile(key)) else { return nil }
         lock.withLock { objects[key] = found }
         return found
+    }
+
+    /// The object picked at this point: the file's, or one an earlier version kept under the copy's own path.
+    private static func object(_ path: String, at point: CGPoint) -> CIImage? {
+        object(objectKey(path, point)) ?? (PhotoCatalog.isCopy(path) ? object("\(path)|\(Int(point.x * 1000))|\(Int(point.y * 1000))") : nil)
     }
 
     private static func objectFile(_ key: String) -> URL {

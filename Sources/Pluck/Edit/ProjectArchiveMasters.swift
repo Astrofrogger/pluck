@@ -141,7 +141,7 @@ extension ProjectArchive {
 
     static func masterable(_ item: Item) -> Bool {
         let kind = (item.relative as NSString).pathExtension.lowercased()
-        return item.kind == .media && (videoKinds.contains(kind) || rawMasterKinds.contains(kind))
+        return item.kind == .media && item.partOf == nil && (videoKinds.contains(kind) || rawMasterKinds.contains(kind))
     }
 
     /// `count`: frames counted (reads the whole file); otherwise from the header.

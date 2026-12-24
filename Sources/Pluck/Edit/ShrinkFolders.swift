@@ -234,6 +234,8 @@ enum ShrinkFolders {
         var months: Int?
         /// Where each project's originals get their second copy (project folder → target folder), when the Mac that asked said.
         var copyTargets: [String: String]?
+        /// The always-on Mac works on it too (or alone), until it's done or told to stop.
+        var onOffice: Bool?
     }
 
     // MARK: Finding the files
@@ -2193,6 +2195,7 @@ extension ShrinkFolders.Run {
         shareIDs = v(.shareIDs)
         months = v(.months)
         copyTargets = v(.copyTargets)
+        onOffice = v(.onOffice)
     }
 }
 

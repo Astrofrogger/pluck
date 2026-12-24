@@ -216,8 +216,16 @@ final class AssetStore {
     var making: String?
     var share = 0.0
     var problem: String?
+    @ObservationIgnored private var work: Task<AssetItem, Error>?
+    @ObservationIgnored private var stopped = false
 
     private init() { reload() }
+
+    /// Stops making: what's finished stays.
+    func stop() {
+        stopped = true
+        work?.cancel()
+    }
 
     func reload() {
         guard let data = try? Data(contentsOf: Self.indexFile), let list = try? JSONDecoder().decode([AssetItem].self, from: data) else { items = []; return }
@@ -252,21 +260,26 @@ final class AssetStore {
     func make(_ kinds: [AssetKind], count: Int = 1, canvas: AssetCanvas = .landscape, movie: LogoFile = .prores) async {
         guard making == nil, !kinds.isEmpty else { return }
         problem = nil
+        stopped = false
         let jobs = kinds.flatMap { kind in (0..<count).map { (kind, nextVariation(of: kind) + $0) } }
         let ffmpeg = AppDelegate.shared?.manager.tool("ffmpeg")
         for (index, job) in jobs.enumerated() {
             making = job.0.name
             share = Double(index) / Double(jobs.count)
             do {
-                let item = try await Task.detached(priority: .userInitiated) {
+                let work = Task.detached(priority: .userInitiated) {
                     try await AssetMaker.make(job.0, variation: job.1, canvas: canvas, movie: movie, into: AssetStore.root, ffmpeg: ffmpeg)
-                }.value
-                add([item])
+                }
+                self.work = work
+                add([try await work.value])
+                if stopped { break }
             } catch {
+                if stopped { break }
                 problem = String(localized: "Couldn’t make \(job.0.name): \(error.localizedDescription)")
                 break
             }
         }
+        work = nil
         making = nil
         share = 0
     }
